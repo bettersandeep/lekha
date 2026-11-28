@@ -71,6 +71,7 @@ It changes nothing.
    The section "The build checks" below lists them.
    The score is not lower than the old score.
 8. If a check fails, it starts the agent again with the name of the check, and with the output of the check in a file.
+   When more than one build check fails, the agent gets each name and each output in that one round.
    Then steps 6 and 7 run again.
 9. It pushes the branch and opens the pull request.
    The body has `Closes #<N>`, the criteria as a task list that is not ticked, the score, and the report of the agent as plain text.
@@ -99,23 +100,41 @@ When a step cannot read or understand its input, the run stops as "needs a human
 `yt check` of the agent and the runner's own check before the push run the same list, in this order.
 The list is `CHECKS` in `runner.py`.
 
-| Name of the check | Image | What it runs |
+| Name of the check | Container | What it runs |
 |---|---|---|
-| `build of the engine crate` | `yantra-rust:1.96.1` | `cargo fmt --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, `cargo test --locked --offline -- --nocapture` |
-| `build of the crate server/` | `yantra-rust:1.96.1` | The same three commands, each with `--manifest-path server/Cargo.toml`. The test command has no `-- --nocapture`. |
-| `build of the crate site/wasm/` | `yantra-rust:1.96.1` | The same three commands, each with `--manifest-path site/wasm/Cargo.toml`. The test command has no `-- --nocapture`. |
-| `tests of the site (Python tests of site/)` | `python:3.13-slim` | `python3 -m unittest discover -s site -p 'test_*.py'` |
+| `build of the engine crate` | Rust, `yantra-rust:1.96.1` | `cargo fmt --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, `cargo test --locked --offline -- --nocapture` |
+| `build of the crate server/` | the same Rust container | The same three commands, each with `--manifest-path server/Cargo.toml`. The test command has no `-- --nocapture`. |
+| `build of the crate site/wasm/` | the same Rust container | The same three commands, each with `--manifest-path site/wasm/Cargo.toml`. The test command has no `-- --nocapture`. |
+| `tests of the site (Python tests of site/)` | Python, `python:3.13-slim` | `python3 -m unittest discover -s site -p 'test_*.py'` |
 
-- Each check runs in a container of its own, with `--network none --pull never` and the clone mounted read-only.
+- There are two containers: one Rust container for the three crates, and one Python container for the tests of the site.
+  Each has `--network none --pull never` and the clone mounted read-only.
   It copies the clone to `/tmp/w` first and works there.
-- The first check that fails stops the list. The checks after it do not run.
-- In the runner, the name of the failed check is the name in the table.
-  The prompt of the fix round has that name, and the first line of the file with the output has it too.
-- In `yt check`, the last line on stderr is `yt check: FAILED: <name> (exit code <n>). The checks after it did not run.`
+- No failure stops the list.
+  The Rust container runs each crate also after a crate that failed, and the Python container runs also after a failure in the Rust container.
+  So one fix round gets each check that failed.
+  In one crate, format, clippy and the tests still stop at the first of them that fails.
+- The exit code of the Rust container says which crates failed: 1 for the engine crate, plus 2 for `server/`, plus 4 for `site/wasm/`.
+  The script of the runner sets it, so text that the code of the candidate prints cannot change the name.
+  An exit code that is not 1 to 7 names no crate, for example 64 when the copy failed, or the time limit.
+  Then the name of the failure is `build of the Rust crates`.
+- In the output of the Rust container, a line `yantra check: start: <name>` on stdout starts each crate.
+  stderr of the commands goes to stdout, so the output of a crate is below its line.
+- In the runner, the name of a failed check is the name in the table.
+  When more than one failed, the names have `; ` between them.
+  The prompt of the fix round has the names, and the first line of the file with the output has them too: ``Failed: `<name>`, `<name>`. Each check ran.``
+- In `yt check`, stderr has one line `yt check: FAILED: <name> (exit code <n> of its container)` for each check that failed.
+  Its exit code is then 1.
 - Exit code 125 is from Docker itself, for example for an image that is not there.
   Then the run needs a human, and `yt check` says that Docker could not start the check.
-- The score comes from the `slt:` lines of the engine crate only.
-  The runner compares it after the four checks passed.
+  No script of a container passes the exit code of a test on: the Python container exits with 0, with 1 when the tests of the site failed, or with 64 when the copy failed.
+  So a test that exits with 125 is a failed test.
+- The time limit of 30 minutes is for one container, so the three crates share it.
+- The score comes from the `slt:` lines of the engine crate only: the stdout of the Rust container above the line `yantra check: start: build of the crate server/`.
+  A `slt:` line that a later crate prints does not count.
+  That line must be in the output exactly one time.
+  The tests of the engine crate print to the same stdout, so a second such line is from the code of the candidate, and the check `score` fails.
+  The runner compares the score after the four checks passed.
 - The commands are in `runner.py` and in `bin/yt` of the run directory, so a candidate cannot change them.
 - The tests of the runner itself (`yantra/test_runner.py`) are not in the list. CI runs them.
 

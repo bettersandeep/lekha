@@ -76,36 +76,100 @@ GUARD_SCRIPT = (
     'git config --global --add safe.directory "*" && cd /src && '
     "GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=main sh ci/guard.sh"
 )
-BUILD_SCRIPT = (
-    "cp -r /src /tmp/w && cd /tmp/w && cargo fmt --check && "
+ENGINE_COMMANDS = (
+    "cargo fmt --check && "
     "cargo clippy --locked --offline --all-targets -- -D warnings && "
     "cargo test --locked --offline -- --nocapture"
 )
 COPY = "cp -r /src /tmp/w && cd /tmp/w && "
 
 
-def crate_script(manifest):
+def crate_commands(manifest):
     """Format, clippy and the tests of one more crate of the repo, as CI runs them, with no network."""
     path = " --manifest-path " + manifest
     return (
-        COPY + "cargo fmt --check" + path + " && "
+        "cargo fmt --check" + path + " && "
         "cargo clippy --locked --offline --all-targets" + path + " -- -D warnings && "
         "cargo test --locked --offline" + path
     )
 
 
-SITE_SCRIPT = COPY + "python3 -m unittest discover -s site -p 'test_*.py'"
 ENGINE_CHECK = "build of the engine crate"  # the crate at the root. Its output has the `slt:` lines of the score.
-# The build checks, in their order: (name, image, script). The name says what failed.
-# `yt check` and the runner's own check both run this list, each entry in a container of its own.
+# The parts of the one Rust container, in their order: (name, commands). The name says which crate failed.
+RUST_PARTS = (
+    (ENGINE_CHECK, ENGINE_COMMANDS),
+    ("build of the crate server/", crate_commands("server/Cargo.toml")),
+    ("build of the crate site/wasm/", crate_commands("site/wasm/Cargo.toml")),
+)
+RUST_CHECK = "build of the Rust crates"  # the container of RUST_PARTS
+SITE_CHECK = "tests of the site (Python tests of site/)"
+PART_MARK = "yantra check: start: "  # a line on stdout before the output of each part
+COPY_FAILED = 64  # the exit code when the container could not copy the clone. It names no part.
+
+
+def parts_script(parts):
+    """One script for one container that runs each part, also after a part that failed.
+
+    The exit code says which parts failed: part i adds 2**i. The script sets it, so the output
+    of the candidate's code cannot change which part is named. stderr of a part goes to stdout,
+    so that the output of a part stays below its line with PART_MARK.
+    """
+    steps = ["cp -r /src /tmp/w && cd /tmp/w || exit %d" % COPY_FAILED, "failed=0"]
+    for index, (name, commands) in enumerate(parts):
+        steps.append("echo %s" % shlex.quote(PART_MARK + name))
+        steps.append("{ %s; } 2>&1 || failed=$((failed + %d))" % (commands, 1 << index))
+    return "; ".join(steps + ["exit $failed"])
+
+
+def failed_parts(label, parts, code):
+    """The names of the parts that failed, from the exit code of their container. [] when none failed.
+
+    An exit code that names no part (a time limit, a kill, a copy that failed) gives the name of the container.
+    """
+    if code == 0:
+        return []
+    if len(parts) == 1:
+        return list(parts)
+    if 0 < code < 1 << len(parts):
+        return [name for index, name in enumerate(parts) if code & 1 << index]
+    return [label]
+
+
+def engine_output(text):
+    """The stdout of the engine crate in the output of the Rust container: all before the next part.
+
+    The score is read from this text only. A later part cannot put a `slt:` line into it.
+    The line of the next part must be there exactly one time. The script prints it one time. The tests
+    of the engine crate print to the same stdout, so a second such line is a line of the candidate,
+    and then the runner cannot tell where the output of the engine crate ends.
+    """
+    end = PART_MARK + RUST_PARTS[1][0]
+    lines = text.split("\n")
+    places = [index for index, line in enumerate(lines) if line == end]
+    if not places:
+        raise ValueError("the output of the Rust container has no line `%s`" % end)
+    if len(places) > 1:
+        raise ValueError(
+            "the output of the Rust container has the line `%s` %d times. The script prints it one time, "
+            "so the code of the candidate printed it too" % (end, len(places))
+        )
+    return "\n".join(lines[: places[0]])
+
+
+RUST_SCRIPT = parts_script(RUST_PARTS)
+# One part: the script exits with 0, 1 or COPY_FAILED, and never with the exit code of a test.
+# So a test of the site that exits with 125 is a failed test, and not "Docker could not start".
+SITE_SCRIPT = parts_script(((SITE_CHECK, "python3 -m unittest discover -s site -p 'test_*.py'"),))
+# The build checks, in their order: (name of the container, image, script, names of its parts).
+# `yt check` and the runner's own check both run this list. The three Rust crates share one
+# container, and the Python tests of site/ need the Python image, so they have a second one.
+# Each container runs, also after a failure, so one round shows each part that failed.
 # Where the code comes from at run time (rule 6 of AGENTS.md): from this file in the checkout of the
 # runner, and from `bin/yt` in the run directory. Neither is in the clone, so a candidate cannot change
 # the commands. The commands execute the code and the tests of the candidate by design.
 CHECKS = (
-    (ENGINE_CHECK, RUST_IMAGE, BUILD_SCRIPT),
-    ("build of the crate server/", RUST_IMAGE, crate_script("server/Cargo.toml")),
-    ("build of the crate site/wasm/", RUST_IMAGE, crate_script("site/wasm/Cargo.toml")),
-    ("tests of the site (Python tests of site/)", PYTHON_IMAGE, SITE_SCRIPT),
+    (RUST_CHECK, RUST_IMAGE, RUST_SCRIPT, tuple(name for name, _ in RUST_PARTS)),
+    (SITE_CHECK, PYTHON_IMAGE, SITE_SCRIPT, (SITE_CHECK,)),
 )
 FAILURES_SCRIPT = "cp -r /src /tmp/w && cd /tmp/w && cargo test --locked --offline --test slt -- --nocapture"
 # `yt sqlite`: each line of the file is one statement for one in-memory database.
@@ -144,20 +208,41 @@ box() {
 repo() {
 	GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -c core.hooksPath=/dev/null -C "$clone" "$@"
 }
-# One build check: its name, then the image and the command. The first check that fails stops `yt check`.
+status=0
+fail() {
+	status=1
+	echo "yt check: FAILED: $1 (exit code $code of its container)" >&2
+}
+# One container of the build checks: its name, the image, the script, then the names of its parts.
+# With more than one part, the exit code says which parts failed: part i adds 2^i.
+# A failure does not stop `yt check`: the containers after it run too.
 check() {
-	name=$1
-	shift
-	echo "yt check: $name"
+	label=$1
+	image=$2
+	script=$3
+	shift 3
+	echo "yt check: $label"
 	code=0
-	box "$@" || code=$?
+	box "$image" sh -c "$script" || code=$?
 	if [ "$code" -eq 125 ]; then
-		echo "yt check: Docker could not start the check \\`$name\\`. If its image is not on this machine, say so in the report." >&2
+		echo "yt check: Docker could not start the check \\`$label\\`. If its image is not on this machine, say so in the report." >&2
 		exit 125
 	fi
-	if [ "$code" -ne 0 ]; then
-		echo "yt check: FAILED: $name (exit code $code). The checks after it did not run." >&2
-		exit "$code"
+	if [ "$code" -eq 0 ]; then
+		return 0
+	fi
+	if [ "$#" -eq 1 ]; then
+		fail "$1"
+	elif [ "$code" -lt "$((1 << $#))" ]; then
+		bit=1
+		for part in "$@"; do
+			if [ "$((code & bit))" -ne 0 ]; then
+				fail "$part"
+			fi
+			bit=$((bit * 2))
+		done
+	else
+		fail "$label"
 	fi
 }
 
@@ -165,6 +250,10 @@ check() {
 case "${1:-} $#" in
 "check 1")
 @CHECKS@
+	if [ "$status" -ne 0 ]; then
+		echo "yt check: not passed. Each check ran. The FAILED lines name each part that failed." >&2
+		exit 1
+	fi
 	echo "yt check: each check passed"
 	;;
 "failures 2")
@@ -621,7 +710,10 @@ def yt_script(clone, path=None):
         "@FAILURES@": FAILURES_SCRIPT,
         "@SQLITE@": SQLITE_PY,
     }
-    lines = ["\tcheck %s %s sh -c %s" % tuple(shlex.quote(part) for part in check) for check in CHECKS]
+    lines = [
+        "\tcheck " + " ".join(shlex.quote(word) for word in (label, image, script) + parts)
+        for label, image, script, parts in CHECKS
+    ]
     text = YT_TEMPLATE.replace("@CHECKS@", "\n".join(lines))
     for word, value in words.items():
         text = text.replace(word, shlex.quote(value))
@@ -1292,7 +1384,11 @@ class Run:
         return True
 
     def checks(self, scope):
-        """Run each check. Return None when all pass, or (name, output) of the first one that fails."""
+        """Run each check. Return None when all pass, or (name, output) of what failed.
+
+        Scope, guard and score stop at the first failure. The build checks all run, and the
+        name has each part of them that failed, with `; ` between two names.
+        """
         # --no-renames: a rename shows the old path and the new path. Without it the old path hides.
         diff = ["-c", "core.quotePath=false", "diff", "--no-renames", "origin/main...HEAD"]
         code, out, err = self.git(*(diff + ["--name-only"]))
@@ -1315,17 +1411,28 @@ class Run:
         self.docker_ran("guard", code, err)
         if code != 0:
             return "guard", out + err
-        score_out = ""
-        for name, image, script in CHECKS:
+        rust_out = None
+        names, texts = [], []
+        # Each container runs, also after a failure: one fix round gets each part that failed.
+        for label, image, script, parts in CHECKS:
             code, out, err = self.sh(mount + [image, "sh", "-c", script], timeout=CHECK_LIMIT_S)
-            self.docker_ran(name, code, err)
-            if code != 0:
-                # The first line of the file for the agent says what failed.
-                return name, "The check `%s` failed, with exit code %d. Its output:\n\n%s" % (name, code, out + err)
-            if name == ENGINE_CHECK:
-                score_out = out
+            self.docker_ran(label, code, err)
+            bad = failed_parts(label, parts, code)
+            if bad:
+                names += bad
+                texts.append(
+                    "Failed in the container `%s` (exit code %d): %s.\n"
+                    "A line `%s<name>` starts the output of each part. The output of the container:\n\n%s"
+                    % (label, code, ", ".join("`%s`" % name for name in bad), PART_MARK, out + err)
+                )
+            elif ENGINE_CHECK in parts:
+                rust_out = out
+        if names:
+            # The first line of the file for the agent says what failed.
+            listed = ", ".join("`%s`" % name for name in names)
+            return "; ".join(names), "Failed: %s. Each check ran.\n\n%s" % (listed, "\n\n".join(texts))
         try:
-            new, applicable = parse_score(score_out)
+            new, applicable = parse_score("" if rust_out is None else engine_output(rust_out))
             with open(os.path.join(self.clone, "tests", "slt", "baseline.txt"), encoding="utf-8") as f:
                 baseline = parse_baseline(f.read())
         except (OSError, ValueError) as error:

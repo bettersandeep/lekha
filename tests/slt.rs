@@ -63,19 +63,24 @@ struct Record {
     kind: Kind,
 }
 
-/// Reads `<N> values hashing to <32 hex chars>`. Returns `None` for each other line.
-/// The md5 is kept as the file writes it.
-fn parse_hash(line: &str) -> Option<Expected> {
+/// Reads `<N> values hashing to <md5>`. Returns `None` for each line that is not of this form.
+/// The md5 is 32 hex characters in lower case, as `md5` writes it.
+/// A line of this form with another hash or with no count is an error: such a record can never pass.
+fn parse_hash(line: &str) -> Result<Option<Expected>, String> {
     match line.split(' ').collect::<Vec<_>>()[..] {
-        [count, "values", "hashing", "to", hash]
-            if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            Some(Expected::Hash {
-                count: count.parse().ok()?,
-                md5: hash.to_string(),
-            })
+        [count, "values", "hashing", "to", hash] => {
+            let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            match count.parse() {
+                Ok(count) if hash.len() == 32 && hash.bytes().all(lower_hex) => {
+                    Ok(Some(Expected::Hash {
+                        count,
+                        md5: hash.to_string(),
+                    }))
+                }
+                _ => Err(format!("not a count and an md5 in lower case: {line}")),
+            }
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -236,7 +241,7 @@ fn parse(text: &str) -> Result<Vec<Record>, String> {
                 let split = body.iter().position(|l| *l == "----").unwrap_or(body.len());
                 let values = body.get(split + 1..).unwrap_or_default();
                 let hash = match values {
-                    [one] => parse_hash(one),
+                    [one] => parse_hash(one).map_err(|e| format!("line {line}: {e}"))?,
                     _ => None,
                 };
                 let expected = if let Some(hash) = hash {
@@ -615,7 +620,7 @@ fn parse_reads_records_and_conditions() {
                 skipif mysql\r\nonlyif sqlite\r\nquery IT rowsort label-1\r\nSELECT a, b\r\n  FROM t\r\n----\r\n1\r\nx\r\n\r\n\
                 query I valuesort\r\nSELECT 3\r\n----\r\n\r\n\
                 onlyif mssql\r\nhalt\r\n\r\n\
-                query R nosort\r\nSELECT 4\r\n----\r\n30 values hashing to 0123456789abcdef0123456789ABCDEF\r\n\r\n\
+                query R nosort\r\nSELECT 4\r\n----\r\n30 values hashing to 0123456789abcdef0123456789abcdef\r\n\r\n\
                 halt\r\n\r\nthis line is after halt\r\n";
     let record = |line, sql: &str, kind| Record {
         line,
@@ -638,7 +643,7 @@ fn parse_reads_records_and_conditions() {
                 sort: Sort::None,
                 expected: Expected::Hash {
                     count: 30,
-                    md5: "0123456789abcdef0123456789ABCDEF".to_string(),
+                    md5: "0123456789abcdef0123456789abcdef".to_string(),
                 },
             },
         ),
@@ -666,6 +671,10 @@ fn parse_fails_closed() {
         "onlyif sqlite\n",
         "onlyif sqlite\n\nstatement ok\nSELECT 1\n",
         "onlyif mysql\nfrobnicate\n",
+        // A hash line that could never pass: upper case, a short hash, no count.
+        "query I\nSELECT 1\n----\n30 values hashing to 0123456789abcdef0123456789ABCDEF\n",
+        "query I\nSELECT 1\n----\n30 values hashing to 0123456789abcdef\n",
+        "query I\nSELECT 1\n----\nmany values hashing to 0123456789abcdef0123456789abcdef\n",
     ] {
         assert!(parse(text).is_err(), "parsed: {text:?}");
     }

@@ -7,7 +7,7 @@ AI coding agents write it, SQLite's public test suite scores it, and Qodo review
 **Try it in your browser: https://bettersandeep.github.io/lekha/**
 The page runs the engine in your browser, and its second button asks the same engine on a Raspberry Pi.
 
-**Score: 9,986 of 10,012** queries of one SQLite test file give the same answer as SQLite.
+**Score: 10,000 of 10,012** queries of one SQLite test file give the same answer as SQLite.
 On 20,024 more queries that the agents never saw, 19,987 are right and 0 give a wrong value.
 Each miss is an error that says "not supported".
 A second test file, with 10,012 queries on tables and joins, is in the measure too: 0 of them pass, because the engine has no tables yet.
@@ -15,9 +15,9 @@ A second test file, with 10,012 queries on tables and joins, is in the measure t
 ```mermaid
 xychart-beta
     title "Queries right after each ticket (of 10,012)"
-    x-axis ["start", "arithmetic", "NULL", "aggregates", "CAST", "comparisons", "CASE", "limits", "real numbers"]
+    x-axis ["start", "arithmetic", "NULL", "aggregates", "CAST", "comparisons", "CASE", "limits", "real numbers", "BETWEEN, IN"]
     y-axis "queries right" 0 --> 10012
-    line [0, 4577, 5021, 7981, 8995, 8995, 9644, 9644, 9986]
+    line [0, 4577, 5021, 7981, 8995, 8995, 9644, 9644, 9986, 10000]
 ```
 
 | Ticket | Pull request | Score after |
@@ -95,14 +95,28 @@ The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
 The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>}` without `FROM`.
 An item is an expression with an optional alias.
-An expression can use integer literals, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
+An expression can use integer literals, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` with a list, `NOT IN` with a list, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
 The precedence of the operators is the table in section 2 of https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
 A comparison gives 1 or 0, and NULL when an operand is NULL.
 `IS NULL` and `IS NOT NULL` give 1 or 0.
 `NOT`, `AND` and `OR` follow the three-valued logic of SQLite: a value is true when it is not 0 and not NULL, `NULL AND 0` is 0, `NULL OR 1` is 1, and `NOT NULL` is NULL.
 A `NOT` can be the operand of another operator, and it then takes the rest of the expression up to the next `AND` or `OR`: `- NOT 0 = 5` is `- (NOT (0 = 5))`, as in SQLite.
 The engine computes both operands of `AND` and `OR`, so an error in the right operand is an error for the statement.
-Each other operator is an error: `~`, `||`, the bit operators, `BETWEEN`, `IN`, `LIKE`, `GLOB`, `ISNULL`, `NOTNULL`, `NOT NULL` as a postfix, `IS DISTINCT FROM`, and `IS` or `IS NOT` with a right side that is not the literal `NULL`.
+`x BETWEEN y AND z` is `x >= y AND x <= z`, from section 6 of https://www.sqlite.org/lang_expr.html, so it is 0 when `y` is larger than `z`, and a NULL operand gives NULL unless the other comparison is false.
+`x NOT BETWEEN y AND z` is the `NOT` of that.
+`x IN (<list>)` follows the matrix of section 8 of the same document: NULL when `x` is NULL, 1 when `x` is equal to an element, NULL when it is equal to none and the list has a NULL, and 0 in each other case.
+`x NOT IN (<list>)` is the `NOT` of that.
+With an empty list, `IN ()` is 0 and `NOT IN ()` is 1, also when `x` is NULL.
+`BETWEEN` and `IN` are in the row of `=` in the precedence table, so `NOT x BETWEEN y AND z` is `NOT (x BETWEEN y AND z)` and `NOT x IN (1)` is `NOT (x IN (1))`.
+The `AND` of a `BETWEEN` is not the logical `AND`: `1 BETWEEN 0 AND 2 AND 0` is `(1 BETWEEN 0 AND 2) AND 0`.
+`BETWEEN` and `IN` compare an integer and a real number by their exact numbers, as `<` and `=` do.
+`IN` with a subquery, with a table name or with a row value is an error.
+An `IN` with all that is on its left is the left operand of an operator of a higher row after its list, as in SQLite: `1 IN (1) + 1` is `(1 IN (1)) + 1`, and `3 + 1 IN (4) * 2` is `((3 + 1) IN (4)) * 2`.
+The engine computes each operand of `BETWEEN` and each element of the list of `IN`.
+A value that the engine does not compute, such as an integer overflow, is an error for the statement, with two exceptions where SQLite's result does not depend on that value: the left operand of an empty list, and the elements of a list in which an element is equal to the left operand.
+So `9223372036854775807 + 1 IN ()` is 0 and `1 IN (1, 9223372036854775807 + 1)` is 1, and `1 IN (2, 9223372036854775807 + 1)` is an error.
+The rules for `BETWEEN` and `IN` are measured on SQLite 3.46.1, and the comments in `src/select.rs` have the queries.
+Each other operator is an error: `~`, `||`, the bit operators, `LIKE`, `GLOB`, `ISNULL`, `NOTNULL`, `NOT NULL` as a postfix, `IS DISTINCT FROM`, and `IS` or `IS NOT` with a right side that is not the literal `NULL`.
 `1 IS NULL + 1` is also an error, because SQLite reads it as `1 IS (NULL + 1)`.
 The arithmetic follows SQLite.
 Division truncates toward zero.
@@ -158,8 +172,9 @@ A function call has 1000 arguments at most, the default since SQLite 3.48.0.
 The expression tree has a height of 1000 at most.
 An integer literal, `NULL` and `COUNT(*)` have height 1, parentheses add nothing, and each operator, `CAST`, `CASE` and function call has the height of its highest part plus 1.
 So a sum of 1000 terms works and a sum of 1001 terms is an error.
+`BETWEEN` and `IN` differ, as measured on SQLite 3.46.1: `x BETWEEN y AND z` has the height of `x` plus 1, `IN` with one element that has no aggregate function counts that element with one level more, each `NOT` form is one level more, and `IN ()` and `NOT IN ()` have height 1.
 An `AND` with the integer literal 0 as an operand has height 1, because SQLite's parser replaces it with the literal 0.
-Score: 9986 of 10012 records pass in `random/expr/slt_good_0.test`.
+Score: 10000 of 10012 records pass in `random/expr/slt_good_0.test`.
 Score: 0 of 10012 records pass in `random/select/slt_good_0.test`. The engine has no tables yet.
 
 ## Rules and checks

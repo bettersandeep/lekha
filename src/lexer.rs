@@ -23,6 +23,8 @@ pub enum Token<'a> {
     LeftParen,
     RightParen,
     Comma,
+    /// The `.` between a table name and a column name.
+    Dot,
 }
 
 /// Returns the tokens of `sql`.
@@ -88,6 +90,20 @@ pub fn lex(sql: &str) -> Result<Vec<Token<'_>>, Error> {
             b'(' => Token::LeftParen,
             b')' => Token::RightParen,
             b',' => Token::Comma,
+            // A `.` that touches a number is a part of a real literal, such as `1.5`, `1.`
+            // and `.5`. There is no real literal, so that is an error and not three tokens.
+            // SQLite 3.46.1 gives the column for `SELECT t . a FROM t`, so white space can
+            // be on the two sides of the `.` of a name.
+            // The text of the error is the one from before the `.` was a token: a test of
+            // `server/src/lib.rs` and a test of `site/wasm/src/lib.rs` compare it.
+            b'.' => {
+                let after_number = matches!(tokens.last(), Some(Token::Integer(_)))
+                    && bytes[start - 1].is_ascii_alphanumeric();
+                if after_number || bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    return Err(Error(format!("unsupported character at byte {start}")));
+                }
+                Token::Dot
+            }
             b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                 while bytes
                     .get(i)
@@ -193,6 +209,26 @@ mod tests {
     }
 
     #[test]
+    fn splits_a_name_with_a_dot() {
+        let name = [Token::Word("tab0"), Token::Dot, Token::Word("col0")];
+        assert_eq!(lex("tab0.col0").unwrap(), name);
+        assert_eq!(lex("tab0 . col0").unwrap(), name);
+        assert_eq!(lex("tab0\n.\tcol0").unwrap(), name);
+        assert_eq!(
+            lex("t.*,1 . a").unwrap(),
+            [
+                Token::Word("t"),
+                Token::Dot,
+                Token::Star,
+                Token::Comma,
+                Token::Integer(1),
+                Token::Dot,
+                Token::Word("a"),
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_unsupported_text() {
         for sql in [
             "9223372036854775808",
@@ -217,7 +253,11 @@ mod tests {
             "1 & 3",
             "~1",
             "1;",
-            "a.b",
+            "1.",
+            "1.a",
+            "a.5",
+            "a1.5",
+            "1.5.2",
             "caf\u{e9}",
             "1\u{a0}+ 1",
         ] {

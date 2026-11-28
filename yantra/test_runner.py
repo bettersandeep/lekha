@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -548,9 +549,36 @@ class TextTest(unittest.TestCase):
         self.assertIn("`/run/input/review-1.md`", prompt)
 
 
+# The script of the one Rust container, written out: the tests compare the exact commands.
+RUST_SCRIPT = (
+    "cp -r /src /tmp/w && cd /tmp/w || exit 64; failed=0; "
+    "echo 'yantra check: start: build of the engine crate'; "
+    "{ cargo fmt --check && cargo clippy --locked --offline --all-targets -- -D warnings && "
+    "cargo test --locked --offline -- --nocapture; } 2>&1 || failed=$((failed + 1)); "
+    "echo 'yantra check: start: build of the crate server/'; "
+    "{ cargo fmt --check --manifest-path server/Cargo.toml && "
+    "cargo clippy --locked --offline --all-targets --manifest-path server/Cargo.toml -- -D warnings && "
+    "cargo test --locked --offline --manifest-path server/Cargo.toml; } 2>&1 || failed=$((failed + 2)); "
+    "echo 'yantra check: start: build of the crate site/wasm/'; "
+    "{ cargo fmt --check --manifest-path site/wasm/Cargo.toml && "
+    "cargo clippy --locked --offline --all-targets --manifest-path site/wasm/Cargo.toml -- -D warnings && "
+    "cargo test --locked --offline --manifest-path site/wasm/Cargo.toml; } 2>&1 || failed=$((failed + 4)); "
+    "exit $failed"
+)
+# The script of the Python container. Its exit code is 0, 1 or 64, and never the exit code of a test.
+SITE_SCRIPT = (
+    "cp -r /src /tmp/w && cd /tmp/w || exit 64; failed=0; "
+    "echo 'yantra check: start: tests of the site (Python tests of site/)'; "
+    "{ python3 -m unittest discover -s site -p 'test_*.py'; } 2>&1 || failed=$((failed + 1)); "
+    "exit $failed"
+)
 FAKE_DOCKER = """#!/bin/sh
 echo "docker $*" >> "$YT_TEST_LOG"
 if [ "$1" = image ]; then exit "${YT_TEST_NO_IMAGE:-0}"; fi
+# YT_TEST_FAIL: a part of the command line. The call that has it fails with YT_TEST_CODE.
+if [ -n "${YT_TEST_FAIL:-}" ]; then
+	case "$*" in *"$YT_TEST_FAIL"*) exit "${YT_TEST_CODE:-1}" ;; esac
+fi
 """
 FAKE_GIT = """#!/bin/sh
 echo "git[$GIT_CONFIG_GLOBAL $GIT_CONFIG_SYSTEM] $*" >> "$YT_TEST_LOG"
@@ -613,7 +641,7 @@ class YtTest(unittest.TestCase):
             code, _, calls = self.yt("status", PATH=path)
             self.assertEqual((code, calls), (0, [git + "status --porcelain"]))
             code, _, calls = self.yt("check", PATH=path)
-            self.assertEqual((code, len(calls), calls[0].split()[0]), (0, 1, "docker"))
+            self.assertEqual((code, len(calls), calls[0].split()[0]), (0, 2, "docker"))
             code, _, calls = self.yt("sqlite", "q.sql", PATH=path)  # sub/q.sql, from the folder sub
             self.assertEqual((code, calls[-1].split()[-1]), (0, "/src/sub/q.sql"))
             self.assertNotIn("evil", calls)
@@ -625,10 +653,43 @@ class YtTest(unittest.TestCase):
 
     def test_check_and_failures(self):
         box = "docker run --rm --network none --pull never -v %s:/src:ro " % self.clone
-        code, _, calls = self.yt("check")
-        self.assertEqual((code, calls), (0, [box + "yantra-rust:1.96.1 sh -c " + runner.BUILD_SCRIPT]))
+        code, err, calls = self.yt("check")
+        # The three Rust crates share one container. The Python tests of site/ need the Python image.
+        wanted = [
+            box + "yantra-rust:1.96.1 sh -c " + RUST_SCRIPT,
+            box + "python:3.13-slim sh -c " + SITE_SCRIPT,
+        ]
+        self.assertEqual((code, err, calls), (0, "", wanted))
         code, _, calls = self.yt("failures", "20")
         self.assertEqual((code, calls), (0, [box + "-e SLT_FAILURES=20 yantra-rust:1.96.1 sh -c " + runner.FAILURES_SCRIPT]))
+
+    def test_check_says_which_crate_failed(self):
+        """The exit code of the Rust container names each crate that failed. No failure stops `yt check`."""
+        engine, server, wasm = "build of the engine crate", "build of the crate server/", "build of the crate site/wasm/"
+        site = "tests of the site (Python tests of site/)"
+        cases = (
+            ("yantra-rust", 1, [engine]),
+            ("yantra-rust", 2, [server]),
+            ("yantra-rust", 4, [wasm]),
+            ("yantra-rust", 5, [engine, wasm]),
+            ("yantra-rust", 7, [engine, server, wasm]),
+            ("yantra-rust", 64, ["build of the Rust crates"]),  # the copy failed: no crate is named
+            ("yantra-rust", 137, ["build of the Rust crates"]),  # a kill: no crate is named
+            ("unittest discover -s site", 101, [site]),
+            ("--network none", 1, [engine, site]),  # both containers fail
+        )
+        for part, exit_code, names in cases:
+            code, err, calls = self.yt("check", YT_TEST_FAIL=part, YT_TEST_CODE=str(exit_code))
+            self.assertEqual((code, len(calls)), (1, 2), names)  # each container ran, also after a failure
+            lines = ["yt check: FAILED: %s (exit code %d of its container)" % (name, exit_code) for name in names]
+            lines.append("yt check: not passed. Each check ran. The FAILED lines name each part that failed.")
+            self.assertEqual(err.splitlines(), lines)
+
+    def test_check_says_when_docker_could_not_start_a_check(self):
+        code, err, calls = self.yt("check", YT_TEST_FAIL="python:3.13-slim", YT_TEST_CODE="125")
+        self.assertEqual((code, len(calls)), (125, 2))
+        self.assertIn("Docker could not start the check `tests of the site (Python tests of site/)`", err)
+        self.assertNotIn("FAILED", err)
 
     def test_sqlite_takes_a_file_inside_the_clone(self):
         for name in ("sub/q.sql", os.path.join(self.clone, "sub", "q.sql"), "sub/../sub/q.sql"):
@@ -839,6 +900,7 @@ class StartTest(unittest.TestCase):
         self.assertEqual(runner.preconditions(), [])
         self.assertIn("docker image inspect " + runner.RUST_IMAGE, self.calls())
         self.assertIn("docker image inspect " + runner.GUARD_IMAGE, self.calls())
+        self.assertIn("docker image inspect " + runner.PYTHON_IMAGE, self.calls())  # the tests of the site need it
 
     def test_a_state_path_that_the_rule_cannot_hold_stops_the_run(self):
         self.addCleanup(setattr, runner, "STATE", runner.STATE)
@@ -859,7 +921,7 @@ class StartTest(unittest.TestCase):
             self.assertEqual(runner.preconditions(), [])
 
     def test_a_missing_image_stops_the_run_before_a_write(self):
-        for image in (runner.RUST_IMAGE, runner.GUARD_IMAGE):
+        for image in (runner.RUST_IMAGE, runner.GUARD_IMAGE, runner.PYTHON_IMAGE):
             os.environ["YT_TEST_MISSING"] = image
             if os.path.exists(self.log):
                 os.remove(self.log)
@@ -1612,6 +1674,174 @@ class AuditTest(unittest.TestCase):
         self.assertEqual((code, result["unreadable"][0]["pr"]), (2, 9))
 
 
+class ChecksTest(unittest.TestCase):
+    """Run.checks, the runner's own check before the push. git and docker are stand-ins."""
+
+    ENGINE = "build of the engine crate"
+    SERVER = "build of the crate server/"
+    WASM = "build of the crate site/wasm/"
+    SITE = "tests of the site (Python tests of site/)"
+
+    RUST = "build of the Rust crates"
+    # The stdout of the Rust container when each crate passes.
+    RUST_OUT = (
+        "yantra check: start: build of the engine crate\nslt: a.test 5/7\n"
+        "yantra check: start: build of the crate server/\nok\n"
+        "yantra check: start: build of the crate site/wasm/\nok\n"
+    )
+
+    def checks(self, fail=None, code=101, rust_out=RUST_OUT):
+        """fail: a part of the docker command line that fails, or a dict of such parts and their exit codes.
+
+        Return (the result of Run.checks, the docker calls, run).
+        """
+        fails = fail if isinstance(fail, dict) else {fail: code} if fail else {}
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.addCleanup(setattr, runner, "STATE", runner.STATE)
+        runner.STATE = state.name
+        run = runner.Run(issue())
+        os.makedirs(os.path.join(run.clone, "tests", "slt"))
+        with open(os.path.join(run.clone, "tests", "slt", "baseline.txt"), "w", encoding="utf-8") as f:
+            f.write("a.test 5\n")
+        run.old = 5
+        calls = []
+
+        def sh(cmd, cwd=None, timeout=300, env=None):
+            calls.append((cmd, timeout))
+            line = " ".join(cmd)
+            for part, exit_code in fails.items():
+                if part in line:
+                    return exit_code, "the output\n", "the error\n"
+            return 0, rust_out if runner.RUST_IMAGE in line else "ok\n", ""
+
+        run.sh = sh
+        run.git = lambda *args: (0, "src/select.rs\n", "")
+        return run.checks(["src/"]), calls, run
+
+    def test_the_rust_crates_share_one_container_with_no_network(self):
+        failed, calls, run = self.checks()
+        self.assertIsNone(failed)
+        self.assertEqual((run.new, run.applicable), (5, 7))
+        box = ["docker", "run", "--rm", "--network", "none", "--pull", "never", "-v", run.clone + ":/src:ro"]
+        wanted = [
+            box + ["yantra-rust:1.96.1", "sh", "-c", RUST_SCRIPT],  # format, clippy and tests of the three crates
+            box + ["python:3.13-slim", "sh", "-c", SITE_SCRIPT],
+        ]
+        self.assertEqual([cmd for cmd, _ in calls[1:]], wanted)  # calls[0] is the guard
+        self.assertEqual(calls[0][0][-4], runner.GUARD_IMAGE)
+        self.assertEqual({timeout for _, timeout in calls}, {runner.CHECK_LIMIT_S})
+        self.assertEqual(runner.RUST_SCRIPT, RUST_SCRIPT)
+        self.assertEqual(runner.SITE_SCRIPT, SITE_SCRIPT)
+
+    def test_a_site_test_that_exits_with_125_is_a_failed_test(self):
+        """125 is the code of Docker that could not start. The script of the site never passes it on."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        copy = "cp -r /src /tmp/w && cd /tmp/w || exit 64"
+        self.assertTrue(runner.SITE_SCRIPT.startswith(copy))
+        # The real script, without the copy of the container, and with a python3 that exits as the tests do.
+        script = "cd %s%s" % (shlex.quote(tmp.name), runner.SITE_SCRIPT[len(copy) :])
+        fake = os.path.join(tmp.name, "python3")
+        for exit_code, wanted in ((0, 0), (1, 1), (125, 1), (137, 1)):
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho tests ran >&2\nexit %d\n" % exit_code)
+            os.chmod(fake, 0o755)
+            env = {"PATH": tmp.name + ":/usr/bin:/bin"}
+            done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, encoding="utf-8")
+            self.assertEqual(done.returncode, wanted, exit_code)
+            # stderr of the tests is below the line of the part, on stdout.
+            self.assertEqual(done.stdout, "yantra check: start: %s\ntests ran\n" % self.SITE)
+        # The copy that failed has its own code. It is not a failed test and not 125.
+        done = subprocess.run(["sh", "-c", "false || exit 64" + runner.SITE_SCRIPT[len(copy) :]])
+        self.assertEqual(done.returncode, runner.COPY_FAILED)
+
+    def test_a_failure_has_the_name_of_its_crate(self):
+        cases = (
+            ({"yantra-rust": 1}, [self.ENGINE]),
+            ({"yantra-rust": 2}, [self.SERVER]),
+            ({"yantra-rust": 4}, [self.WASM]),
+            ({"yantra-rust": 6}, [self.SERVER, self.WASM]),
+            ({"yantra-rust": 64}, [self.RUST]),  # the copy failed: no crate is named
+            ({"yantra-rust": 124}, [self.RUST]),  # the time limit: no crate is named
+            ({"unittest discover -s site": 101}, [self.SITE]),
+        )
+        for fail, names in cases:
+            failed, calls, run = self.checks(fail=fail)
+            self.assertEqual(len(calls), 3, names)  # the guard and both containers: a failure stops nothing
+            self.assertEqual(failed[0], "; ".join(names))
+            listed = ", ".join("`%s`" % name for name in names)
+            # The first line of the file for the agent names each part that failed.
+            self.assertEqual(failed[1].splitlines()[0], "Failed: %s. Each check ran." % listed)
+            label = self.SITE if names == [self.SITE] else self.RUST
+            code = list(fail.values())[0]
+            self.assertIn("Failed in the container `%s` (exit code %d): %s.\n" % (label, code, listed), failed[1])
+            self.assertTrue(failed[1].endswith("\n\nthe output\nthe error\n"))
+            self.assertIsNone(run.new)
+            # The text that starts the fix round of the agent has the names too.
+            wanted = "The check `%s` failed." % "; ".join(names)
+            self.assertIn(wanted, runner.check_text(failed[0], "/run/input/check-1.txt"))
+
+    def test_one_round_gets_each_failure(self):
+        """Two crates and the site fail. The agent gets all three in one file, and not one in each round."""
+        failed, calls, run = self.checks(fail={"yantra-rust": 5, "python:3.13-slim": 1})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(failed[0], "; ".join([self.ENGINE, self.WASM, self.SITE]))
+        first = "Failed: `%s`, `%s`, `%s`. Each check ran." % (self.ENGINE, self.WASM, self.SITE)
+        self.assertEqual(failed[1].splitlines()[0], first)
+        self.assertIn("Failed in the container `%s` (exit code 5): `%s`, `%s`.\n" % (self.RUST, self.ENGINE, self.WASM), failed[1])
+        self.assertIn("Failed in the container `%s` (exit code 1): `%s`.\n" % (self.SITE, self.SITE), failed[1])
+        self.assertEqual(failed[1].count("the output\nthe error\n"), 2)
+
+    def test_the_exit_code_names_the_parts(self):
+        parts = (self.ENGINE, self.SERVER, self.WASM)
+        self.assertEqual(runner.failed_parts(self.RUST, parts, 0), [])
+        self.assertEqual(runner.failed_parts(self.RUST, parts, 3), [self.ENGINE, self.SERVER])
+        self.assertEqual(runner.failed_parts(self.RUST, parts, 7), list(parts))
+        for code in (8, 64, 124, 137, -9):  # no part has this code. It is never read as "passed".
+            self.assertEqual(runner.failed_parts(self.RUST, parts, code), [self.RUST])
+        self.assertEqual(runner.failed_parts(self.SITE, (self.SITE,), 101), [self.SITE])
+
+    def test_the_names_say_what_failed(self):
+        self.assertEqual([label for label, _, _, _ in runner.CHECKS], [self.RUST, self.SITE])
+        self.assertEqual([parts for _, _, _, parts in runner.CHECKS], [(self.ENGINE, self.SERVER, self.WASM), (self.SITE,)])
+
+    def test_the_score_comes_from_the_engine_crate_only(self):
+        """A `slt:` line of a later crate does not count. With no engine crate there is no score."""
+        failed, calls, run = self.checks()
+        self.assertEqual((failed, run.new), (None, 5))
+        # The tests of server/ print a `slt:` line. It is below the line of server/, so the score does not read it.
+        forged = self.RUST_OUT.replace("server/\nok\n", "server/\nslt: b.test 90/90\n")
+        failed, calls, run = self.checks(rust_out=forged)
+        self.assertEqual((failed, run.new, run.applicable), (None, 5, 7))
+        # Without the line of the next part the runner cannot tell where the output of the engine crate ends.
+        failed, calls, run = self.checks(rust_out="slt: a.test 5/7\n")
+        wanted = "the output of the Rust container has no line `yantra check: start: build of the crate server/`"
+        self.assertEqual((failed, run.new), (("score", wanted), None))
+        # A test of the engine crate prints a `slt:` line of its own and then the line of server/ itself.
+        # The real `slt:` line is below that line. The score is not read: the line is there two times.
+        mark = "yantra check: start: build of the crate server/\n"
+        for forged_line in (mark, "\n" + mark):  # also right below the line of the script
+            forged = self.RUST_OUT.replace("slt: a.test 5/7\n", "slt: a.test 5/7\n" + forged_line + "slt: b.test 1/7\n", 1)
+            self.assertEqual(runner.parse_score(forged.split(mark)[0]), (5, 7))  # what the forged cut would give
+            failed, calls, run = self.checks(rust_out=forged)
+            self.assertEqual((failed[0], run.new), ("score", None))
+            self.assertIn("has the line `yantra check: start: build of the crate server/` 2 times", failed[1])
+        forged = self.RUST_OUT.replace(mark, mark + mark, 1)  # two such lines with nothing between them
+        failed, calls, run = self.checks(rust_out=forged)
+        self.assertIn("2 times", failed[1])
+        self.addCleanup(setattr, runner, "CHECKS", runner.CHECKS)
+        runner.CHECKS = runner.CHECKS[1:]  # no check of the engine crate: there is no score
+        failed, calls, run = self.checks()
+        self.assertEqual(failed, ("score", "the test output has no `slt:` line"))
+
+    def test_docker_that_cannot_start_a_check_needs_a_human(self):
+        for part, name in (("yantra-rust", self.RUST), ("python:3.13-slim", self.SITE)):
+            with self.assertRaises(runner.NeedsHuman) as stop:
+                self.checks(fail=part, code=125)
+            self.assertIn("Docker could not start the check `%s`: the error" % name, str(stop.exception))
+
+
 class FlowTest(unittest.TestCase):
     """The loop of Run.work, with each outside step replaced. No process starts."""
 
@@ -1772,7 +2002,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual((state, self.comments), ("needs", ["/agentic_review"]))
 
     def test_failed_checks_use_the_fix_attempts(self):
-        failed = ("build", "error[E0308]: mismatched types")
+        failed = ("build of the crate server/", "error[E0308]: mismatched types")
         state, note, run = self.flow([self.CLEAN], checks=[failed])
         self.assertEqual((state, run.starts, self.pushes), ("ready", 2, 1))
         output = os.path.join(run.dir, "input", "check-1.txt")

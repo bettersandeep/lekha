@@ -35,15 +35,23 @@ enum Sort {
     Value,
 }
 
+/// The expected result of a query record.
+#[derive(Debug, PartialEq)]
+enum Expected {
+    /// One string for each value.
+    Values(Vec<String>),
+    /// `<count> values hashing to <md5>`: the file gives only the number of values and their md5.
+    Hash { count: usize, md5: String },
+}
+
 #[derive(Debug, PartialEq)]
 enum Kind {
     /// `ok` is true for `statement ok` and false for `statement error`.
     Statement { ok: bool },
-    /// `expected` is `None` when the file gives only an md5 hash of the values.
     Query {
         types: Vec<Type>,
         sort: Sort,
-        expected: Option<Vec<String>>,
+        expected: Expected,
     },
 }
 
@@ -55,16 +63,103 @@ struct Record {
     kind: Kind,
 }
 
-/// True for `<N> values hashing to <32 hex chars>`.
-fn is_hash(line: &str) -> bool {
+/// Reads `<N> values hashing to <32 hex chars>`. Returns `None` for each other line.
+/// The md5 is kept as the file writes it.
+fn parse_hash(line: &str) -> Option<Expected> {
     match line.split(' ').collect::<Vec<_>>()[..] {
-        [count, "values", "hashing", "to", hash] => {
-            count.parse::<u64>().is_ok()
-                && hash.len() == 32
-                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        [count, "values", "hashing", "to", hash]
+            if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Some(Expected::Hash {
+                count: count.parse().ok()?,
+                md5: hash.to_string(),
+            })
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// The shift of each step, by round. RFC 1321, section 3.4 and appendix A.3 (`S11` to `S44`).
+const MD5_SHIFTS: [[u32; 4]; 4] = [
+    [7, 12, 17, 22],
+    [5, 9, 14, 20],
+    [4, 11, 16, 23],
+    [6, 10, 15, 21],
+];
+
+/// The table `T[1..64]` of RFC 1321, section 3.4: `T[i]` is the integer part of
+/// `4294967296 * abs(sin(i))`, with `i` in radians. The values are those of appendix A.3.
+const MD5_T: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+/// The md5 digest of `input` as 32 hex characters in lower case. Written from RFC 1321.
+fn md5(input: &[u8]) -> String {
+    // Section 3.1: one bit 1, then bits 0 until the length is 56 bytes modulo 64.
+    let mut message = input.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    // Section 3.2: the length in bits before the padding, as 64 bits, low-order byte first.
+    message.extend_from_slice(&(input.len() as u64).wrapping_mul(8).to_le_bytes());
+    // Section 3.3: the start values of A, B, C and D.
+    let mut state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    // Section 3.4: each block of 16 words, low-order byte first, goes through 4 rounds of 16 steps.
+    for block in message.chunks_exact(64) {
+        let mut x = [0u32; 16];
+        for (word, bytes) in x.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+        for step in 0..64 {
+            // The functions F, G, H and I, and the word of the block that each step uses.
+            let (f, k) = match step / 16 {
+                0 => ((b & c) | (!b & d), step),
+                1 => ((b & d) | (c & !d), (5 * step + 1) % 16),
+                2 => (b ^ c ^ d, (3 * step + 5) % 16),
+                _ => (c ^ (b | !d), (7 * step) % 16),
+            };
+            // a = b + ((a + f + X[k] + T[i]) <<< s), and then the four registers rotate.
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(x[k])
+                .wrapping_add(MD5_T[step]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(MD5_SHIFTS[step / 16][step % 4]));
+        }
+        for (word, add) in state.iter_mut().zip([a, b, c, d]) {
+            *word = word.wrapping_add(add);
+        }
+    }
+    // Section 3.5: the output is A, B, C, D, each with the low-order byte first.
+    state
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The md5 that a test file gives for a list of values: the md5 of the text of each value
+/// with one `\n` after it. `FORMAT.wiki` says only "an MD5 hash of all values". The newline
+/// is measured: issue #73 computed this for the 1,365 hash records of
+/// `random/select/slt_good_0.test` with SQLite 3.49.1, and each hash was equal.
+fn hash_values(values: &[String]) -> String {
+    let mut text = String::new();
+    for value in values {
+        text.push_str(value);
+        text.push('\n');
+    }
+    md5(text.as_bytes())
 }
 
 /// Parses a test file and returns the records that apply to us.
@@ -140,10 +235,12 @@ fn parse(text: &str) -> Result<Vec<Record>, String> {
                 // Without a `----` line the whole body is SQL and the expected result is empty.
                 let split = body.iter().position(|l| *l == "----").unwrap_or(body.len());
                 let values = body.get(split + 1..).unwrap_or_default();
-                let expected = if let [one] = values
-                    && is_hash(one)
-                {
-                    None
+                let hash = match values {
+                    [one] => parse_hash(one),
+                    _ => None,
+                };
+                let expected = if let Some(hash) = hash {
+                    hash
                 } else if values.len() % types.len() != 0 {
                     return Err(format!(
                         "line {line}: {} expected values do not fill rows of {} columns",
@@ -151,7 +248,7 @@ fn parse(text: &str) -> Result<Vec<Record>, String> {
                         types.len()
                     ));
                 } else {
-                    Some(values.iter().map(|v| v.to_string()).collect())
+                    Expected::Values(values.iter().map(|v| v.to_string()).collect())
                 };
                 let kind = Kind::Query {
                     types,
@@ -211,9 +308,10 @@ fn render(value: &Value, ty: Type) -> Option<String> {
     }
 }
 
-/// Compares result rows with the expected values.
+/// Compares result rows with the expected result.
 /// The error says what the engine returned.
-fn compare(rows: &Rows, types: &[Type], sort: Sort, expected: &[String]) -> Result<(), String> {
+/// For a hash it has the count and the md5 that the harness computed from the rows.
+fn compare(rows: &Rows, types: &[Type], sort: Sort, expected: &Expected) -> Result<(), String> {
     let mut rendered = Vec::new();
     for row in rows {
         if row.len() != types.len() {
@@ -239,10 +337,18 @@ fn compare(rows: &Rows, types: &[Type], sort: Sort, expected: &[String]) -> Resu
     if sort == Sort::Value {
         got.sort();
     }
-    if got == expected {
-        Ok(())
-    } else {
-        Err(got.join(", "))
+    // The sort mode is applied before the values are compared or hashed.
+    match expected {
+        Expected::Values(values) if got == *values => Ok(()),
+        Expected::Values(_) => Err(got.join(", ")),
+        Expected::Hash { count, md5 } => {
+            let hash = hash_values(&got);
+            if got.len() == *count && hash == *md5 {
+                Ok(())
+            } else {
+                Err(format!("{} values hashing to {hash}", got.len()))
+            }
+        }
     }
 }
 
@@ -286,14 +392,11 @@ fn run(
     match (&record.kind, result) {
         (Kind::Statement { ok: true }, Ok(_)) | (Kind::Statement { ok: false }, Err(_)) => Ok(()),
         (Kind::Statement { ok: false }, Ok(_)) => Err("no error".to_string()),
-        (Kind::Query { expected: None, .. }, _) => {
-            Err("the harness cannot check an md5 hash".to_string())
-        }
         (
             Kind::Query {
                 types,
                 sort,
-                expected: Some(expected),
+                expected,
             },
             Ok(rows),
         ) => compare(&rows, types, *sort, expected),
@@ -385,9 +488,12 @@ fn slt() {
                     let expected = match &record.kind {
                         Kind::Statement { ok: true } => "ok".to_string(),
                         Kind::Statement { ok: false } => "an error".to_string(),
-                        Kind::Query { expected: None, .. } => "an md5 hash".to_string(),
                         Kind::Query {
-                            expected: Some(values),
+                            expected: Expected::Hash { count, md5 },
+                            ..
+                        } => format!("{count} values hashing to {md5}"),
+                        Kind::Query {
+                            expected: Expected::Values(values),
                             ..
                         } => values.join(", "),
                     };
@@ -415,8 +521,90 @@ fn query(types: Vec<Type>, sort: Sort, expected: &[&str]) -> Kind {
     Kind::Query {
         types,
         sort,
-        expected: Some(expected.iter().map(|v| v.to_string()).collect()),
+        expected: Expected::Values(expected.iter().map(|v| v.to_string()).collect()),
     }
+}
+
+#[test]
+fn md5_gives_the_digests_of_rfc_1321() {
+    // The test suite of RFC 1321, appendix A.5.
+    let suite = [
+        ("", "d41d8cd98f00b204e9800998ecf8427e"),
+        ("a", "0cc175b9c0f1b6a831c399e269772661"),
+        ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        (
+            "abcdefghijklmnopqrstuvwxyz",
+            "c3fcd3d76192e4007dfb496cca67e13b",
+        ),
+        (
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            "d174ab98d277d9f5a5611c2c9f419d9f",
+        ),
+        (
+            "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            "57edf4a22be3c955ac49da2e2107b67a",
+        ),
+    ];
+    for (input, want) in suite {
+        assert_eq!(md5(input.as_bytes()), want, "{input:?}");
+    }
+    // The edges of the padding: the letter `a` repeated.
+    // Issue #73 measured these digests with Python's `hashlib`.
+    let edges = [
+        (55, "ef1772b6dff9a122358552954ad0df65"),
+        (56, "3b0c8ac703f828b04c6c197006d17218"),
+        (63, "b06521f39153d618550606be297466d5"),
+        (64, "014842d480b571495a4a0363793f7367"),
+        (65, "c743a45e0d2e6a95cb859adae0248435"),
+    ];
+    for (length, want) in edges {
+        assert_eq!(md5("a".repeat(length).as_bytes()), want, "{length} bytes");
+    }
+    // `SELECT DISTINCT * FROM tab1 AS cor0` with `query III rowsort` in
+    // `random/select/slt_good_0.test`: the nine values in order after the sort.
+    let values = ["3", "26", "54", "64", "10", "57", "80", "13", "96"].map(String::from);
+    assert_eq!(hash_values(&values), "8d6692e6d41505c3ad42d919bd9ecd0d");
+}
+
+#[test]
+fn hash_is_taken_after_the_sort_mode() {
+    let int = Value::Integer;
+    let sorted = vec![
+        vec![int(3), int(26), int(54)],
+        vec![int(64), int(10), int(57)],
+        vec![int(80), int(13), int(96)],
+    ];
+    let other_order = vec![sorted[2].clone(), sorted[0].clone(), sorted[1].clone()];
+    let types = [Type::Integer; 3];
+    let hash = |count| Expected::Hash {
+        count,
+        md5: "8d6692e6d41505c3ad42d919bd9ecd0d".to_string(),
+    };
+    // With `rowsort` the order of the rows from the engine has no effect on the hash.
+    assert_eq!(compare(&sorted, &types, Sort::Row, &hash(9)), Ok(()));
+    assert_eq!(compare(&other_order, &types, Sort::Row, &hash(9)), Ok(()));
+    // Without a sort the same rows in a different order give a different hash.
+    assert_eq!(compare(&sorted, &types, Sort::None, &hash(9)), Ok(()));
+    let unsorted = compare(&other_order, &types, Sort::None, &hash(9)).unwrap_err();
+    assert!(unsorted.starts_with("9 values hashing to ") && unsorted.len() == 52);
+    assert!(!unsorted.ends_with("8d6692e6d41505c3ad42d919bd9ecd0d"));
+    // `valuesort` sorts the values one by one, so the hash is a different one.
+    assert!(compare(&sorted, &types, Sort::Value, &hash(9)).is_err());
+    // The same md5 with a different count fails. The message has the computed count and hash.
+    assert_eq!(
+        compare(&sorted, &types, Sort::Row, &hash(8)),
+        Err("9 values hashing to 8d6692e6d41505c3ad42d919bd9ecd0d".to_string())
+    );
+    // A different md5 with the same count fails.
+    let wrong = Expected::Hash {
+        count: 9,
+        md5: "00000000000000000000000000000000".to_string(),
+    };
+    assert_eq!(
+        compare(&sorted, &types, Sort::Row, &wrong),
+        Err("9 values hashing to 8d6692e6d41505c3ad42d919bd9ecd0d".to_string())
+    );
 }
 
 #[test]
@@ -448,7 +636,10 @@ fn parse_reads_records_and_conditions() {
             Kind::Query {
                 types: vec![Type::Real],
                 sort: Sort::None,
-                expected: None,
+                expected: Expected::Hash {
+                    count: 30,
+                    md5: "0123456789abcdef0123456789ABCDEF".to_string(),
+                },
             },
         ),
     ];
@@ -510,10 +701,9 @@ fn compare_applies_the_sort_mode() {
     let int = Value::Integer;
     let rows = vec![vec![int(2), int(10)], vec![int(10), int(1)]];
     let types = [Type::Integer, Type::Integer];
-    let check = |sort, expected: &[&str]| {
-        let expected: Vec<String> = expected.iter().map(|v| v.to_string()).collect();
-        compare(&rows, &types, sort, &expected)
-    };
+    let values =
+        |expected: &[&str]| Expected::Values(expected.iter().map(|v| v.to_string()).collect());
+    let check = |sort, expected: &[&str]| compare(&rows, &types, sort, &values(expected));
     assert_eq!(check(Sort::None, &["2", "10", "10", "1"]), Ok(()));
     // Rows and values sort as strings: "10" is before "2".
     assert_eq!(check(Sort::Row, &["10", "1", "2", "10"]), Ok(()));
@@ -524,10 +714,10 @@ fn compare_applies_the_sort_mode() {
     );
     assert!(check(Sort::None, &["2", "10"]).is_err());
     // A row that is too wide or too narrow fails.
-    assert!(compare(&rows, &[Type::Integer], Sort::None, &[]).is_err());
+    assert!(compare(&rows, &[Type::Integer], Sort::None, &values(&[])).is_err());
     // A value that does not fit the column type fails.
     let text = vec![vec![Value::Text("1".to_string())]];
-    assert!(compare(&text, &[Type::Integer], Sort::None, &["1".to_string()]).is_err());
+    assert!(compare(&text, &[Type::Integer], Sort::None, &values(&["1"])).is_err());
 }
 
 #[test]
@@ -540,11 +730,15 @@ fn run_decides_pass_or_fail() {
     let mut one = |_: &str| Ok(vec![vec![Value::Integer(1)]]);
     let mut error = |_: &str| Err("no".to_string());
     let mut panics = |_: &str| -> Result<Rows, String> { panic!("boom") };
-    let hash = Kind::Query {
+    let hash = |count, md5: &str| Kind::Query {
         types: vec![Type::Integer],
         sort: Sort::None,
-        expected: None,
+        expected: Expected::Hash {
+            count,
+            md5: md5.to_string(),
+        },
     };
+    let md5_of_one = hash_values(&["1".to_string()]);
 
     let statement_ok = record(Kind::Statement { ok: true });
     assert_eq!(run(&statement_ok, &mut one), Ok(()));
@@ -565,8 +759,18 @@ fn run_decides_pass_or_fail() {
     assert!(run(&query_one, &mut panics).is_err());
     let query_two = record(query(vec![Type::Integer], Sort::None, &["2"]));
     assert_eq!(run(&query_two, &mut one), Err("1".to_string()));
-    // A hash cannot be checked, so the record fails for each result.
-    assert!(run(&record(hash), &mut one).is_err());
+    // A hash record passes only with the same count and the same md5.
+    let query_hash = record(hash(1, &md5_of_one));
+    assert_eq!(run(&query_hash, &mut one), Ok(()));
+    assert_eq!(run(&query_hash, &mut error), Err("error: no".to_string()));
+    assert!(run(&query_hash, &mut panics).is_err());
+    let message = format!("1 values hashing to {md5_of_one}");
+    assert_eq!(
+        run(&record(hash(2, &md5_of_one)), &mut one),
+        Err(message.clone())
+    );
+    let other_md5 = "0123456789abcdef0123456789abcdef";
+    assert_eq!(run(&record(hash(1, other_md5)), &mut one), Err(message));
 }
 
 #[test]

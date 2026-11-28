@@ -66,7 +66,8 @@ Each change after the seed arrives as a pull request with a Qodo review.
 The files use the sqllogictest format of SQLite.
 A record passes when the engine gives the same result as SQLite.
 Records that are only for other databases do not count.
-A record that gives only an md5 hash of its result counts as failed, because the harness has no md5.
+A record can give its result as `<N> values hashing to <md5>`. It passes when the engine gives the same number of values and the same md5.
+The md5 is 32 hex characters in lower case. A hash line in another form is a line that the harness does not understand.
 The harness fails when it does not understand a line of a test file.
 
 The test prints one line for each file: `slt: <file> <passed>/<applicable>`.

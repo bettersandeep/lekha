@@ -111,8 +111,10 @@ With an empty list, `IN ()` is 0 and `NOT IN ()` is 1, also when `x` is NULL.
 The `AND` of a `BETWEEN` is not the logical `AND`: `1 BETWEEN 0 AND 2 AND 0` is `(1 BETWEEN 0 AND 2) AND 0`.
 `BETWEEN` and `IN` compare an integer and a real number by their exact numbers, as `<` and `=` do.
 `IN` with a subquery, with a table name or with a row value is an error.
-An operator of a higher row after the list of `IN` is an error too: SQLite reads `1 IN (1) + 1` as `(1 IN (1)) + 1`.
-The engine computes each operand of `BETWEEN` and each element of the list of `IN`, so an error in an element that SQLite does not compute is an error for the statement.
+An `IN` with all that is on its left is the left operand of an operator of a higher row after its list, as in SQLite: `1 IN (1) + 1` is `(1 IN (1)) + 1`, and `3 + 1 IN (4) * 2` is `((3 + 1) IN (4)) * 2`.
+The engine computes each operand of `BETWEEN` and each element of the list of `IN`.
+A value that the engine does not compute, such as an integer overflow, is an error for the statement, with two exceptions where SQLite's result does not depend on that value: the left operand of an empty list, and the elements of a list in which an element is equal to the left operand.
+So `9223372036854775807 + 1 IN ()` is 0 and `1 IN (1, 9223372036854775807 + 1)` is 1, and `1 IN (2, 9223372036854775807 + 1)` is an error.
 The rules for `BETWEEN` and `IN` are measured on SQLite 3.46.1, and the comments in `src/select.rs` have the queries.
 Each other operator is an error: `~`, `||`, the bit operators, `LIKE`, `GLOB`, `ISNULL`, `NOTNULL`, `NOT NULL` as a postfix, `IS DISTINCT FROM`, and `IS` or `IS NOT` with a right side that is not the literal `NULL`.
 `1 IS NULL + 1` is also an error, because SQLite reads it as `1 IS (NULL + 1)`.

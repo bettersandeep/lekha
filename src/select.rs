@@ -374,9 +374,30 @@ struct Parser<'a> {
     /// The number of aggregate function calls that the parser read.
     /// `in_list` reads it to know if a list element has an aggregate function in it.
     aggregates: usize,
+    /// The errors of arithmetic that no result needed so far, in the order of the statement.
+    /// `computed` has the rule. `select` returns the first one that is left at the end.
+    deferred: Vec<Error>,
 }
 
 impl<'a> Parser<'a> {
+    /// The value of arithmetic. An error is kept in `deferred`, and the value is then NULL.
+    ///
+    /// Each error of arithmetic here is a value that this engine does not compute and SQLite
+    /// does: a real number after an integer overflow, or an infinity.
+    /// SQLite 3.46.1 gives `real` five times for `SELECT typeof(9223372036854775807 + 1),
+    /// typeof((-9223372036854775807 - 1) / -1), typeof(- (-9223372036854775807 - 1)),
+    /// typeof(9223372036854775807 * 2), typeof(-9223372036854775807 - 2)`, and `real` for the
+    /// `typeof` of the product of 17 times `CAST(9223372036854775807 AS REAL)`.
+    /// So the statement is an error when a result needs that value, and it is not an error
+    /// when SQLite's result does not depend on it. Only `in_list` removes such an error.
+    /// The NULL is a placeholder: a statement with an error that is left returns no value.
+    fn computed(&mut self, result: Result<Option<Num>, Error>) -> Option<Num> {
+        result.unwrap_or_else(|error| {
+            self.deferred.push(error);
+            None
+        })
+    }
+
     fn peek(&self) -> Option<Token<'a>> {
         self.tokens.get(self.pos).copied()
     }
@@ -477,6 +498,8 @@ impl<'a> Parser<'a> {
     /// SQLite 3.46.1 reads `1 IS NULL + 1` as `1 IS (NULL + 1)` and gives 0.
     /// That is an error here. So are `IS DISTINCT FROM` and each other right side.
     fn equality(&mut self) -> Result<Node, Error> {
+        // `left` is all that this call read, so each error of `left` is after this mark.
+        let start = self.deferred.len();
         let mut left = self.comparison()?;
         loop {
             if let Some(op @ (Token::Equal | Token::NotEqual)) = self.peek() {
@@ -511,17 +534,29 @@ impl<'a> Parser<'a> {
                     left = self.between(left, not == 1)?;
                 } else if self.word_at(not, "IN") {
                     self.pos += not + 1;
-                    left = self.in_list(left, not == 1)?;
-                    // SQLite 3.46.1 gives `2, 2, 0, 5` for `SELECT 1 IN (1) + 1,
-                    // 3 + 1 IN (4) * 2, 1 IN (1) < 1, 1 IN (1) * 5`: the IN with all that is
-                    // on its left is the left operand of the operator of a higher row.
-                    // That is not built, so it is an error.
-                    if self.at_higher_row() {
-                        return Err(Error(
-                            "an operator of a higher row after the list of IN is not supported"
-                                .to_string(),
-                        ));
-                    }
+                    left = self.in_list(left, not == 1, start)?;
+                    // The IN with all that is on its left is the left operand of an operator
+                    // of a higher row that comes after the list. Those operators then group
+                    // by their own rows, and the next operator of the row of `=` has all of
+                    // it as its left operand. Measured on SQLite 3.46.1:
+                    // - `SELECT 1 IN (1) + 1, 3 + 1 IN (4) * 2, 1 IN (1) < 1, 1 IN (1) * 5`
+                    //   gives `2, 2, 0, 5`.
+                    // - `SELECT 1 IN (1) + 2 * 3, 1 IN (1) * 2 + 3, 1 IN (1) + 1 = 2,
+                    //   0 = 1 IN (1) + 1, 2 + 1 IN (3) + 1, 5 < 1 IN (1) + 1` gives
+                    //   `7, 5, 1, 1, 2, 1`.
+                    // - `SELECT NOT 1 IN (1) + 1, 1 IN (1) + 1 IN (2), 1 NOT IN (2) + 1,
+                    //   1 IN () + 1, 1 IN (1) - 1 AND 1, 1 IN (1) < 2 + 3` gives
+                    //   `0, 1, 2, 1, 0, 1`.
+                    // - `SELECT 1 IN (1) + 1 BETWEEN 2 AND 2, 1 BETWEEN 0 AND 1 IN (1) + 1,
+                    //   1 IN (1) + 1 IS NULL, 1 IN (1) + 4 / 2, 1 IN (1) >= 1 < 1` gives
+                    //   `1, 2, 0, 3, 0`.
+                    // The height is the height of a binary operator: with `G` of height 999
+                    // and `F` of height 998, `1 IN (2, G) + 1`, `1 IN (2, F) + 1 < 5` and
+                    // `1 IN (2) + H` are errors, and `1 IN (2, F) + 1`, `1 IN (2) + G` and
+                    // `1 IN () + G` work.
+                    left = self.term_rest(left)?;
+                    left = self.sum_rest(left)?;
+                    left = self.comparison_rest(left)?;
                 } else {
                     return Ok(left);
                 }
@@ -641,11 +676,30 @@ impl<'a> Parser<'a> {
     ///
     /// Only a list in parentheses is supported. A subquery and a table name on the right
     /// side give a value in SQLite and an error here, and so does a row value on a side.
-    /// Each element is computed, so an error in an element is an error for the statement.
-    /// SQLite 3.46.1 stops at the first element that is equal:
-    /// `SELECT 1 IN (1, abs(-9223372036854775807 - 1))` gives 1 there.
-    /// It does not compute the left operand of an empty list:
-    /// `SELECT abs(-9223372036854775807 - 1) IN ()` gives 0 there.
+    ///
+    /// A value that this engine does not compute is an error of arithmetic in `deferred`, and
+    /// `computed` says why SQLite has a value there. `start` is the length of `deferred`
+    /// before the left operand. Two results do not depend on such a value:
+    /// - An empty list. SQLite 3.46.1 gives `0, 1, 0, 0` for `SELECT
+    ///   9223372036854775807 + 1 IN (), 9223372036854775807 + 1 NOT IN (),
+    ///   1 = 9223372036854775807 + 1 IN (), 2 * (9223372036854775807 + 1) IN ()`. It does not
+    ///   compute the left operand at all: `SELECT abs(-9223372036854775807 - 1) IN ()` gives 0.
+    ///   So the errors of the left operand are removed.
+    /// - A list with an element that is equal to a left operand that is not NULL. The result
+    ///   is true for each value of the other elements. SQLite 3.46.1 gives `1, 1, 1, 1, 0` for
+    ///   `SELECT 1 IN (1, 9223372036854775807 + 1), 1 IN (9223372036854775807 + 1, 1),
+    ///   1 IN (9223372036854775807 + 1, 1, 2), 1 IN (2, 1, 9223372036854775807 + 1),
+    ///   1 NOT IN (9223372036854775807 + 1, 1)`. So the errors of the elements are removed.
+    ///   An element with an error has no value, so it is never the element that is equal:
+    ///   `SELECT 1 IN (COALESCE(9223372036854775807 + 1, 1))` gives 0 there and an error here.
+    ///
+    /// In each other case the error stays: SQLite 3.46.1 gives `0, NULL` for
+    /// `SELECT 1 IN (2, 9223372036854775807 + 1), NULL IN (9223372036854775807 + 1)`, and they
+    /// are errors here.
+    /// This is not the rule for an element that is an error in SQLite too. No such element can
+    /// be written here. For `abs(-9223372036854775807 - 1)` as `E`, SQLite 3.46.1 gives 1 for
+    /// `1 IN (1, E)` and "integer overflow" for `1 IN (E, 1)`, `1 IN (2, 1, E)` and
+    /// `NULL IN (1, E)`.
     /// A list has no limit on its length here. SQLite 3.46.1 gives 1 for a list of 2001
     /// elements, so the limit of the result columns is not a limit of the list.
     ///
@@ -669,7 +723,7 @@ impl<'a> Parser<'a> {
     ///   height 1: 999 `~` before `(1 IN ())` and before `(1 NOT IN ())` work, and `H IN ()`
     ///   works. The 0 is the literal 0 for `AND`: `H AND 1 IN ()` and `1 IN () AND H` work,
     ///   and `H AND 1 NOT IN ()` and `H AND 1 IN (2)` are errors.
-    fn in_list(&mut self, x: Node, not: bool) -> Result<Node, Error> {
+    fn in_list(&mut self, x: Node, not: bool, start: usize) -> Result<Node, Error> {
         if self.peek() != Some(Token::LeftParen) {
             return Err(Error(
                 "IN with a right side that is not a list in parentheses is not supported"
@@ -679,6 +733,7 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         if self.peek() == Some(Token::RightParen) {
             self.pos += 1;
+            self.deferred.truncate(start);
             return Ok(Node {
                 value: Some(Num::Int(i64::from(not))),
                 height: 1,
@@ -686,19 +741,25 @@ impl<'a> Parser<'a> {
             });
         }
         let aggregates = self.aggregates;
+        // The length of `deferred` before the list.
+        let list = self.deferred.len();
         let mut count = 0;
         // The height of the highest element.
         let mut below = 0;
         let mut found = false;
         let mut has_null = false;
         loop {
+            let before = self.deferred.len();
             let element = self.expr()?;
             count += 1;
             below = below.max(element.height);
-            match (x.value, element.value) {
-                (Some(left), Some(right)) => found |= equal(left, right)?,
-                (_, None) => has_null = true,
-                (None, Some(_)) => {}
+            // An element with an error has no value: it is not equal and it is not a NULL.
+            if self.deferred.len() == before {
+                match (x.value, element.value) {
+                    (Some(left), Some(right)) => found |= equal(left, right)?,
+                    (_, None) => has_null = true,
+                    (None, Some(_)) => {}
+                }
             }
             match self.peek() {
                 Some(Token::Comma) => self.pos += 1,
@@ -707,6 +768,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos += 1;
+        if found {
+            self.deferred.truncate(list);
+        }
         // The unary `+` that SQLite's parser puts on one constant element.
         if count == 1 && self.aggregates == aggregates {
             below = Node::above(None, below)?.height;
@@ -732,7 +796,12 @@ impl<'a> Parser<'a> {
     ///
     /// SQLite 3.46.1: `SELECT 1 < 2 < 3, 3 > 2 > 1, 1 = 2 < 3, 0 = 1 < 2` gives `1, 0, 1, 0`.
     fn comparison(&mut self) -> Result<Node, Error> {
-        let mut left = self.sum()?;
+        let left = self.sum()?;
+        self.comparison_rest(left)
+    }
+
+    /// The operators of `comparison` after the left operand `left`.
+    fn comparison_rest(&mut self, mut left: Node) -> Result<Node, Error> {
         while let Some(
             op @ (Token::Less | Token::LessEqual | Token::Greater | Token::GreaterEqual),
         ) = self.peek()
@@ -749,28 +818,34 @@ impl<'a> Parser<'a> {
 
     /// `term {(+ | -) term}`
     fn sum(&mut self) -> Result<Node, Error> {
-        let mut left = self.term()?;
+        let left = self.term()?;
+        self.sum_rest(left)
+    }
+
+    /// The operators of `sum` after the left operand `left`.
+    fn sum_rest(&mut self, mut left: Node) -> Result<Node, Error> {
         while let Some(op @ (Token::Plus | Token::Minus)) = self.peek() {
             self.pos += 1;
             let right = self.term()?;
-            left = Node::above(
-                apply(op, left.value, right.value)?,
-                left.height.max(right.height),
-            )?;
+            let value = self.computed(apply(op, left.value, right.value));
+            left = Node::above(value, left.height.max(right.height))?;
         }
         Ok(left)
     }
 
     /// `unary {(* | / | %) unary}`
     fn term(&mut self) -> Result<Node, Error> {
-        let mut left = self.unary()?;
+        let left = self.unary()?;
+        self.term_rest(left)
+    }
+
+    /// The operators of `term` after the left operand `left`.
+    fn term_rest(&mut self, mut left: Node) -> Result<Node, Error> {
         while let Some(op @ (Token::Star | Token::Slash | Token::Percent)) = self.peek() {
             self.pos += 1;
             let right = self.unary()?;
-            left = Node::above(
-                apply(op, left.value, right.value)?,
-                left.height.max(right.height),
-            )?;
+            let value = self.computed(apply(op, left.value, right.value));
+            left = Node::above(value, left.height.max(right.height))?;
         }
         Ok(left)
     }
@@ -1012,7 +1087,10 @@ impl<'a> Parser<'a> {
                 // `typeof(- CAST(1 AS REAL))` and `-3.5` for
                 // `CAST(- (CAST(7 AS REAL) / 2) AS TEXT)`.
                 let value = match operand.value {
-                    Some(Num::Int(v)) => Some(Num::Int(v.checked_neg().ok_or_else(overflow)?)),
+                    Some(Num::Int(v)) => {
+                        let negated = v.checked_neg().map(|v| Some(Num::Int(v)));
+                        self.computed(negated.ok_or_else(overflow))
+                    }
                     Some(Num::Real(v)) => Some(Num::Real(-v)),
                     None => None,
                 };
@@ -1088,6 +1166,7 @@ pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
         depth: 0,
         in_aggregate: false,
         aggregates: 0,
+        deferred: Vec::new(),
     };
     if !parser.keyword("SELECT") {
         return Err(parser.unexpected());
@@ -1119,6 +1198,10 @@ pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
     }
     if parser.pos < parser.tokens.len() {
         return Err(parser.unexpected());
+    }
+    // A result needed a value that the engine did not compute.
+    if let Some(error) = parser.deferred.into_iter().next() {
+        return Err(error);
     }
     Ok(row)
 }
@@ -3289,6 +3372,131 @@ mod tests {
         );
     }
 
+    /// Finding 1 of the review of ticket #69. Each value is measured on SQLite 3.46.1.
+    #[test]
+    fn in_is_the_left_operand_of_an_operator_of_a_higher_row() {
+        assert_eq!(
+            run("SELECT 1 IN (1) + 1, 3 + 1 IN (4) * 2, 1 IN (1) < 1, 1 IN (1) * 5"),
+            ints(&[2, 2, 0, 5])
+        );
+        assert_eq!(
+            run(
+                "SELECT 1 IN (1) + 2 * 3, 1 IN (1) * 2 + 3, 1 IN (1) + 1 = 2, 0 = 1 IN (1) + 1, \
+                 2 + 1 IN (3) + 1, 5 < 1 IN (1) + 1"
+            ),
+            ints(&[7, 5, 1, 1, 2, 1])
+        );
+        assert_eq!(
+            run(
+                "SELECT NOT 1 IN (1) + 1, 1 IN (1) + 1 IN (2), 1 NOT IN (2) + 1, 1 IN () + 1, \
+                 1 IN (1) - 1 AND 1, 1 IN (1) < 2 + 3"
+            ),
+            ints(&[0, 1, 2, 1, 0, 1])
+        );
+        assert_eq!(
+            run(
+                "SELECT 1 IN (1) + 1 BETWEEN 2 AND 2, 1 BETWEEN 0 AND 1 IN (1) + 1, \
+                 1 IN (1) + 1 IS NULL, 1 IN (1) + 4 / 2, 1 IN (1) >= 1 < 1"
+            ),
+            ints(&[1, 2, 0, 3, 0])
+        );
+        assert_eq!(
+            run(
+                "SELECT 1 IN (1) - - 1, 1 IN (1) / 2, 7 IN (7) % 2, 1 IN (2) <= 0, 1 IN (1) > 0, \
+                 1 BETWEEN 1 IN (1) + 0 AND 2, 1 IN (1) + NOT 0 = 5"
+            ),
+            ints(&[2, 0, 1, 1, 1, 1, 2])
+        );
+        assert_eq!(
+            run("SELECT 1 IN (1) + 1 * 2 < 4 = 1, 2 IN (2) * 3 - 1 IN (2), \
+                 1 IN (1) + 1 NOT IN (2) + 5"),
+            ints(&[1, 1, 5])
+        );
+        // The height. SQLite 3.46.1 is measured with a chain of `~`, which is not built
+        // here. A sum of `n` terms in parentheses has the same height `n`.
+        let sum = |terms: usize| format!("({})", vec!["1"; terms].join(" + "));
+        let too_large = "Expression tree is too large (maximum depth 1000)";
+        for sql in [
+            format!("SELECT 1 IN (2, {}) + 1", sum(999)),
+            format!("SELECT 1 IN (2, {}) + 1 < 5", sum(998)),
+            format!("SELECT 1 IN (2) + {}", sum(1000)),
+        ] {
+            assert_eq!(select(&sql).unwrap_err().to_string(), too_large);
+        }
+        assert_eq!(
+            run(&format!("SELECT 1 IN (2, {}) + 1", sum(998))),
+            ints(&[1])
+        );
+        assert_eq!(
+            run(&format!("SELECT 1 IN (2) + {}", sum(999))),
+            ints(&[999])
+        );
+        assert_eq!(run(&format!("SELECT 1 IN () + {}", sum(999))), ints(&[999]));
+    }
+
+    /// Finding 4 of the review of ticket #69. Each value is measured on SQLite 3.46.1.
+    #[test]
+    fn in_does_not_need_a_value_that_cannot_change_its_result() {
+        // An empty list does not need its left operand.
+        assert_eq!(
+            run(
+                "SELECT 9223372036854775807 + 1 IN (), 9223372036854775807 + 1 NOT IN (), \
+                 1 = 9223372036854775807 + 1 IN (), 2 * (9223372036854775807 + 1) IN ()"
+            ),
+            ints(&[0, 1, 0, 0])
+        );
+        // An element that is equal decides, before or after the element with the overflow.
+        assert_eq!(
+            run(
+                "SELECT 1 IN (1, 9223372036854775807 + 1), 1 IN (9223372036854775807 + 1, 1), \
+                 1 IN (9223372036854775807 + 1, 1, 2), 1 IN (2, 1, 9223372036854775807 + 1), \
+                 1 NOT IN (9223372036854775807 + 1, 1)"
+            ),
+            ints(&[1, 1, 1, 1, 0])
+        );
+        // Each kind of overflow, and an IN inside and after.
+        assert_eq!(
+            run("SELECT 1 IN (1, (-9223372036854775807 - 1) / -1), \
+                 1 IN (1, - (-9223372036854775807 - 1)), 1 IN (1, 9223372036854775807 * 2), \
+                 1 IN (1, -9223372036854775807 - 2)"),
+            ints(&[1, 1, 1, 1])
+        );
+        assert_eq!(
+            run("SELECT (9223372036854775807 + 1 IN (1)) IN (), \
+                 1 IN (1, 9223372036854775807 + 1 IN (5)), 1 IN (1, 9223372036854775807 + 1) + 1, \
+                 9223372036854775807 + 1 NOT IN () + 1"),
+            ints(&[0, 1, 2, 2])
+        );
+        // The product of 17 real numbers is an infinity in SQLite.
+        let infinity = ["CAST(9223372036854775807 AS REAL)"; 17].join(" * ");
+        assert_eq!(
+            run(&format!("SELECT 1 IN (1, {infinity}), {infinity} IN ()")),
+            ints(&[1, 0])
+        );
+        // The result needs the value, so the error stays. SQLite 3.46.1 gives `0, NULL, 0`
+        // for the first three, 0 for the fourth, and a real number for the others.
+        for sql in [
+            "SELECT 1 IN (2, 9223372036854775807 + 1)",
+            "SELECT NULL IN (9223372036854775807 + 1)",
+            "SELECT 1 IN (COALESCE(9223372036854775807 + 1, 1))",
+            "SELECT 9223372036854775807 + 1 IN (1)",
+            "SELECT 9223372036854775807 + 1",
+            "SELECT 1, 9223372036854775807 + 1, 1 IN ()",
+            "SELECT 9223372036854775807 + 1 + (1 IN ())",
+        ] {
+            assert_eq!(
+                select(sql).unwrap_err().to_string(),
+                "integer overflow",
+                "{sql}"
+            );
+        }
+        // An error of the syntax in an element that is not needed is still an error.
+        // SQLite 3.46.1 gives a syntax error and "misuse of aggregate function COUNT()".
+        for sql in ["SELECT 1 IN (1, 5 5)", "SELECT 1 IN (1, COUNT(COUNT(*)))"] {
+            assert!(select(sql).is_err(), "no error: {sql}");
+        }
+    }
+
     #[test]
     fn unsupported_forms_of_between_and_in_are_errors() {
         for sql in [
@@ -3299,24 +3507,9 @@ mod tests {
             // A row value.
             "SELECT (1, 2) IN ((1, 2))",
             "SELECT (1, 2) BETWEEN (0, 0) AND (3, 3)",
-            // The IN is the left operand of an operator of a higher row.
-            "SELECT 1 IN (1) + 1",
-            "SELECT 3 + 1 IN (4) * 2",
-            "SELECT 1 IN (1) < 1",
-            "SELECT 1 NOT IN (2) - 1",
-            "SELECT 1 IN () + 1",
-            "SELECT NOT 1 IN (1) / 1",
-            "SELECT 1 IN (1) % 1",
-            "SELECT 1 IN (1) <= 0",
-            "SELECT 1 IN (1) > 0",
-            "SELECT 1 IN (1) >= 2",
-            "SELECT 1 BETWEEN 0 AND 1 IN (1) + 1",
-            "SELECT 1 BETWEEN 1 IN (1) + 1 AND 3",
-            // SQLite does not compute the element after the one that is equal, and it does
-            // not compute the left operand of an empty list.
+            // The function `abs` is not built.
             "SELECT 1 IN (1, abs(-9223372036854775807 - 1))",
-            "SELECT 1 IN (1, 9223372036854775807 + 1)",
-            "SELECT 9223372036854775807 + 1 IN ()",
+            "SELECT abs(-9223372036854775807 - 1) IN ()",
             // Postfix operators that are not built.
             "SELECT 1 IN (1) NOT NULL",
             "SELECT 1 IN (1) ISNULL",
@@ -3351,10 +3544,6 @@ mod tests {
         assert_eq!(
             select("SELECT 1 IN t").unwrap_err().to_string(),
             "IN with a right side that is not a list in parentheses is not supported"
-        );
-        assert_eq!(
-            select("SELECT 1 IN (1) + 1").unwrap_err().to_string(),
-            "an operator of a higher row after the list of IN is not supported"
         );
         // A `BETWEEN` in `y` is one level of nesting. This is the engine's own limit, and
         // these statements are not measured on SQLite.

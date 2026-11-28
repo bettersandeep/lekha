@@ -10,6 +10,7 @@ The page runs the engine in your browser, and its second button asks the same en
 **Score: 9,986 of 10,012** queries of one SQLite test file give the same answer as SQLite.
 On 20,024 more queries that the agents never saw, 19,987 are right and 0 give a wrong value.
 Each miss is an error that says "not supported".
+A second test file, with 10,012 queries on tables and joins, is in the measure too: 0 of them pass, because the engine has no tables yet.
 
 ```mermaid
 xychart-beta
@@ -84,8 +85,11 @@ The number must not go down.
 `tests/slt/random/expr/slt_good_0.test` is the file `test/random/expr/slt_good_0.test` from https://github.com/gregrahn/sqllogictest at commit `c93ac416f05635ff5cc490009add936d9753d01d`.
 That repository is a git mirror of https://www.sqlite.org/sqllogictest/.
 The sha256 of the file is `90af1bebe0f8320c0221907bd7bcf1942c5bdf9ba9cf95642fe851136b9db42c`.
-The licence of the file is in `tests/slt/COPYRIGHT.md`.
-The author offers GPL, BSD, MIT or CC0, and this repo uses the file under MIT.
+`tests/slt/random/select/slt_good_0.test` is the file `test/random/select/slt_good_0.test` from the same repository at the same commit.
+Each of its queries reads from a table, and 1,297 of them read from two or more tables.
+The sha256 of the file is `ac3221c9a510007545b561ce2fe625b982c43df4d9d305d2e1d8d2f0048834c3`.
+The licence of the files is in `tests/slt/COPYRIGHT.md`.
+The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
 ## Status
 
@@ -156,6 +160,7 @@ An integer literal, `NULL` and `COUNT(*)` have height 1, parentheses add nothing
 So a sum of 1000 terms works and a sum of 1001 terms is an error.
 An `AND` with the integer literal 0 as an operand has height 1, because SQLite's parser replaces it with the literal 0.
 Score: 9986 of 10012 records pass in `random/expr/slt_good_0.test`.
+Score: 0 of 10012 records pass in `random/select/slt_good_0.test`. The engine has no tables yet.
 
 ## Rules and checks
 

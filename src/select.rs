@@ -371,6 +371,9 @@ struct Parser<'a> {
     depth: usize,
     /// True while the parser reads the argument of an aggregate function.
     in_aggregate: bool,
+    /// The number of aggregate function calls that the parser read.
+    /// `in_list` reads it to know if a list element has an aggregate function in it.
+    aggregates: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -404,7 +407,8 @@ impl<'a> Parser<'a> {
     ///
     /// The precedence of the operators is the table in section 2 of
     /// https://www.sqlite.org/lang_expr.html. From the lowest to the highest:
-    /// `OR`, `AND`, `NOT`, the row of `=` and `IS`, the row of `<`, `+ -`, `* / %`, unary.
+    /// `OR`, `AND`, `NOT`, the row of `=`, `IS`, `BETWEEN` and `IN`, the row of `<`, `+ -`,
+    /// `* / %`, unary.
     /// Operators of one row group from left to right.
     ///
     /// The three-valued logic is from https://www.sqlite.org/nulls.html and from SQLite 3.46.1:
@@ -457,7 +461,12 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// `comparison {(= | == | <> | !=) comparison | IS [NOT] NULL}`
+    /// `comparison {(= | == | <> | !=) comparison | IS [NOT] NULL
+    /// | [NOT] BETWEEN equality AND comparison | [NOT] IN ( [expr {, expr}] )}`
+    ///
+    /// `BETWEEN` and `IN` are in the row of `=` too. `between` and `in_list` have their rules.
+    /// SQLite 3.46.1: `SELECT 2 = 2 BETWEEN 1 AND 1, 3 < 2 BETWEEN 0 AND 0, 1 = 2 IN (0),
+    /// 1 < 2 IN (1), 1 IS NULL IN (0), 2 IN (2) BETWEEN 1 AND 1` gives `1, 1, 1, 1, 1, 1`.
     ///
     /// `IS` and `IS NOT` are in the row of `=`, so they group from left to right with it.
     /// SQLite 3.46.1: `SELECT 1 = 2 IS NULL, NULL IS NULL = 1, NULL IS NULL IS NULL` gives `0, 1, 0`.
@@ -484,18 +493,7 @@ impl<'a> Parser<'a> {
                         "IS with a right side that is not NULL is not supported".to_string(),
                     ));
                 }
-                if let Some(
-                    Token::Plus
-                    | Token::Minus
-                    | Token::Star
-                    | Token::Slash
-                    | Token::Percent
-                    | Token::Less
-                    | Token::LessEqual
-                    | Token::Greater
-                    | Token::GreaterEqual,
-                ) = self.peek()
-                {
+                if self.at_higher_row() {
                     return Err(Error(
                         "IS with a right side that is not NULL is not supported".to_string(),
                     ));
@@ -505,8 +503,228 @@ impl<'a> Parser<'a> {
                     left.height,
                 )?;
             } else {
-                return Ok(left);
+                // `NOT BETWEEN` and `NOT IN`. Each other `NOT` after an operand is not read
+                // here, so `1 NOT NULL` stays an error.
+                let not = usize::from(self.at("NOT"));
+                if self.word_at(not, "BETWEEN") {
+                    self.pos += not + 1;
+                    left = self.between(left, not == 1)?;
+                } else if self.word_at(not, "IN") {
+                    self.pos += not + 1;
+                    left = self.in_list(left, not == 1)?;
+                    // SQLite 3.46.1 gives `2, 2, 0, 5` for `SELECT 1 IN (1) + 1,
+                    // 3 + 1 IN (4) * 2, 1 IN (1) < 1, 1 IN (1) * 5`: the IN with all that is
+                    // on its left is the left operand of the operator of a higher row.
+                    // That is not built, so it is an error.
+                    if self.at_higher_row() {
+                        return Err(Error(
+                            "an operator of a higher row after the list of IN is not supported"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    return Ok(left);
+                }
             }
+        }
+    }
+
+    /// True if the token at `offset` after the next token is `keyword`.
+    fn word_at(&self, offset: usize, keyword: &str) -> bool {
+        matches!(
+            self.tokens.get(self.pos + offset),
+            Some(Token::Word(w)) if w.eq_ignore_ascii_case(keyword)
+        )
+    }
+
+    /// True if the next token is a binary operator of a row above the row of `=`.
+    fn at_higher_row(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(
+                Token::Plus
+                    | Token::Minus
+                    | Token::Star
+                    | Token::Slash
+                    | Token::Percent
+                    | Token::Less
+                    | Token::LessEqual
+                    | Token::Greater
+                    | Token::GreaterEqual
+            )
+        )
+    }
+
+    /// The rest of `x [NOT] BETWEEN y AND z`. The parser is after `BETWEEN`.
+    ///
+    /// Section 6 of https://www.sqlite.org/lang_expr.html: "The BETWEEN operator is logically
+    /// equivalent to a pair of comparisons. "x BETWEEN y AND z" is equivalent to
+    /// "x>=y AND x<=z" except that with BETWEEN, the x expression is only evaluated once."
+    /// So the result is the three-valued `AND` of the two comparisons, and `compare` has the
+    /// rules for an integer and a real number.
+    /// SQLite 3.46.1 gives `1, 1, 1, 0, 0` for `SELECT 1 BETWEEN 0 AND 2, 0 BETWEEN 0 AND 2,
+    /// 2 BETWEEN 0 AND 2, 3 BETWEEN 0 AND 2, 1 BETWEEN 2 AND 0`, and `NULL, NULL, NULL, 0, 0`
+    /// for `SELECT NULL BETWEEN 0 AND 2, 1 BETWEEN NULL AND 2, 1 BETWEEN 0 AND NULL,
+    /// 1 BETWEEN 2 AND NULL, 1 BETWEEN NULL AND 0`.
+    /// `NOT BETWEEN` is the `NOT` of that: 0 and 1 change places and NULL stays NULL.
+    ///
+    /// `BETWEEN` is in the row of `=` in the precedence table of section 2 of that document.
+    /// The parts, measured on SQLite 3.46.1:
+    /// - `y` takes each operator above the logical `AND`, also a `NOT` and one of the row of
+    ///   `=`: `SELECT 1 BETWEEN 2 = 2 AND 2, 1 BETWEEN 1 BETWEEN 0 AND 2 AND 3,
+    ///   1 BETWEEN NOT 0 AND 2` gives `1, 1, 1`. With an `OR` in `y` there is no `AND` for the
+    ///   `BETWEEN`: `SELECT 1 BETWEEN 0 OR 1 AND 2` gives "incomplete input".
+    /// - `z` takes the operators of the rows above the row of `=`, and the next operator of
+    ///   the row of `=` has the whole `BETWEEN` as its left operand:
+    ///   `SELECT 0 BETWEEN 0 AND 2 < 1, 5 BETWEEN 0 AND 2 + 3, 1 BETWEEN 0 AND 2 = 1,
+    ///   1 BETWEEN 0 AND 2 IS NULL` gives `1, 1, 1, 0`.
+    /// - So the `AND` after `z` is the logical one:
+    ///   `SELECT 1 BETWEEN 0 AND 2 AND 0, 3 BETWEEN 0 AND 5 AND 1` gives `0, 1`.
+    ///
+    /// The height, measured on SQLite 3.46.1 with the `H` and `G` of the comment of `Node`:
+    /// `BETWEEN` has the height of `x` plus 1, and `y` and `z` do not count.
+    /// `H BETWEEN 1 AND 2` and `- (G BETWEEN 1 AND 2)` are errors, and `G BETWEEN 1 AND 2`,
+    /// `- (1 BETWEEN H AND 2)` and `- (1 BETWEEN 1 AND H)` work.
+    /// `NOT BETWEEN` is one level more: `G NOT BETWEEN 1 AND 2` is an error, the same with an
+    /// `x` of height 998 works, and `- - (1 NOT BETWEEN H AND H)` works.
+    ///
+    /// A `BETWEEN` in `y` is a recursion of the parser that does not go through `unary`, so
+    /// it counts for `MAX_DEPTH` here.
+    /// The three operands are computed in each case. SQLite 3.46.1 does that too:
+    /// `SELECT 1 BETWEEN 2 AND abs(-9223372036854775807 - 1)` gives "integer overflow".
+    fn between(&mut self, x: Node, not: bool) -> Result<Node, Error> {
+        if self.depth == MAX_DEPTH {
+            return Err(Error("the expression is nested too deep".to_string()));
+        }
+        self.depth += 1;
+        let low = self.equality()?;
+        self.depth -= 1;
+        if !self.keyword("AND") {
+            return Err(self.unexpected());
+        }
+        let high = self.comparison()?;
+        let above_low = compare(Token::GreaterEqual, x.value, low.value)?;
+        let below_high = compare(Token::LessEqual, x.value, high.value)?;
+        let inside = match (above_low.map(Num::truth), below_high.map(Num::truth)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        let node = Node::above(inside.map(|v| Num::Int(i64::from(v))), x.height)?;
+        if not {
+            Node::above(inside.map(|v| Num::Int(i64::from(!v))), node.height)
+        } else {
+            Ok(node)
+        }
+    }
+
+    /// The rest of `x [NOT] IN ( [expr {, expr}] )`. The parser is after `IN`.
+    ///
+    /// Section 8 of https://www.sqlite.org/lang_expr.html: "When the right operand is an empty
+    /// set, the result of IN is false and the result of NOT IN is true, regardless of the left
+    /// operand and even if the left operand is NULL." The matrix of that section, for a list
+    /// that is not empty:
+    /// - the left operand is NULL: `IN` and `NOT IN` are NULL;
+    /// - the left operand is found in the list: `IN` is true and `NOT IN` is false, also when
+    ///   the list has a NULL;
+    /// - the left operand is not found and the list has a NULL: both are NULL;
+    /// - the left operand is not found and the list has no NULL: `IN` is false and `NOT IN`
+    ///   is true.
+    ///
+    /// SQLite 3.46.1 gives `1, 0, 1, NULL, NULL, NULL, 1, NULL` for `SELECT 1 IN (1), 1 IN (2),
+    /// 1 IN (2, 1), NULL IN (1), NULL IN (NULL), 1 IN (NULL), 1 IN (NULL, 1), 1 IN (2, NULL)`
+    /// and `0, 1, 0, 1` for `SELECT 1 IN (), 1 NOT IN (), NULL IN (), NULL NOT IN ()`.
+    /// An integer and a real number are equal by their exact numbers, as for `=`:
+    /// `SELECT CAST(9007199254740993 AS REAL) IN (9007199254740993), 1 IN (CAST(1 AS REAL))`
+    /// gives `0, 1`.
+    /// `IN` is in the row of `=` in the precedence table of section 2 of that document.
+    ///
+    /// Only a list in parentheses is supported. A subquery and a table name on the right
+    /// side give a value in SQLite and an error here, and so does a row value on a side.
+    /// Each element is computed, so an error in an element is an error for the statement.
+    /// SQLite 3.46.1 stops at the first element that is equal:
+    /// `SELECT 1 IN (1, abs(-9223372036854775807 - 1))` gives 1 there.
+    /// It does not compute the left operand of an empty list:
+    /// `SELECT abs(-9223372036854775807 - 1) IN ()` gives 0 there.
+    /// A list has no limit on its length here. SQLite 3.46.1 gives 1 for a list of 2001
+    /// elements, so the limit of the result columns is not a limit of the list.
+    ///
+    /// The height, measured on SQLite 3.46.1 with the `H` and `G` of the comment of `Node`,
+    /// and with `F` of height 998:
+    /// - A list of two or more elements: the height of the highest of `x` and the elements,
+    ///   plus 1. `H IN (1, 2)`, `1 IN (2, H)`, `1 IN (H, 2)` and `- (G IN (1, 2))` are errors,
+    ///   `G IN (1, 2)`, `1 IN (2, G)` and `1 IN (G, 2)` work.
+    /// - A list of one element with an aggregate function in it: the same.
+    ///   `1 IN (COUNT(*) + G)` and `H IN (COUNT(*))` are errors, `1 IN (COUNT(*) + F)`,
+    ///   `1 IN (SUM(F))`, `1 IN (COALESCE(COUNT(*), F))` and `G IN (COUNT(*))` work.
+    /// - A list of one element with no aggregate function in it: the element counts with one
+    ///   level more. SQLite's parser reads `x IN (e)` as `x = + e` when `e` is a constant.
+    ///   `1 IN (G)`, `1 IN (COALESCE(NULL, F))`, `1 IN (CAST(F AS INTEGER))`,
+    ///   `1 IN (CASE WHEN 1 THEN F END)` and `H IN (1)` are errors, `1 IN (F)` and `G IN (1)`
+    ///   work.
+    /// - `NOT IN` is one level more: `G NOT IN (1)`, `G NOT IN (1, 2)`, `1 NOT IN (2, G)` and
+    ///   `1 NOT IN (F)` are errors, `F NOT IN (1)`, `F NOT IN (1, 2)` and `1 NOT IN (2, F)`
+    ///   work.
+    /// - An empty list makes the literal 0 for `IN` and the literal 1 for `NOT IN`, with
+    ///   height 1: 999 `~` before `(1 IN ())` and before `(1 NOT IN ())` work, and `H IN ()`
+    ///   works. The 0 is the literal 0 for `AND`: `H AND 1 IN ()` and `1 IN () AND H` work,
+    ///   and `H AND 1 NOT IN ()` and `H AND 1 IN (2)` are errors.
+    fn in_list(&mut self, x: Node, not: bool) -> Result<Node, Error> {
+        if self.peek() != Some(Token::LeftParen) {
+            return Err(Error(
+                "IN with a right side that is not a list in parentheses is not supported"
+                    .to_string(),
+            ));
+        }
+        self.pos += 1;
+        if self.peek() == Some(Token::RightParen) {
+            self.pos += 1;
+            return Ok(Node {
+                value: Some(Num::Int(i64::from(not))),
+                height: 1,
+                zero: !not,
+            });
+        }
+        let aggregates = self.aggregates;
+        let mut count = 0;
+        // The height of the highest element.
+        let mut below = 0;
+        let mut found = false;
+        let mut has_null = false;
+        loop {
+            let element = self.expr()?;
+            count += 1;
+            below = below.max(element.height);
+            match (x.value, element.value) {
+                (Some(left), Some(right)) => found |= equal(left, right)?,
+                (_, None) => has_null = true,
+                (None, Some(_)) => {}
+            }
+            match self.peek() {
+                Some(Token::Comma) => self.pos += 1,
+                Some(Token::RightParen) => break,
+                _ => return Err(self.unexpected()),
+            }
+        }
+        self.pos += 1;
+        // The unary `+` that SQLite's parser puts on one constant element.
+        if count == 1 && self.aggregates == aggregates {
+            below = Node::above(None, below)?.height;
+        }
+        let inside = if x.value.is_none() {
+            None
+        } else if found {
+            Some(true)
+        } else if has_null {
+            None
+        } else {
+            Some(false)
+        };
+        let node = Node::above(inside.map(|v| Num::Int(i64::from(v))), x.height.max(below))?;
+        if not {
+            Node::above(inside.map(|v| Num::Int(i64::from(!v))), node.height)
+        } else {
+            Ok(node)
         }
     }
 
@@ -589,6 +807,7 @@ impl<'a> Parser<'a> {
         }
         self.pos += 2;
         if aggregate {
+            self.aggregates += 1;
             // SQLite 3.49.1 gives "misuse of aggregate function COUNT()" for `SELECT MAX(COUNT(*))`.
             if self.in_aggregate {
                 return Err(Error(format!("misuse of aggregate function {name}")));
@@ -815,6 +1034,9 @@ impl<'a> Parser<'a> {
             // and the `NOT` then takes the rest of the expression in the same way.
             // SQLite 3.46.1: `SELECT - NOT 0 = 5, 1 + NOT 0 = 5, 1 = NOT 0 = 1, 3 - NOT 1 - 1`
             // gives `-1, 2, 1, 2`, so `- NOT 0 = 5` is `- (NOT (0 = 5))`.
+            // `BETWEEN` and `IN` are in the row of `=`, so they are in the operand too:
+            // `SELECT NOT 5 IN (1), NOT 5 BETWEEN 1 AND 1, NOT 5 NOT IN (1)` gives `1, 1, 0`,
+            // and `(NOT 5) IN (1)` is 0.
             // After the operand, the next token is not an operator of a higher row,
             // so the callers of `unary` do not continue with one.
             // `NOT NULL` is NULL, `NOT 0` is 1, and `NOT` of each other value is 0.
@@ -865,6 +1087,7 @@ pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
         pos: 0,
         depth: 0,
         in_aggregate: false,
+        aggregates: 0,
     };
     if !parser.keyword("SELECT") {
         return Err(parser.unexpected());
@@ -2122,10 +2345,6 @@ mod tests {
             "SELECT 1 | 2",
             "SELECT 1 << 2",
             "SELECT 8 >> 1",
-            "SELECT 1 BETWEEN 0 AND 2",
-            "SELECT 1 NOT BETWEEN 0 AND 2",
-            "SELECT 1 IN (1)",
-            "SELECT 1 NOT IN (1)",
             "SELECT 1 LIKE 1",
             "SELECT 1 NOT LIKE 1",
             "SELECT 1 GLOB 1",
@@ -2513,8 +2732,6 @@ mod tests {
             "SELECT abs(1)",
             "SELECT 5 ISNULL",
             "SELECT 5 notnull",
-            "SELECT 1 BETWEEN 0 AND 2",
-            "SELECT 1 IN (1)",
             "SELECT ~1",
             "SELECT 1 -- 2",
             "SELECT 1 --2",
@@ -2698,6 +2915,567 @@ mod tests {
             format!("SELECT MAX({h})"),
             format!("SELECT SUM({h})"),
             format!("SELECT 1, {h} + 1"),
+        ] {
+            assert_eq!(select(&sql).unwrap_err().to_string(), TOO_HIGH, "{sql}");
+        }
+    }
+
+    // The expected values of the tests from here to `height_of_between_and_in` are the answers
+    // of SQLite 3.46.1 for the same statements, measured for ticket #69.
+    #[test]
+    fn between_is_a_pair_of_comparisons() {
+        assert_eq!(
+            run(
+                "SELECT 1 BETWEEN 0 AND 2, 0 BETWEEN 0 AND 2, 2 BETWEEN 0 AND 2, \
+                 3 BETWEEN 0 AND 2, - 1 BETWEEN 0 AND 2, 1 NOT BETWEEN 0 AND 2, \
+                 3 NOT BETWEEN 0 AND 2, - 1 NOT BETWEEN 0 AND 2"
+            ),
+            ints(&[1, 1, 1, 0, 0, 0, 1, 1])
+        );
+        // `y` is larger than `z`.
+        assert_eq!(
+            run(
+                "SELECT 1 BETWEEN 2 AND 0, 1 NOT BETWEEN 2 AND 0, 2 BETWEEN 2 AND 0, \
+                 0 BETWEEN 2 AND 0, 2 NOT BETWEEN 2 AND 0, 2 BETWEEN 2 AND 2"
+            ),
+            ints(&[0, 1, 0, 0, 1, 1])
+        );
+        assert_eq!(
+            run(
+                "SELECT NULL BETWEEN 0 AND 2, 1 BETWEEN NULL AND 2, 1 BETWEEN 0 AND NULL, \
+                 1 BETWEEN 2 AND NULL, 1 BETWEEN NULL AND 0, 3 BETWEEN NULL AND 2, \
+                 - 1 BETWEEN 0 AND NULL, 1 BETWEEN NULL AND NULL, NULL BETWEEN NULL AND NULL, \
+                 NULL BETWEEN 2 AND 0, NULL BETWEEN NULL AND 0, NULL BETWEEN 0 AND NULL"
+            ),
+            vals(&[
+                None,
+                None,
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
+        assert_eq!(
+            run(
+                "SELECT NULL NOT BETWEEN 0 AND 2, 1 NOT BETWEEN NULL AND 2, \
+                 1 NOT BETWEEN 0 AND NULL, 1 NOT BETWEEN 2 AND NULL, 1 NOT BETWEEN NULL AND 0, \
+                 3 NOT BETWEEN NULL AND 2, - 1 NOT BETWEEN 0 AND NULL, \
+                 1 NOT BETWEEN NULL AND NULL, NULL NOT BETWEEN NULL AND NULL, \
+                 NULL NOT BETWEEN 2 AND 0, NULL NOT BETWEEN NULL AND 0, \
+                 NULL NOT BETWEEN 0 AND NULL"
+            ),
+            vals(&[
+                None,
+                None,
+                None,
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
+    }
+
+    #[test]
+    fn in_follows_the_matrix_of_section_8() {
+        assert_eq!(
+            run(
+                "SELECT 1 IN (1), 1 IN (2), 1 IN (2, 1), 1 IN (2, 3), NULL IN (1), \
+                 NULL IN (1, 2), NULL IN (NULL), 1 IN (NULL), 1 IN (NULL, 1), 1 IN (1, NULL), \
+                 1 IN (2, NULL), NULL IN (NULL, 1), 1 IN (NULL, 2, 3), 1 IN (1, 1)"
+            ),
+            vals(&[
+                Some(1),
+                Some(0),
+                Some(1),
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                Some(1),
+                Some(1),
+                None,
+                None,
+                None,
+                Some(1)
+            ])
+        );
+        assert_eq!(
+            run(
+                "SELECT 1 NOT IN (1), 1 NOT IN (2), 1 NOT IN (2, 1), 1 NOT IN (2, 3), \
+                 NULL NOT IN (1), NULL NOT IN (1, 2), NULL NOT IN (NULL), 1 NOT IN (NULL), \
+                 1 NOT IN (NULL, 1), 1 NOT IN (1, NULL), 1 NOT IN (2, NULL), \
+                 NULL NOT IN (NULL, 1), 1 NOT IN (NULL, 2, 3), 1 NOT IN (1, 1)"
+            ),
+            vals(&[
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(1),
+                None,
+                None,
+                None,
+                None,
+                Some(0),
+                Some(0),
+                None,
+                None,
+                None,
+                Some(0)
+            ])
+        );
+        // An empty list.
+        assert_eq!(
+            run("SELECT 1 IN (), 1 NOT IN (), NULL IN (), NULL NOT IN (), 1 / 0 IN ( )"),
+            ints(&[0, 1, 0, 1, 0])
+        );
+        // An element is each expression.
+        assert_eq!(
+            run(
+                "SELECT 1 IN (0) OR 1, 1 IN (1) AND 2, 2 IN (1 + 1, 5), 1 IN ((1)), \
+                 1 IN (1 IN (1)), 3 IN (1, 2, 1 + 2), 1 IN (2 = 2), 0 IN (1 AND 0), \
+                 1 IN (NOT 0), 1 IN (0 OR 1), 2 IN (CASE WHEN 1 THEN 2 END)"
+            ),
+            ints(&[1; 11])
+        );
+        // A list of 2001 elements works in SQLite 3.46.1.
+        assert_eq!(
+            run(&format!(
+                "SELECT 1 IN ({}1), 1 NOT IN ({}2)",
+                "0,".repeat(2000),
+                "0,".repeat(2000)
+            )),
+            ints(&[1, 1])
+        );
+    }
+
+    #[test]
+    fn between_and_in_bind_as_the_row_of_equal() {
+        assert_eq!(
+            run(
+                "SELECT NOT 5 IN (1), NOT 5 BETWEEN 1 AND 1, NOT 5 NOT IN (1), \
+                 NOT 5 NOT BETWEEN 1 AND 1, NOT 1 IN (1), NOT 1 BETWEEN 0 AND 2, \
+                 NOT NULL IN (1), NOT NULL BETWEEN 0 AND 2, NOT NOT 5 IN (1)"
+            ),
+            vals(&[
+                Some(1),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                None,
+                None,
+                Some(0)
+            ])
+        );
+        // The `AND` of a `BETWEEN` is not the logical `AND`.
+        assert_eq!(
+            run("SELECT 1 BETWEEN 0 AND 2 AND 0, 3 BETWEEN 0 AND 5 AND 1, \
+                 1 BETWEEN 0 AND 2 AND 5, 1 BETWEEN 1 AND 1 AND 1, 0 AND 1 BETWEEN 0 AND 2, \
+                 3 BETWEEN 0 AND 5 AND 4 BETWEEN 0 AND 3, 1 BETWEEN 0 AND 2 OR 0, \
+                 0 OR 3 BETWEEN 0 AND 2"),
+            ints(&[0, 1, 1, 1, 0, 0, 1, 0])
+        );
+        assert_eq!(
+            run(
+                "SELECT 2 = 2 BETWEEN 1 AND 1, 1 BETWEEN 0 AND 2 = 1, 0 BETWEEN 0 AND 2 < 1, \
+                 5 BETWEEN 0 AND 2 + 3, 3 < 2 BETWEEN 0 AND 0, 1 BETWEEN 2 = 2 AND 2, \
+                 1 BETWEEN 1 BETWEEN 0 AND 2 AND 3, 1 BETWEEN NOT 0 AND 2, \
+                 1 BETWEEN 0 AND NOT 0 = 5, 1 BETWEEN 0 AND NOT 0 = 0"
+            ),
+            ints(&[1, 1, 1, 1, 1, 1, 1, 1, 1, 0])
+        );
+        assert_eq!(
+            run(
+                "SELECT 1 BETWEEN 0 AND 2 BETWEEN 1 AND 1, 5 BETWEEN 0 AND 2 BETWEEN 0 AND 0, \
+                 1 BETWEEN 0 AND 2 IN (1), 1 BETWEEN 0 AND 2 IS NULL, 1 BETWEEN 0 AND 2 <> 1, \
+                 2 * 3 BETWEEN 5 AND 3 + 4, 1 BETWEEN 0 < 1 AND 2 > 1, \
+                 1 BETWEEN 1 IN (1) AND 1"
+            ),
+            ints(&[1, 1, 1, 0, 0, 1, 1, 1])
+        );
+        assert_eq!(
+            run(
+                "SELECT 1 IN (1) IN (1), 2 IN (2) = 1, 1 = 2 IN (0), 1 < 2 IN (1), \
+                 2 + 1 IN (3), 2 IN (2) BETWEEN 1 AND 1, 1 IN (1) IS NULL, \
+                 NULL IS NULL IN (1), 1 IS NULL BETWEEN 0 AND 0, - 1 IN (- 1), \
+                 - 1 BETWEEN - 2 AND 0, 1 + NOT 0 IN (5), 1 NOT IN (2) NOT IN (0), \
+                 1 NOT BETWEEN 0 AND 2 NOT BETWEEN 0 AND 0"
+            ),
+            ints(&[1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 2, 1, 0])
+        );
+        assert_eq!(
+            run("SELECT 1 IS NULL IN (0), 1 IS NOT NULL BETWEEN 1 AND 1, 1 IS NULL NOT IN (0)"),
+            ints(&[1, 1, 0])
+        );
+        // The example of `site/index.html`.
+        assert_eq!(
+            run("SELECT 5 BETWEEN 1 AND 10, 3 IN (1, 2, 3), 4 NOT IN (1, NULL)"),
+            vals(&[Some(1), Some(1), None])
+        );
+        // The keywords ignore the case, and an alias can follow.
+        assert_eq!(
+            run(
+                "SELECT 1 between 0 and 2, 1 in (1), 1 Not In (2), 1 nOt BeTwEeN 0 aNd 2, \
+                 1 IN(1), 1 BETWEEN(0)AND(2)"
+            ),
+            ints(&[1, 1, 1, 0, 1, 1])
+        );
+        assert_eq!(
+            run("SELECT 1 IN (1) AS a, 1 BETWEEN 0 AND 2 b, 1 NOT IN (1) c"),
+            ints(&[1, 1, 0])
+        );
+        assert_eq!(
+            run(
+                "SELECT CASE WHEN 1 IN (1) THEN 5 ELSE 6 END, CASE 1 IN (1) WHEN 1 THEN 5 END, \
+                 CASE WHEN 1 BETWEEN 2 AND 3 THEN 5 ELSE 6 END, COALESCE(NULL IN (1), 7), \
+                 NULLIF(1 BETWEEN 0 AND 2, 1)"
+            ),
+            vals(&[Some(5), Some(5), Some(6), Some(7), None])
+        );
+    }
+
+    #[test]
+    fn between_and_in_compare_real_values_by_exact_value() {
+        let max = "9223372036854775807";
+        let odd = "9007199254740993";
+        assert_eq!(
+            run(&format!(
+                "SELECT CAST(1 AS REAL) BETWEEN 1 AND 1, \
+                 1 BETWEEN CAST(1 AS REAL) AND CAST(1 AS REAL), \
+                 CAST({max} AS REAL) BETWEEN {max} AND {max}, \
+                 {max} BETWEEN 0 AND CAST({max} AS REAL), \
+                 CAST({max} AS REAL) BETWEEN 0 AND {max}, \
+                 CAST(7 AS REAL) / 2 BETWEEN 3 AND 4, 3 BETWEEN CAST(7 AS REAL) / 2 AND 4, \
+                 4 BETWEEN 3 AND CAST(7 AS REAL) / 2, \
+                 CAST({odd} AS REAL) BETWEEN {odd} AND {odd}, \
+                 {odd} NOT BETWEEN 0 AND CAST({odd} AS REAL)"
+            )),
+            ints(&[1, 1, 0, 1, 0, 1, 0, 0, 0, 1])
+        );
+        assert_eq!(
+            run(&format!(
+                "SELECT CAST({odd} AS REAL) IN ({odd}), {odd} IN (CAST({odd} AS REAL)), \
+                 CAST({odd} AS REAL) IN (9007199254740992), 1 IN (CAST(1 AS REAL)), \
+                 CAST(1 AS REAL) IN (1), CAST(7 AS REAL) / 2 IN (3, 4), \
+                 CAST(7 AS REAL) / 2 IN (3, CAST(7 AS REAL) / 2), 0 * - CAST(1 AS REAL) IN (0), \
+                 CAST({max} AS REAL) IN ({max}), CAST({max} AS REAL) NOT IN ({max}, NULL), \
+                 1 NOT IN (CAST(1 AS REAL))"
+            )),
+            vals(&[
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(0),
+                None,
+                Some(0)
+            ])
+        );
+        // The result is an integer, also for real operands. SQLite gives `integer` for the
+        // `typeof` of each one.
+        assert_eq!(
+            run(
+                "SELECT CAST(1 AS REAL) BETWEEN 0 AND 2, CAST(1 AS REAL) IN (CAST(1 AS REAL)), \
+                 CAST(1 AS REAL) NOT IN (CAST(2 AS REAL)), CAST(1 AS REAL) NOT BETWEEN 0 AND 2"
+            ),
+            ints(&[1, 1, 1, 0])
+        );
+        assert_eq!(run("SELECT CAST(1 IN (1) AS REAL)"), reals(&[1.0]));
+    }
+
+    #[test]
+    fn between_and_in_with_aggregates() {
+        assert_eq!(
+            run(
+                "SELECT COUNT(*) BETWEEN 1 AND 1, COUNT(*) IN (1), SUM(2) IN (2, 3), \
+                 SUM(NULL) IN (1), 1 IN (COUNT(*)), 1 IN (SUM(NULL)), \
+                 SUM(2) BETWEEN COUNT(*) AND MAX(3), SUM(NULL) BETWEEN 0 AND 1, \
+                 COUNT(NULL) NOT IN (0), AVG(2) IN (2), \
+                 1 NOT BETWEEN COUNT(*) AND SUM(NULL), 2 NOT BETWEEN COUNT(*) AND SUM(NULL), \
+                 COUNT(*) NOT BETWEEN SUM(2) AND MIN(3)"
+            ),
+            vals(&[
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                Some(1),
+                None,
+                Some(1),
+                None,
+                Some(0),
+                Some(1),
+                None,
+                None,
+                Some(1)
+            ])
+        );
+        assert_eq!(
+            run(
+                "SELECT COUNT(1 IN (1)), SUM(1 BETWEEN 0 AND 2), MAX(2 NOT IN (1)), \
+                 COUNT(NULL IN (1)), SUM(DISTINCT 3 NOT BETWEEN 0 AND 2)"
+            ),
+            ints(&[1, 1, 1, 0, 1])
+        );
+        // SQLite gives "misuse of aggregate function COUNT()" for each one.
+        for sql in [
+            "SELECT SUM(1 IN (COUNT(*)))",
+            "SELECT SUM(COUNT(*) BETWEEN 0 AND 2)",
+            "SELECT SUM(1 BETWEEN COUNT(*) AND 2)",
+        ] {
+            assert_eq!(
+                select(sql).unwrap_err().to_string(),
+                "misuse of aggregate function COUNT",
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn records_of_the_ticket_for_between_and_in() {
+        // The records at the lines 12911, 13881, 29971 and 63283 of
+        // `tests/slt/random/expr/slt_good_0.test`, with their expected results.
+        assert_eq!(
+            run(
+                "SELECT + NULLIF ( + 67, + + NULLIF ( + + 46, 66 - CASE WHEN 51 IN ( + 91 ) \
+                 THEN + SUM ( CAST ( NULL AS INTEGER ) ) + - 92 ELSE - ( - 47 ) END ) ) / \
+                 - CAST ( NULL AS INTEGER ) + + NULLIF ( - COALESCE ( CAST ( - 35 AS INTEGER ), \
+                 + 6, COUNT ( ALL 28 ) ), 75 + 14 )"
+            ),
+            [Value::Null]
+        );
+        assert_eq!(
+            run(
+                "SELECT SUM ( + 73 ) * - CASE WHEN NOT ( NOT 27 BETWEEN 15 AND - NULLIF ( - 63, \
+                 - 28 + + 76 ) ) THEN NULL ELSE + 77 * + 69 END / - CAST ( - 69 AS INTEGER ) \
+                 AS col0"
+            ),
+            [Value::Null]
+        );
+        assert_eq!(
+            run(
+                "SELECT CASE WHEN + - 44 <> 44 * - - 17 + 30 AND NOT NULL IS NOT NULL THEN \
+                 COUNT ( * ) WHEN NULL NOT IN ( COUNT ( DISTINCT + 86 ) * - COUNT ( * ) ) THEN \
+                 + 53 ELSE ( 66 ) * - CAST ( NULL AS INTEGER ) + 10 END"
+            ),
+            ints(&[1])
+        );
+        assert_eq!(
+            run(
+                "SELECT - CASE WHEN NOT + 74 NOT IN ( + 91 / 76 * + COUNT ( DISTINCT - 24 ) * \
+                 + + 0 / 66 ) THEN NULL WHEN ( + 61 + CAST ( NULL AS INTEGER ) ) = + MAX ( 96 ) \
+                 THEN + 77 END AS col2"
+            ),
+            [Value::Null]
+        );
+    }
+
+    #[test]
+    fn unsupported_forms_of_between_and_in_are_errors() {
+        for sql in [
+            // SQLite 3.46.1 gives a value for each one up to the row value lines.
+            // A subquery and a table-valued right side.
+            "SELECT 1 IN (SELECT 1)",
+            "SELECT 1 NOT IN (SELECT 1)",
+            // A row value.
+            "SELECT (1, 2) IN ((1, 2))",
+            "SELECT (1, 2) BETWEEN (0, 0) AND (3, 3)",
+            // The IN is the left operand of an operator of a higher row.
+            "SELECT 1 IN (1) + 1",
+            "SELECT 3 + 1 IN (4) * 2",
+            "SELECT 1 IN (1) < 1",
+            "SELECT 1 NOT IN (2) - 1",
+            "SELECT 1 IN () + 1",
+            "SELECT NOT 1 IN (1) / 1",
+            "SELECT 1 IN (1) % 1",
+            "SELECT 1 IN (1) <= 0",
+            "SELECT 1 IN (1) > 0",
+            "SELECT 1 IN (1) >= 2",
+            "SELECT 1 BETWEEN 0 AND 1 IN (1) + 1",
+            "SELECT 1 BETWEEN 1 IN (1) + 1 AND 3",
+            // SQLite does not compute the element after the one that is equal, and it does
+            // not compute the left operand of an empty list.
+            "SELECT 1 IN (1, abs(-9223372036854775807 - 1))",
+            "SELECT 1 IN (1, 9223372036854775807 + 1)",
+            "SELECT 9223372036854775807 + 1 IN ()",
+            // Postfix operators that are not built.
+            "SELECT 1 IN (1) NOT NULL",
+            "SELECT 1 IN (1) ISNULL",
+            // SQLite gives an error for the rest.
+            "SELECT 1 IN t",
+            "SELECT 1 NOT IN t",
+            "SELECT 1 IN ((1, 2))",
+            "SELECT 1 IN 1",
+            "SELECT 1 IN (1,)",
+            "SELECT 1 IN (, 1)",
+            "SELECT 1 BETWEEN 0",
+            "SELECT 1 BETWEEN 0 AND",
+            "SELECT 1 BETWEEN AND 2",
+            "SELECT 1 BETWEEN 0, 2",
+            "SELECT 1 BETWEEN 0 OR 1 AND 2",
+            "SELECT 1 NOT NOT IN (1)",
+            "SELECT BETWEEN 1 AND 2",
+            "SELECT IN (1)",
+            "SELECT 1 IN",
+            "SELECT 1 IN (1",
+            "SELECT 1 NOT (1)",
+            "SELECT 1 NOT 1",
+            "SELECT 1 IN (1) (2)",
+            "SELECT 1 IN (1 AS a)",
+            "SELECT 1 IN (abs(-9223372036854775807 - 1), 1)",
+            "SELECT 1 BETWEEN 2 AND abs(-9223372036854775807 - 1)",
+            "SELECT 1 AS between",
+            "SELECT 1 AS in",
+        ] {
+            assert!(select(sql).is_err(), "no error: {sql}");
+        }
+        assert_eq!(
+            select("SELECT 1 IN t").unwrap_err().to_string(),
+            "IN with a right side that is not a list in parentheses is not supported"
+        );
+        assert_eq!(
+            select("SELECT 1 IN (1) + 1").unwrap_err().to_string(),
+            "an operator of a higher row after the list of IN is not supported"
+        );
+        // A `BETWEEN` in `y` is one level of nesting. This is the engine's own limit, and
+        // these statements are not measured on SQLite.
+        let nested = |depth: usize| {
+            format!(
+                "SELECT {}1{}",
+                "1 BETWEEN ".repeat(depth),
+                " AND 1".repeat(depth)
+            )
+        };
+        assert_eq!(run(&nested(MAX_DEPTH - 1)), ints(&[1]));
+        assert_eq!(
+            select(&nested(MAX_DEPTH)).unwrap_err().to_string(),
+            "the expression is nested too deep"
+        );
+        assert!(select(&nested(100_000)).is_err());
+    }
+
+    // The comments of `between` and `in_list` have the answers of SQLite 3.46.1.
+    // There the deep operand is a chain of `~`. Here it is a sum, which has the same height.
+    #[test]
+    fn height_of_between_and_in() {
+        // Height 997, 998, 999 and 1000.
+        let (e, f, g, h) = (sum_of(997), sum_of(998), sum_of(999), sum_of(1000));
+        // An expression that is `levels` above `expr`.
+        let over = |expr: &str, levels: usize| format!("SELECT ({expr}){}", " + 1".repeat(levels));
+        for sql in [
+            // BETWEEN: the height of `x` plus 1. `y` and `z` do not count.
+            format!("SELECT {g} BETWEEN 1 AND 2"),
+            format!("SELECT 1 BETWEEN {h} AND 2"),
+            format!("SELECT 1 BETWEEN 1 AND {h}"),
+            format!("SELECT - (1 BETWEEN {h} AND 2)"),
+            format!("SELECT - (1 BETWEEN 1 AND {h})"),
+            over("1 BETWEEN - 1 AND - 1", 998),
+            // NOT BETWEEN: one level more.
+            format!("SELECT {f} NOT BETWEEN 1 AND 2"),
+            format!("SELECT 1 NOT BETWEEN {g} AND 2"),
+            format!("SELECT 1 NOT BETWEEN 1 AND {g}"),
+            format!("SELECT - - (1 NOT BETWEEN {h} AND {h})"),
+            over("1 NOT BETWEEN - 1 AND - 1", 997),
+            // IN with two or more elements: the highest of `x` and the elements, plus 1.
+            format!("SELECT {g} IN (1, 2)"),
+            format!("SELECT 1 IN (2, {g})"),
+            format!("SELECT 1 IN ({g}, 2)"),
+            over("1 IN (2, 3)", 998),
+            // IN with one element that has an aggregate function: the same.
+            format!("SELECT {g} IN (COUNT(*))"),
+            format!("SELECT 1 IN (COUNT(*) + {f})"),
+            format!("SELECT 1 IN (SUM({f}))"),
+            format!("SELECT 1 IN (COALESCE(COUNT(*), {f}))"),
+            format!("SELECT 1 IN ({f} + MAX(1))"),
+            over("1 IN (COUNT(*))", 998),
+            // IN with one constant element: the element counts with one level more.
+            format!("SELECT {g} IN (1)"),
+            format!("SELECT 1 IN ({f})"),
+            format!("SELECT COUNT(*) IN ({f})"),
+            format!("SELECT 1 IN (COALESCE(NULL, {e}))"),
+            format!("SELECT SUM(1 IN ({e}))"),
+            over("1 IN (NULL)", 997),
+            // NOT IN: one level more.
+            format!("SELECT {f} NOT IN (1)"),
+            format!("SELECT 1 NOT IN ({e})"),
+            format!("SELECT {f} NOT IN (1, 2)"),
+            format!("SELECT 1 NOT IN (2, {f})"),
+            format!("SELECT {f} NOT IN (COUNT(*))"),
+            // An empty list makes a literal of height 1, and the 0 is the literal 0 of AND.
+            format!("SELECT {h} IN ()"),
+            format!("SELECT {h} NOT IN ()"),
+            over("1 IN ()", 999),
+            over("1 NOT IN ()", 999),
+            format!("SELECT ({h}) AND 1 IN ()"),
+            format!("SELECT 1 IN () AND {h}"),
+            format!("SELECT ({h}) AND NULL IN ()"),
+        ] {
+            assert!(select(&sql).is_ok(), "{sql}");
+        }
+        assert_eq!(
+            run(&format!(
+                "SELECT {h} IN (), {h} NOT IN (), ({h}) AND 1 IN ()"
+            )),
+            ints(&[0, 1, 0])
+        );
+        for sql in [
+            format!("SELECT {h} BETWEEN 1 AND 2"),
+            format!("SELECT - ({g} BETWEEN 1 AND 2)"),
+            over("1 BETWEEN - 1 AND - 1", 999),
+            format!("SELECT {g} NOT BETWEEN 1 AND 2"),
+            format!("SELECT - ({f} NOT BETWEEN 1 AND 2)"),
+            over("1 NOT BETWEEN - 1 AND - 1", 998),
+            format!("SELECT {h} IN (1, 2)"),
+            format!("SELECT 1 IN (2, {h})"),
+            format!("SELECT 1 IN ({h}, 2)"),
+            format!("SELECT - ({g} IN (1, 2))"),
+            over("1 IN (2, 3)", 999),
+            format!("SELECT {h} IN (COUNT(*))"),
+            format!("SELECT 1 IN (COUNT(*) + {g})"),
+            format!("SELECT 1 IN (SUM({g}))"),
+            over("1 IN (COUNT(*))", 999),
+            format!("SELECT {h} IN (1)"),
+            format!("SELECT 1 IN ({g})"),
+            format!("SELECT - ({g} IN (1))"),
+            format!("SELECT COUNT(*) IN ({g})"),
+            format!("SELECT 1 IN (COALESCE(NULL, {f}))"),
+            format!("SELECT 1 IN (NULLIF({f}, 5))"),
+            format!("SELECT 1 IN (CAST({f} AS INTEGER))"),
+            format!("SELECT 1 IN (CASE WHEN 1 THEN {f} END)"),
+            format!("SELECT SUM(1 IN ({f}))"),
+            over("1 IN (NULL)", 998),
+            format!("SELECT {g} NOT IN (1)"),
+            format!("SELECT 1 NOT IN ({f})"),
+            format!("SELECT {g} NOT IN (1, 2)"),
+            format!("SELECT 1 NOT IN (2, {g})"),
+            format!("SELECT - ({f} NOT IN (1))"),
+            format!("SELECT - ({f} NOT IN (1, 2))"),
+            format!("SELECT {g} NOT IN (COUNT(*))"),
+            over("1 IN ()", 1000),
+            over("1 NOT IN ()", 1000),
+            format!("SELECT ({h}) AND 1 NOT IN ()"),
+            format!("SELECT ({h}) AND 1 IN (2)"),
+            format!("SELECT ({h}) AND 1 BETWEEN 2 AND 3"),
+            format!("SELECT ({h}) AND 0 BETWEEN 0 AND 0"),
         ] {
             assert_eq!(select(&sql).unwrap_err().to_string(), TOO_HIGH, "{sql}");
         }

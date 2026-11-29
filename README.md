@@ -1,16 +1,73 @@
 # lekha
 
 A small SQL database that gives the same answers as SQLite.
-AI coding agents write it, SQLite's public test suite scores it, and Qodo reviews each change before it merges.
+AI coding agents wrote all of its code, SQLite's public test suite scores it, and Qodo reviews each change before it merges.
 "Lekha" is Sanskrit for a written record.
 
 **Try it in your browser: https://bettersandeep.github.io/lekha/**
-The page runs the engine in your browser, and its second button asks the same engine on a Raspberry Pi.
 
-**Score: 10,012 of 10,012** records of one SQLite test file give the same answer as SQLite.
-On 20,024 more queries that the agents never saw, 19,987 are right and 0 give a wrong value. This is the measure from before the engine had tables.
-Each miss is an error that says "not supported".
-A second test file, with 10,012 records on tables and joins, is in the measure too: 10,012 of them pass.
+| | |
+|---|---|
+| Score | **20,024 of 20,024** records of two SQLite test files give the same answer as SQLite |
+| Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
+| When the engine cannot answer | An error. Never a guessed value |
+| Code | Rust, with no dependencies |
+
+## Contents
+
+- [Try it](#try-it)
+- [What it can do](#what-it-can-do)
+- [How the score grew](#how-the-score-grew)
+- [The factory](#the-factory)
+- [The hackathon posts](#the-hackathon-posts)
+- [Where things are](#where-things-are)
+- [Reference: the exact rules of the engine](#reference)
+
+## Try it
+
+In the browser: https://bettersandeep.github.io/lekha/.
+The button "Run" uses the engine in your browser.
+The button "Ask the Pi" sends the same script to the same engine on a Raspberry Pi.
+
+From a terminal, with no install:
+
+```
+curl --data-binary 'CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1),(2),(3); SELECT a FROM t WHERE a > 1' https://lekha.bettersandeep.com/query
+```
+
+From the source, with Rust 1.96.1:
+
+```
+git clone https://github.com/bettersandeep/lekha && cd lekha
+cargo test --locked
+```
+
+The test prints the score of each test file, for example `slt: random/expr/slt_good_0.test 10012/10012`.
+
+As a library:
+
+```rust
+let mut db = lekha::Database::new();
+let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1),(2); SELECT a FROM t WHERE a > 1")?;
+```
+
+## What it can do
+
+| Area | Built | Not built yet |
+|---|---|---|
+| Statements | `CREATE TABLE` with `INTEGER` columns, `INSERT ... VALUES`, `SELECT`, and a script of statements with `;` between them | `UPDATE`, `DELETE`, `DROP`, storage on disk |
+| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT` | `JOIN ... ON`, `GROUP BY`, `ORDER BY`, `LIMIT`, subqueries, aggregates over the rows of a table |
+| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list, `CASE`, `CAST`, `COALESCE`, `NULLIF` | Text, `LIKE`, bit operators, real literals such as `1.5` |
+| Values | Integers, real numbers, NULL | Text and blobs |
+
+Each thing that is not built gives an error.
+The [Reference](#reference) has the exact rules.
+
+## How the score grew
+
+Each step is one ticket that an agent built and a person merged.
+The chart shows the first test file.
+The second test file came with the ticket for tables, and 10,012 of its 10,012 records pass.
 
 ```mermaid
 xychart-beta
@@ -30,8 +87,10 @@ xychart-beta
 | [#24](https://github.com/bettersandeep/lekha/issues/24) CASE | [#30](https://github.com/bettersandeep/lekha/pull/30) | 9,644 |
 | [#13](https://github.com/bettersandeep/lekha/issues/13) SQLite's limits | [#33](https://github.com/bettersandeep/lekha/pull/33) | 9,644 |
 | [#45](https://github.com/bettersandeep/lekha/issues/45) real numbers, CAST to REAL, AVG | [#56](https://github.com/bettersandeep/lekha/pull/56) | 9,986 |
-| [#69](https://github.com/bettersandeep/lekha/issues/69) BETWEEN and IN | [branch `between-and-in-with-69`](https://github.com/bettersandeep/lekha/pulls?q=is%3Apr+head%3Abetween-and-in-with-69) | 10,000 |
+| [#69](https://github.com/bettersandeep/lekha/issues/69) BETWEEN and IN | [#75](https://github.com/bettersandeep/lekha/pull/75) | 10,000 |
 | [#74](https://github.com/bettersandeep/lekha/issues/74) tables: CREATE TABLE, INSERT, SELECT with FROM | [#78](https://github.com/bettersandeep/lekha/pull/78) | 10,012 |
+
+The live page shows the same history for each merged pull request.
 
 ## The factory
 
@@ -44,6 +103,17 @@ The factory is the working process that takes a ticket to a reviewed pull reques
 Blue is a gate, yellow is a step that a person does by hand, red is a stop.
 The source of the picture is `docs/factory.mmd`.
 
+How one piece of work moves:
+
+1. A ticket has acceptance criteria and a `Scope:` line, the files that the agent may touch.
+2. A person puts the label `agent-go` on a ticket.
+3. The runner starts one coding agent in a new clone. The agent can edit that clone and run one command.
+4. Before each commit, Qodo reviews the work that is not committed.
+5. The runner, not the agent, checks the scope, the guard, the build, the tests and the score.
+6. The runner opens the pull request, waits for CI and for the Qodo review, and gives the findings back to the agent 2 times at most.
+7. Then it stops with the label `ready-for-human` or `needs-human`.
+8. A person merges.
+
 - `AGENTS.md`: the rules for the agents and the quality gate. Each rule names the check behind it.
 - `yantra/`: the runner. `yantra/README.md` has the flow, the labels and the limits of the agent.
 - `ci/guard.sh`: a pull request cannot change the engine and the things that measure it in one change.
@@ -51,18 +121,65 @@ The source of the picture is `docs/factory.mmd`.
 - `.pr_agent.toml`: the setup of the Qodo review.
 - Branch [`evidence`](https://github.com/bettersandeep/lekha/tree/evidence): the saved reviews, logs and screenshots that the hackathon posts link to.
 
-## Rule of this repo
-
 The first commit is a seed that did not come through a pull request: an empty crate, CI and the licence.
 Each change after the seed arrives as a pull request with a Qodo review.
+The branch `main` is protected: a change needs a pull request and the checks `test` and `guard`.
 
-## Design decisions
+## The hackathon posts
+
+This repo is the entry for the 20 daily challenges.
+Each post has the evidence of its day.
+
+| Day | Post |
+|---|---|
+| 1 | [Your factory’s first delivery](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/2#discussioncomment-19962274) |
+| 2 | [Your factory, your rules](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/4#discussioncomment-19963044) |
+| 3 | [Connect your factory to the backlog](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/5#discussioncomment-19965513) |
+| 4 | [Automate your factory’s first job](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/6#discussioncomment-19967069) |
+| 5 | [Make your factory self-improve](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/7#discussioncomment-19967407) |
+| 6 | [Ask your codebase before you build](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/8#discussioncomment-19967573) |
+| 7 | [Close the feedback loop](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/9#discussioncomment-19968280) |
+| 8 | [Review before you commit](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/10#discussioncomment-19975349) |
+| 9 | [Set up quality gates](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/11#discussioncomment-19975350) |
+| 10 | [Factory with verification](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/12#discussioncomment-19975351) |
+| 11 | [Make the reviewer yours](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/13#discussioncomment-19974453) |
+| 12 | [Give your factory the full picture](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/14#discussioncomment-19974091) |
+| 13 | [Teach your factory a new skill](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/15#discussioncomment-19974117) |
+| 14 | [Turn your quality gate into a workflow](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/16#discussioncomment-20007141) |
+| 15 | [Show your factory](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/17#discussioncomment-20007057) |
+| 16 | [Scan your repo with Arnica](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/18#discussioncomment-20001308) |
+| 17 | [What did your agent decide?](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/19#discussioncomment-19984865) |
+| 18 | [Turn a red build into useful feedback](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/20#discussioncomment-19968283) |
+| 19 | [What is your factory learning?](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/21#discussioncomment-19984866) |
+| 20 | [Monitor your factory’s output](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/22#discussioncomment-19975353) |
+
+## Where things are
+
+| Path | What it holds |
+|---|---|
+| `src/` | The engine: the lexer, expressions, tables and scripts |
+| `tests/slt/`, `tests/slt.rs` | SQLite's test files, the harness and the baseline of the score |
+| `server/` | `lekha-server`, the HTTP server that runs on the Raspberry Pi |
+| `site/` | The live page, and the engine built for the browser |
+| `yantra/` | The runner of the factory, and the brief that each agent gets |
+| `ci/guard.sh` | The check that a change cannot edit the engine and its measure together |
+| `AGENTS.md` | The rules for the agents and the quality gate |
+| `docs/` | The diagram of the factory |
+
+lekha is under the MIT licence, in `LICENSE`.
+
+## Reference
+
+This part is the exact contract of the engine.
+The agents keep it current with each ticket, and Qodo derives its review rules from it.
+
+### Design decisions
 
 - Language: Rust, with no dependencies.
 - Answers: the same as SQLite, checked with SQLite's public test suite.
 - When the engine does not support an input, it returns an error. It never returns a guessed value.
 
-## Tests
+### Tests and the score
 
 `tests/slt.rs` runs each `*.test` file under `tests/slt/` against a new database.
 The files use the sqllogictest format of SQLite.
@@ -83,7 +200,10 @@ The number must not go down.
 
 `SLT_FAILURES=20 cargo test -- --nocapture` also prints the first 20 records that fail in each file.
 
-### Test data
+Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.
+Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
+
+#### Test data
 
 `tests/slt/random/expr/slt_good_0.test` is the file `test/random/expr/slt_good_0.test` from https://github.com/gregrahn/sqllogictest at commit `c93ac416f05635ff5cc490009add936d9753d01d`.
 That repository is a git mirror of https://www.sqlite.org/sqllogictest/.
@@ -94,22 +214,26 @@ The sha256 of the file is `ac3221c9a510007545b561ce2fe625b982c43df4d9d305d2e1d8d
 The licence of the files is in `tests/slt/COPYRIGHT.md`.
 The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
-## Status
+### Statements
 
 The engine runs three statements: `CREATE TABLE`, `INSERT` and `SELECT`.
 It runs one statement, or a script of statements with a `;` between them.
 
-### Tables
+#### Tables
 
 The tables live in the `Database` value, in memory.
 A new `Database` has no tables, and nothing is written to a file.
 `Database::execute` gives an empty list of rows for `CREATE TABLE` and for `INSERT`.
 The rules of this part are measured on SQLite 3.46.1, and the comments in `src/select/tables.rs` have the queries.
 
+#### CREATE TABLE
+
 `CREATE TABLE <name> ( <column> INTEGER {, <column> INTEGER} )` makes a table with no rows.
 Each other form is an error: another type or no type, a constraint, `IF NOT EXISTS`, `TEMP`, `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`.
 A table name that exists, the same column name two times, and a table name that starts with `sqlite_` are errors, as in SQLite.
 A name that is a SQLite keyword is an error for a table and for a column. SQLite accepts some keywords as a name, for example `key`.
+
+#### INSERT
 
 `INSERT INTO <name> VALUES ( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}` adds one row for each list.
 The number of values of each list must be the number of columns of the table.
@@ -118,6 +242,8 @@ A value that is a real number is an error. SQLite stores it.
 An expression in `VALUES` cannot name a column, and an aggregate function is an error there, as in SQLite.
 A column list after the table name, `DEFAULT VALUES`, `INSERT ... SELECT`, `INSERT OR REPLACE`, `REPLACE INTO`, a schema name and `RETURNING` are errors.
 When one row of a statement is an error, the statement adds no row.
+
+#### SELECT with FROM
 
 `SELECT [ALL | DISTINCT] <item> {, <item>} FROM <table> {<join> <table>} [WHERE <expr>]` reads from tables.
 A `<table>` is `<name>`, `<name> AS <alias>` or `<name> <alias>`, and a `<join>` is a comma or `CROSS JOIN`.
@@ -128,6 +254,8 @@ So are `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `UNION` and each subquery.
 The rows of one table come in the order of their inserts, and with more tables the first table of the `FROM` is the outer loop.
 SQLite makes no promise about the order of the rows of a `SELECT` without `ORDER BY`, and the test file does not test this order: each of its queries sorts the result.
 
+#### Column names
+
 A column in an expression is `<column>`, `<table>.<column>` or `<alias>.<column>`.
 Table names, aliases and column names are case-insensitive.
 A table that has an alias has only that name: `SELECT t.a FROM t AS x` is an error.
@@ -135,22 +263,34 @@ A name that matches no column is an error, and so is a name that matches a colum
 The same table two times with no alias, and the same alias two times, are not errors on their own: `SELECT 1 FROM t, t` gives rows. A column of such a table is an error when its name with the table name in front matches two columns: `SELECT t.a FROM t, t` and `SELECT * FROM t, t` are errors.
 `<schema>.<table>.<column>`, the hidden column `rowid`, and `true` and `false` are errors. SQLite gives a value for them.
 
+#### The star
+
 `*` as an item gives each column of each table of the `FROM`, in the order of the `FROM`.
 `<table>.*` and `<alias>.*` give the columns of that table.
 Both can stand next to other items, and the limit of 2000 result columns counts each column of a `*`.
+
+#### WHERE
 
 `WHERE <expr>` keeps a row when the expression is true: not 0 and not NULL.
 A name in the `WHERE` is a column of a table. The alias of a result column is an error there. SQLite accepts it.
 The engine computes the items of a row only when the `WHERE` keeps the row.
 
+#### DISTINCT
+
 `DISTINCT` removes a row when an earlier row has the same values.
 For this, NULL is the same value as NULL, and an integer and a real number with the same value are the same value, as in SQLite.
+
+#### Aggregate functions with FROM
 
 An aggregate function (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`) in a `SELECT` with `FROM` is an error, in the items and in the `WHERE`.
 SQLite gives a value in the items. The engine does not compute an aggregate over the rows of a table yet.
 
+#### Size and speed
+
 The engine has no limit on the number of tables, of columns of a table or of rows.
 The engine reads the tokens of each expression one time for each row, so a large table is slow.
+
+#### A table that does not exist
 
 A table that does not exist gives `no such table`, as in SQLite, also in a database with no table: `SELECT 1 FROM t` in a new database gives `no such table: t`.
 
@@ -191,17 +331,26 @@ The live page and the server run each request as one script on a new database: `
 The SQL of a request has 2,000 bytes at most.
 There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
 
-### SELECT without FROM
+### Expressions
 
 The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>}` without `FROM`, as before the engine had tables.
 An item is an expression with an optional alias.
+
+#### Operators and precedence
+
 An expression can use integer literals, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` with a list, `NOT IN` with a list, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
 The precedence of the operators is the table in section 2 of https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
+
+#### Comparisons and logic
+
 A comparison gives 1 or 0, and NULL when an operand is NULL.
 `IS NULL` and `IS NOT NULL` give 1 or 0.
 `NOT`, `AND` and `OR` follow the three-valued logic of SQLite: a value is true when it is not 0 and not NULL, `NULL AND 0` is 0, `NULL OR 1` is 1, and `NOT NULL` is NULL.
 A `NOT` can be the operand of another operator, and it then takes the rest of the expression up to the next `AND` or `OR`: `- NOT 0 = 5` is `- (NOT (0 = 5))`, as in SQLite.
 The engine computes both operands of `AND` and `OR`, so an error in the right operand is an error for the statement.
+
+#### BETWEEN and IN
+
 `x BETWEEN y AND z` is `x >= y AND x <= z`, from section 6 of https://www.sqlite.org/lang_expr.html, so it is 0 when `y` is larger than `z`, and a NULL operand gives NULL unless the other comparison is false.
 `x NOT BETWEEN y AND z` is the `NOT` of that.
 `x IN (<list>)` follows the matrix of section 8 of the same document: NULL when `x` is NULL, 1 when `x` is equal to an element, NULL when it is equal to none and the list has a NULL, and 0 in each other case.
@@ -216,13 +365,22 @@ The engine computes each operand of `BETWEEN` and each element of the list of `I
 A value that the engine does not compute, such as an integer overflow, is an error for the statement, with two exceptions where SQLite's result does not depend on that value: the left operand of an empty list, and the elements of a list in which an element is equal to the left operand.
 So `9223372036854775807 + 1 IN ()` is 0 and `1 IN (1, 9223372036854775807 + 1)` is 1, and `1 IN (2, 9223372036854775807 + 1)` is an error.
 The rules for `BETWEEN` and `IN` are measured on SQLite 3.46.1, and the comments in `src/select.rs` have the queries.
+
+#### Operators that are errors
+
 Each other operator is an error: `~`, `||`, the bit operators, `LIKE`, `GLOB`, `ISNULL`, `NOTNULL`, `NOT NULL` as a postfix, `IS DISTINCT FROM`, and `IS` or `IS NOT` with a right side that is not the literal `NULL`.
 `1 IS NULL + 1` is also an error, because SQLite reads it as `1 IS (NULL + 1)`.
+
+#### Arithmetic
+
 The arithmetic follows SQLite.
 Division truncates toward zero.
 The result of `%` has the sign of the left operand.
 Division or modulo by zero gives NULL.
 Arithmetic with a NULL operand gives NULL.
+
+#### Functions
+
 `COALESCE` takes two or more arguments and returns the first one that is not NULL, or NULL when all are NULL.
 `NULLIF` takes two arguments and returns NULL when they are equal, and the first argument in each other case.
 A `SELECT` without `FROM` has one row, so each aggregate function sees one value.
@@ -234,6 +392,10 @@ The argument of an aggregate function can start with `ALL` or `DISTINCT`.
 An aggregate function inside the argument of an aggregate function is an error.
 `MIN` and `MAX` with two or more arguments are errors.
 Function names are case-insensitive.
+The engine computes each argument of a function, so an error in an argument is an error for the statement.
+
+#### Values and real numbers
+
 A value is an integer, a real number or NULL.
 A real number comes from `CAST(<expr> AS REAL)`, from `AVG` and from arithmetic with a real operand.
 A real literal such as `1.5` is an error.
@@ -244,16 +406,21 @@ An integer and a real number compare by their exact numbers: `CAST(9223372036854
 A real number is true when it is not zero.
 A real result that is not a finite number is an error. SQLite keeps an infinity.
 Integer overflow is an error too. SQLite changes to a real number there.
+`lekha::real_text` gives the text of a real number as SQLite's `CAST(<real> AS TEXT)` gives it, for example `1.0`, `3.5` and `9.22337203685478e+18`.
+The server and the browser page print a real number with it.
+The rules for real numbers are measured on SQLite 3.46.1, and the comments in `src/select.rs` and `src/lib.rs` have the queries.
+
+#### CAST
+
 `CAST(<expr> AS INTEGER)` returns an integer without change.
 It truncates a real number toward zero, and a real number outside the range of an integer gives the nearest limit of the range.
 `CAST(<expr> AS REAL)` returns the value as a real number.
 A `CAST` of NULL gives NULL.
 `CAST`, `AS`, `INTEGER` and `REAL` are case-insensitive.
 A `CAST` to each other type is an error, and so is a `CAST` with no type.
-`lekha::real_text` gives the text of a real number as SQLite's `CAST(<real> AS TEXT)` gives it, for example `1.0`, `3.5` and `9.22337203685478e+18`.
-The server and the browser page print a real number with it.
-The rules for real numbers are measured on SQLite 3.46.1, and the comments in `src/select.rs` and `src/lib.rs` have the queries.
-The engine computes each argument of a function, so an error in an argument is an error for the statement.
+
+#### CASE
+
 `CASE WHEN <cond> THEN <result> {WHEN <cond> THEN <result>} [ELSE <result>] END` gives the result of the first `WHEN` whose condition is true, which means not 0 and not NULL.
 `CASE <base> WHEN <value> THEN <result> {WHEN <value> THEN <result>} [ELSE <result>] END` gives the result of the first `WHEN` whose value equals the base, and a NULL base or a NULL value never matches.
 With no match, a `CASE` gives the `ELSE` result, or NULL when there is no `ELSE`.
@@ -261,6 +428,9 @@ The rules are from section 7 of https://www.sqlite.org/lang_expr.html.
 The keywords of a `CASE` are case-insensitive.
 A `CASE` with no `WHEN`, a `WHEN` with no `THEN` and a missing `END` are errors.
 The engine computes each part of a `CASE`, so an error in a part that SQLite does not compute is an error for the statement.
+
+#### Errors and limits
+
 The engine returns an error for each other statement, expression or function, for a wrong number of arguments and for integer overflow.
 A SQLite keyword is not accepted as an alias.
 An expression that is nested more than 100 levels deep is an error.
@@ -274,10 +444,8 @@ An integer literal, `NULL` and `COUNT(*)` have height 1, parentheses add nothing
 So a sum of 1000 terms works and a sum of 1001 terms is an error.
 `BETWEEN` and `IN` differ, as measured on SQLite 3.46.1: `x BETWEEN y AND z` has the height of `x` plus 1, `IN` with one element that has no aggregate function counts that element with one level more, each `NOT` form is one level more, and `IN ()` and `NOT IN ()` have height 1.
 An `AND` with the integer literal 0 as an operand has height 1, because SQLite's parser replaces it with the literal 0.
-Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.
-Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 
-## Rules and checks
+### Rules and checks
 
 `AGENTS.md` has the rules for the agents, and each rule says which check enforces it.
 `tests/slt/FORMAT.wiki` is the format document of sqllogictest, copied without change from the same source as the test file.
@@ -285,7 +453,7 @@ Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 `ci/guard.sh` runs in CI before the build and checks the test data, the dependencies, and that a pull request does not change the engine and its measure in one change.
 The measure includes `yantra/`.
 
-## The runner
+### The runner
 
 `yantra/` holds the runner of the factory.
 A person puts the label `agent-go` on a ticket.
@@ -294,7 +462,7 @@ Then it stops with the label `ready-for-human` or `needs-human`.
 A person merges.
 `yantra/README.md` has the flow, the labels, the logs, and what the agent can and cannot do.
 
-## The server
+### The server
 
 `server/` holds `lekha-server`, a small HTTP server that runs one SQL script per request on the engine, on a new database.
 A script is one statement, or more with a `;` between them, and the answer is the rows of the last statement.
@@ -302,7 +470,7 @@ The server keeps nothing after a request.
 `GET /` of the server is a home page where a visitor types a script and sees the answer of that server.
 `server/README.md` has the routes, the page, the two limits on the `SELECT`s of a script, the other limits and how to run it.
 
-## The live page
+### The live page
 
 `site/` holds the live page.
 The section "How the score grew" shows the score after each merged pull request, and the pull requests of each day of the hackathon.

@@ -193,6 +193,290 @@ fetch("score.json")
     document.getElementById("score").textContent = "The score did not load.";
   });
 
+// The section "How the score grew".
+// journey.json comes from make_journey.py: the pass count after each merge of a pull request, oldest first.
+// challenges.json has the days of the hackathon, and the pull requests that the post of each day names.
+// Each text of the two files goes in as text, never as HTML.
+(() => {
+  const SVG = "http://www.w3.org/2000/svg";
+  const PULL_URL = "https://github.com/bettersandeep/lekha/pull/";
+  const POST_START = "https://github.com/qodo-hackathon/"; // A post is a link only when its address starts with this.
+  const CHART_WIDTH = 652; // The width of the map in site.css.
+  const CHART_MIN_WIDTH = 280;
+  const body = document.getElementById("journey-body");
+  const count = (n) => n.toLocaleString("en-US");
+  const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+  const isPr = (n) => Number.isSafeInteger(n) && n > 0;
+  const isObject = (value) => value !== null && typeof value === "object";
+
+  function isJourney(value) {
+    return (
+      isObject(value) &&
+      Array.isArray(value.merges) &&
+      value.merges.length > 0 &&
+      value.merges.every(
+        (merge) => isObject(merge) && isPr(merge.pr) && typeof merge.title === "string" && isCount(merge.passed),
+      )
+    );
+  }
+
+  function isChallenges(value) {
+    return (
+      Array.isArray(value) &&
+      value.every(
+        (day) =>
+          isObject(day) &&
+          isCount(day.day) &&
+          typeof day.title === "string" &&
+          typeof day.post === "string" &&
+          Array.isArray(day.prs) &&
+          day.prs.every(isPr),
+      )
+    );
+  }
+
+  async function load(name) {
+    const response = await fetch(name);
+    if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+    return response.json();
+  }
+
+  // Makes an HTML element. The text goes in as text.
+  function html(name, text, className) {
+    const element = document.createElement(name);
+    if (text !== undefined) element.textContent = text;
+    if (className !== undefined) element.className = className;
+    return element;
+  }
+
+  // Makes an SVG element. Each attribute value goes in as text.
+  function svg(name, attributes, text) {
+    const element = document.createElementNS(SVG, name);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+
+  // The link to a pull request. The number is the only value of the files in the address.
+  function pullLink(pr) {
+    const link = html("a", `#${pr}`, "pr");
+    link.href = `${PULL_URL}${pr}`;
+    return link;
+  }
+
+  // Makes a table with a head. Each column is [title, className].
+  function table(columns) {
+    const element = document.createElement("table");
+    const head = element.createTHead().insertRow();
+    for (const [title, className] of columns) {
+      const th = html("th", title, className);
+      th.scope = "col";
+      head.append(th);
+    }
+    return { element, rows: element.createTBody() };
+  }
+
+  // A table can be wider than a small screen. Then this box scrolls, and the keyboard can reach it.
+  function scrollBox(element, label) {
+    const box = html("div", undefined, "scroll");
+    box.tabIndex = 0;
+    box.setAttribute("role", "region");
+    box.setAttribute("aria-label", label);
+    box.append(element);
+    return box;
+  }
+
+  // The change of each merge from the merge before it, or null for the first merge.
+  function changes(merges) {
+    return merges.map((merge, i) => (i === 0 ? null : merge.passed - merges[i - 1].passed));
+  }
+
+  // The text of one merge, for the mouse and for a screen reader.
+  function describe(merge, change) {
+    const title = merge.title === "" ? "" : `: ${merge.title}`;
+    let tail = "";
+    if (change !== null && change > 0) tail = `, ${count(change)} more than before`;
+    else if (change === 0) tail = ", no change";
+    else if (change !== null) tail = `, ${count(-change)} fewer than before`;
+    return `Pull request #${merge.pr}${title}. ${count(merge.passed)} records pass${tail}.`;
+  }
+
+  // Draws the chart for a width in pixels. One unit of the SVG is one pixel, so the text keeps its size.
+  function chart(merges, width) {
+    const height = 220;
+    const left = 56;
+    const right = 12;
+    const top = 18;
+    const bottom = 28;
+    const most = Math.max(...merges.map((merge) => merge.passed));
+    const step = (width - left - right) / merges.length;
+    const fixed = (n) => String(Math.round(n * 10) / 10);
+    const x = (i) => fixed(left + (i + 0.5) * step);
+    // When each count is 0, the line is at the bottom.
+    const y = (passed) => fixed(top + (height - top - bottom) * (1 - passed / Math.max(1, most)));
+    const delta = changes(merges);
+    const raised = delta.filter((change) => change !== null && change > 0).length;
+    const first = merges[0];
+    const last = merges[merges.length - 1];
+    const root = svg("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      width,
+      height,
+      role: "group",
+      "aria-label":
+        `Chart: the pass count after each of ${count(merges.length)} merged pull requests, in order. ` +
+        `It starts at ${count(first.passed)} with pull request #${first.pr} and ends at ${count(last.passed)} with pull request #${last.pr}. ` +
+        `${count(raised)} of the merges raised the score.`,
+    });
+
+    // The axes. The marks have the same numbers, so a screen reader does not need this part.
+    const axes = svg("g", { "aria-hidden": "true" });
+    for (const passed of most === 0 ? [0] : [0, most]) {
+      axes.append(
+        svg("line", { class: "axis", x1: left, x2: width - right, y1: y(passed), y2: y(passed) }),
+        svg("text", { x: left - 8, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed)),
+      );
+    }
+    axes.append(svg("text", { x: left, y: height - 9 }, `#${first.pr}`));
+    if (merges.length > 1) {
+      axes.append(svg("text", { x: width - right, y: height - 9, "text-anchor": "end" }, `#${last.pr}`));
+    }
+    root.append(axes);
+
+    // One step for each merge: the line goes to the merge, then up or down to its pass count.
+    let path = `M${left} ${y(first.passed)}`;
+    merges.forEach((merge, i) => {
+      path += `H${x(i)}V${y(merge.passed)}`;
+    });
+    root.append(svg("path", { class: "steps", d: `${path}H${width - right}`, "aria-hidden": "true" }));
+
+    // One mark for each merge. The <title> is the text that the mouse shows.
+    merges.forEach((merge, i) => {
+      const label = describe(merge, delta[i]);
+      const mark = svg("g", { role: "img", "aria-label": label });
+      mark.append(
+        svg("title", {}, label),
+        svg("rect", { class: "hit", x: fixed(left + i * step), y: 0, width: fixed(step), height }),
+      );
+      if (delta[i] !== null && delta[i] > 0) {
+        mark.append(svg("path", { class: "up", d: `M${x(i)} ${y(merge.passed)}m0 -6l6 6l-6 6l-6 -6z` }));
+      } else {
+        mark.append(svg("circle", { class: "flat", cx: x(i), cy: y(merge.passed), r: 2.5 }));
+      }
+      root.append(mark);
+    });
+    return root;
+  }
+
+  // The chart with its text. It draws again when the width of the page changes.
+  function chartFigure(merges) {
+    const figure = html("figure", undefined, "chart");
+    const holder = html("div");
+    const first = merges[0];
+    const last = merges[merges.length - 1];
+    const caption = html(
+      "figcaption",
+      `One step for each merged pull request, in order, from #${first.pr} (${count(first.passed)}) to #${last.pr} (${count(last.passed)}). ` +
+        "The height is the number of test records that pass after the merge. " +
+        "◆ A large full diamond is a merge that raised the score. ○ A small open circle is a merge that did not. " +
+        'The list "All merges" below has the same numbers as text.',
+    );
+    figure.append(holder, caption);
+    let drawn = 0;
+    const draw = () => {
+      const space = Math.floor(holder.clientWidth) || CHART_WIDTH;
+      const width = Math.max(CHART_MIN_WIDTH, Math.min(CHART_WIDTH, space));
+      if (width === drawn) return;
+      drawn = width;
+      holder.replaceChildren(chart(merges, width));
+    };
+    return { figure, draw, holder };
+  }
+
+  // One row for each day: the day, its post, its pull requests,
+  // and the pass count after the newest of them that is in journey.json.
+  function dayTable(merges, days) {
+    const position = new Map(merges.map((merge, i) => [merge.pr, i]));
+    const { element, rows } = table([
+      ["Day", "number"],
+      ["Challenge"],
+      ["Pull requests"],
+      ["Pass count", "number"],
+    ]);
+    for (const day of days) {
+      const row = rows.insertRow();
+      const head = html("th", String(day.day), "number");
+      head.scope = "row";
+      row.append(head);
+      const title = row.insertCell();
+      if (day.post.startsWith(POST_START)) {
+        const link = html("a", day.title);
+        link.href = day.post;
+        title.append(link);
+      } else {
+        title.textContent = day.title;
+      }
+      const pulls = row.insertCell();
+      let newest = -1;
+      day.prs.forEach((pr, i) => {
+        if (i > 0) pulls.append(" ");
+        pulls.append(pullLink(pr));
+        // A pull request that is not in journey.json does not count.
+        newest = Math.max(newest, position.get(pr) ?? -1);
+      });
+      const passed = row.insertCell();
+      passed.className = "number";
+      if (newest >= 0) passed.textContent = count(merges[newest].passed);
+    }
+    return scrollBox(element, "The days of the hackathon");
+  }
+
+  // The list of all merges, oldest first, in a closed <details> element.
+  function mergeList(merges) {
+    const details = html("details");
+    details.append(html("summary", `All merges (${count(merges.length)})`));
+    const { element, rows } = table([["Pull request"], ["Title"], ["Pass count", "number"], ["Change", "number"]]);
+    const delta = changes(merges);
+    merges.forEach((merge, i) => {
+      const row = rows.insertRow();
+      row.insertCell().append(pullLink(merge.pr));
+      row.insertCell().textContent = merge.title;
+      const passed = row.insertCell();
+      passed.className = "number";
+      passed.textContent = count(merge.passed);
+      const change = row.insertCell();
+      change.className = "number";
+      // The change shows only when the count went up.
+      if (delta[i] !== null && delta[i] > 0) change.textContent = `+${count(delta[i])}`;
+    });
+    details.append(scrollBox(element, "All merges, oldest first"));
+    return details;
+  }
+
+  Promise.all([load("journey.json"), load("challenges.json")])
+    .then(([journey, days]) => {
+      if (!isJourney(journey)) throw new Error("journey.json is not in the expected form");
+      if (!isChallenges(days)) throw new Error("challenges.json is not in the expected form");
+      const { figure, draw, holder } = chartFigure(journey.merges);
+      body.replaceChildren(
+        figure,
+        html(
+          "p",
+          "The table has one row for each day of the hackathon, and its last column is the score after the newest pull request that the post of that day names.",
+        ),
+        dayTable(journey.merges, days),
+        mergeList(journey.merges),
+      );
+      // The chart is in the page now, so its width is known.
+      draw();
+      if (typeof ResizeObserver === "function") new ResizeObserver(draw).observe(holder);
+    })
+    .catch((error) => {
+      console.error(error);
+      body.replaceChildren(html("p", "The history did not load.", "error"));
+    });
+})();
+
 // On load, the page runs the SQL in the box.
 // A test hook: each ?q=<sql> in the URL runs on load, in order.
 // A run or a request to the Pi that the visitor starts ends this loop,

@@ -204,6 +204,8 @@ A person merges.
 ## The live page
 
 `site/` holds the live page.
+The section "How the score grew" shows the score after each merged pull request, and the pull requests of each day of the hackathon.
+`site/README.md` has the two files that it reads, and the script that makes one of them.
 The button "Run" runs the statement in the engine in the browser.
 The button "Ask the Pi" sends the statement with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
 The result then says that the answer came from the Raspberry Pi, and how many milliseconds the request took.

@@ -1,0 +1,19 @@
+[
+  {"day": 1, "title": "Your factory's first delivery", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/2#discussioncomment-19962274", "prs": [3, 4]},
+  {"day": 2, "title": "Your factory, your rules", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/4#discussioncomment-19963044", "prs": [7]},
+  {"day": 3, "title": "Connect your factory to the backlog", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/5#discussioncomment-19965513", "prs": [12, 14]},
+  {"day": 4, "title": "Automate your factory's first job", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/6#discussioncomment-19967069", "prs": [17, 19, 22, 23]},
+  {"day": 5, "title": "Make your factory self-improve", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/7#discussioncomment-19967407", "prs": [7, 17, 22, 29]},
+  {"day": 6, "title": "Ask your codebase before you build", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/8#discussioncomment-19967573", "prs": [12, 33]},
+  {"day": 7, "title": "Close the feedback loop", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/9#discussioncomment-19968280", "prs": [17, 29, 32, 33, 35]},
+  {"day": 8, "title": "Review before you commit", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/10#discussioncomment-19975349", "prs": [56]},
+  {"day": 9, "title": "Set up quality gates", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/11#discussioncomment-19975350", "prs": [44, 56, 61]},
+  {"day": 10, "title": "Factory with verification", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/12#discussioncomment-19975351", "prs": [56, 61]},
+  {"day": 11, "title": "Make the reviewer yours", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/13#discussioncomment-19974453", "prs": [12, 51, 56]},
+  {"day": 12, "title": "Give your factory the full picture", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/14#discussioncomment-19974091", "prs": [12, 44]},
+  {"day": 13, "title": "Teach your factory a new skill", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/15#discussioncomment-19974117", "prs": [49]},
+  {"day": 17, "title": "What did your agent decide?", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/19#discussioncomment-19984865", "prs": [56]},
+  {"day": 18, "title": "Turn a red build into useful feedback", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/20#discussioncomment-19968283", "prs": [32]},
+  {"day": 19, "title": "What is your factory learning?", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/21#discussioncomment-19984866", "prs": [56, 60, 61, 62]},
+  {"day": 20, "title": "Monitor your factory's output", "post": "https://github.com/qodo-hackathon/software-factory-hackathon/discussions/22#discussioncomment-19975353", "prs": [39]}
+]

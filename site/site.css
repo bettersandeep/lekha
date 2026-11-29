@@ -35,16 +35,23 @@ main {
   margin: 0 auto;
   padding: 24px 16px 48px;
 }
-/* On a wide screen the playground is on the left and the map is on the right. */
+/* On a wide screen the playground is on the left. The map is on the right, and the history is below the map. */
 @media (min-width: 1100px) {
   main {
     grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto 1fr;
   }
   header {
     grid-column: 1 / -1;
   }
-  section {
-    grid-area: 2 / 1;
+  main > figure {
+    grid-area: 2 / 2;
+  }
+  .journey {
+    grid-area: 3 / 2;
+  }
+  .play {
+    grid-area: 2 / 1 / span 2 / auto;
   }
 }
 h1,
@@ -172,6 +179,87 @@ td {
   padding-top: 6px;
   color: var(--error);
   overflow-wrap: anywhere;
+}
+/* The section "How the score grew". It has the width of the map. */
+.journey {
+  width: 652px;
+  max-width: 100%;
+  min-width: 0;
+}
+#journey-body > * {
+  margin-top: 12px;
+}
+.chart svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--box);
+}
+.chart text {
+  fill: var(--dim);
+  font-size: 12px;
+}
+.chart .axis {
+  stroke: var(--line);
+}
+.chart .steps {
+  fill: none;
+  stroke: var(--link);
+  stroke-width: 2;
+}
+/* A merge that raised the score is a large full diamond. A merge that did not is a small open circle. */
+.chart .up {
+  fill: var(--link);
+  stroke: var(--back);
+}
+.chart .flat {
+  fill: var(--back);
+  stroke: var(--dim);
+}
+/* The area of one merge that the mouse can point at. */
+.chart .hit {
+  fill: var(--dim);
+  fill-opacity: 0;
+}
+.chart g:hover > .hit {
+  fill-opacity: 0.25;
+}
+.scroll {
+  overflow-x: auto;
+}
+.journey table {
+  width: 100%;
+}
+.journey th,
+.journey td {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  background: none;
+  font: inherit;
+  font-size: 0.875rem;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.journey thead th {
+  background: var(--box);
+}
+.journey .number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.journey .pr {
+  white-space: nowrap;
+}
+summary {
+  cursor: pointer;
+}
+details > .scroll {
+  margin-top: 8px;
 }
 .examples {
   display: grid;

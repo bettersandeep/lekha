@@ -68,7 +68,7 @@ It changes nothing.
 7. It runs its own checks.
    Each changed path is inside the scope.
    The guard of `origin/main` passes.
-   The four build checks pass in Docker with no network.
+   The five build checks pass in Docker with no network.
    The section "The build checks" below lists them.
    The score is not lower than the old score.
 8. If a check fails, it starts the agent again with the name of the check, and with the output of the check in a file.
@@ -107,20 +107,35 @@ The list is `CHECKS` in `runner.py`.
 | `build of the crate server/` | the same Rust container | The same three commands, each with `--manifest-path server/Cargo.toml`. The test command has no `-- --nocapture`. |
 | `build of the crate site/wasm/` | the same Rust container | The same three commands, each with `--manifest-path site/wasm/Cargo.toml`. The test command has no `-- --nocapture`. |
 | `tests of the site (Python tests of site/)` | Python, `python:3.13-slim` | `python3 -m unittest discover -s site -p 'test_*.py'` |
+| `tests of the runner (Python tests of yantra/)` | the same Python container | `python3 -m unittest discover -s yantra -p 'test_*.py'`, the command of CI |
 
-- There are two containers: one Rust container for the three crates, and one Python container for the tests of the site.
+- There are two containers: one Rust container for the three crates, and one Python container for the tests of the site and the tests of the runner.
   Each has `--network none --pull never` and the clone mounted read-only.
   It copies the clone to `/tmp/w` first and works there.
 - No failure stops the list.
   The Rust container runs each crate also after a crate that failed, and the Python container runs also after a failure in the Rust container.
+  In the Python container, the tests of the runner run also after a failure of the tests of the site, and a failure of the tests of the runner does not change the result of the tests of the site.
   So one fix round gets each check that failed.
   In one crate, format, clippy and the tests still stop at the first of them that fails.
 - The exit code of the Rust container says which crates failed: 1 for the engine crate, plus 2 for `server/`, plus 4 for `site/wasm/`.
   The script of the runner sets it, so text that the code of the candidate prints cannot change the name.
   An exit code that is not 1 to 7 names no crate, for example 64 when the copy failed, or the time limit.
   Then the name of the failure is `build of the Rust crates`.
-- In the output of the Rust container, a line `yantra check: start: <name>` on stdout starts each crate.
-  stderr of the commands goes to stdout, so the output of a crate is below its line.
+- The exit code of the Python container says which of its checks failed, in the same way: 1 for the tests of the site, plus 2 for the tests of the runner.
+  An exit code that is not 1 to 3 names no check.
+  Then the name of the failure is `tests in the Python container`.
+- In the output of a container, a line `yantra check: start: <name>` on stdout starts each check.
+  stderr of the commands goes to stdout, so the output of a check is below its line.
+- The Python image has no `git`.
+  A test of the runner that needs the real `git` has the mark `needs_git` in `yantra/test_runner.py`.
+  Such a test is skipped in the Python container, and the output of the tests gives the reason: there is no `git` there, and CI runs the test.
+  The command has no `-v`, and then unittest prints only `s` for a skip. So the mark prints the line itself, on stderr: `skipped: <test>: <reason>`.
+  Today that is one test, `test_the_commit_is_the_tree_that_qodo_saw`.
+  CI has `git` and runs it. The mark looks only for `git`, in each place: with no `git` the test is skipped with that line, also in CI, and it never fails for that.
+  No test is removed.
+- The tests of the runner test the `runner.py` of the clone, the file of the candidate.
+  The runner that runs the checks is the file in its own checkout, and a ticket cannot change that one.
+  So a change to `runner.py` or to the list `CHECKS` is in the checks only after its merge, when the checkout of the runner has it.
 - In the runner, the name of a failed check is the name in the table.
   When more than one failed, the names have `; ` between them.
   The prompt of the fix round has the names, and the first line of the file with the output has them too: ``Failed: `<name>`, `<name>`. Each check ran.``
@@ -128,16 +143,17 @@ The list is `CHECKS` in `runner.py`.
   Its exit code is then 1.
 - Exit code 125 is from Docker itself, for example for an image that is not there.
   Then the run needs a human, and `yt check` says that Docker could not start the check.
-  No script of a container passes the exit code of a test on: the Python container exits with 0, with 1 when the tests of the site failed, or with 64 when the copy failed.
+  No script of a container passes the exit code of a test on: the Python container exits with 0, with 1 to 3 for the checks that failed, or with 64 when the copy failed.
   So a test that exits with 125 is a failed test.
-- The time limit of 30 minutes is for one container, so the three crates share it.
+  When Docker cannot start the Python container, the name in the message is `tests in the Python container`.
+- The time limit of 30 minutes is for one container, so the three crates share it, and the two Python checks share it.
 - The score comes from the `slt:` lines of the engine crate only: the stdout of the Rust container above the line `yantra check: start: build of the crate server/`.
   A `slt:` line that a later crate prints does not count.
   That line must be in the output exactly one time.
   The tests of the engine crate print to the same stdout, so a second such line is from the code of the candidate, and the check `score` fails.
-  The runner compares the score after the four checks passed.
-- The commands are in `runner.py` and in `bin/yt` of the run directory, so a candidate cannot change them.
-- The tests of the runner itself (`yantra/test_runner.py`) are not in the list. CI runs them.
+  The runner compares the score after the five checks passed.
+- The commands are in `runner.py` of the checkout of the runner and in `bin/yt` of the run directory, so a candidate cannot change them.
+  Neither is in the clone.
 
 ## The local review
 
@@ -290,8 +306,12 @@ The candidate must not change the checks that check it.
   So a candidate with a changed guard is checked by the guard of the base.
 - The build checks execute the candidate by design: `cargo fmt`, `cargo clippy` and `cargo test` run its code, its tests, `tests/slt.rs` and its cargo and toolchain files, for the engine crate, `server/` and `site/wasm/`.
   The Python tests of `site/` run the Python files of the candidate.
+  The Python tests of `yantra/` run `yantra/test_runner.py` and `yantra/runner.py` of the candidate.
   That happens in containers with no network and with the clone mounted read-only.
   The scope check runs before it, so each of those files is the file of `origin/main` unless the Scope of the ticket names it.
+- So a ticket with `yantra/` in its Scope can change the tests of the runner, and with them the result of the check `tests of the runner`.
+  No check stops that, as no check stops a ticket with `site/` in its Scope from a change to the tests of the site.
+  A ticket with `yantra/` in its Scope changes the measuring side, and a person reads each such pull request (rule 3 of `AGENTS.md`).
 - `runner.py` and `yt` are not in the clone.
   `brief.md` is read from the clone before the first agent starts.
 
@@ -366,7 +386,7 @@ docker pull python:3.13-slim
 
 `yantra-rust:1.96.1` runs the build checks of the three crates.
 `golang:1.23` runs the guard, because it has git and sha256sum.
-`python:3.13-slim` runs the Python tests of `site/`, and it is for `yt sqlite`.
+`python:3.13-slim` runs the Python tests of `site/` and of `yantra/`, and it is for `yt sqlite`.
 A run does not start when one of the three images is missing.
 A cleanup of unused Docker images removes them, and then they must be made again.
 
@@ -455,7 +475,7 @@ It builds each Docker command itself: only the clone is mounted, read-only, with
 
 | Command | What it does |
 |---|---|
-| `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, and the Python tests of `site/`. See "The build checks". |
+| `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, the Python tests of `site/`, and the Python tests of `yantra/`. See "The build checks". |
 | `yt failures <n>` | The first `<n>` failing test records. `<n>` must be digits. |
 | `yt sqlite <file>` | Runs each line of `<file>` as one statement in the real SQLite, in one in-memory database. `<file>` must be a regular file inside the clone. |
 | `yt status` | `git status --porcelain` of the clone. |

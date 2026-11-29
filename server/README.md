@@ -102,7 +102,7 @@ The HTML has no inline script, no inline style and no `style` attribute.
 - A visitor types one SQL statement in the box. The button "Run" sends it with `POST` to `/query` of the same server. Ctrl + Enter and Cmd + Enter in the box do the same.
 - On load, the box holds `SELECT 7 / 2, -7 / 2, 7 % -2` and the page runs it.
 - Rows show as a table. An error of the engine shows as text. The result says how many milliseconds the request took.
-- When the status is not 200, the body is not the JSON of `POST /query`, or no answer comes in 5 seconds, the page says that the server did not answer, with the status when there is one. For status 413 it also says that the SQL is longer than 2,000 bytes.
+- When the status is not 200, the body is not the JSON of `POST /query`, or no answer comes in 5 seconds, the page says that the server did not answer, with the status when there is one. For status 413 it also says that the SQL is longer than 2,000 bytes. The server refuses such a request from its headers and closes the connection, so the browser can see a failed request and no status. The page measures the SQL as UTF-8, and when it is longer than 2,000 bytes and no status came, it says so too. It still sends the request.
 - The page has a list of examples that work and a list of examples that are not built yet, the same statements as `site/index.html`. A click on an example puts it in the box and runs it.
 - The page shows the `curl` command for `POST /query` with its own host, from `location.origin`.
 - Text from the server goes into the page with `textContent`, never as HTML.

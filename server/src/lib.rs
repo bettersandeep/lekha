@@ -755,6 +755,24 @@ mod tests {
         }
     }
 
+    /// The server refuses a long body from the headers and closes the connection, so the
+    /// browser can see a failed request and not the status 413. The page measures the SQL
+    /// with the limit of this server, and names the limit when no status came.
+    /// No JavaScript runs in these tests: this reads the text of the script.
+    #[test]
+    fn page_names_the_size_limit_when_no_status_came() {
+        assert!(PAGE_JS.contains(&format!("const MAX_BODY = {MAX_BODY};")));
+        assert!(
+            PAGE_JS.contains("const tooLong = new TextEncoder().encode(text).length > MAX_BODY;")
+        );
+        let (_, after) = PAGE_JS.split_once("} catch (error) {").unwrap();
+        let (no_status, _) = after.split_once("} finally {").unwrap();
+        assert!(no_status.contains("tooLong ? `${reason}. ${TOO_LONG}` : reason"));
+        // The text for the status 413 and the text for no status are one text.
+        assert!(PAGE_JS.contains("`the status was 413. ${TOO_LONG}`"));
+        assert_eq!(PAGE_JS.matches("is longer than").count(), 1);
+    }
+
     /// Each example that the page says works gives rows, and each other one an error.
     #[test]
     fn page_examples() {

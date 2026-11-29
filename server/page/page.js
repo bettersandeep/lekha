@@ -2,6 +2,9 @@
 // This page loads no other code and talks to no other host.
 
 const TIMEOUT_MS = 5000;
+// The limit of this server for the SQL, in bytes of UTF-8. It is MAX_BODY of server/src/lib.rs.
+const MAX_BODY = 2000;
+const TOO_LONG = `The SQL is longer than ${MAX_BODY.toLocaleString("en-US")} bytes`;
 const sql = document.getElementById("sql");
 const result = document.getElementById("result");
 let newest = 0; // The number of the newest run.
@@ -22,6 +25,10 @@ function isAnswer(value) {
 // Returns { answer, ms } with an answer of POST /query,
 // or { reason } when the server did not answer.
 async function ask(text) {
+  // The server refuses a body that is too long from the headers and closes the connection.
+  // A browser that is still sending can then see a failed request and not the status 413
+  // (server/README.md, "Limits"). So the page measures the SQL too.
+  const tooLong = new TextEncoder().encode(text).length > MAX_BODY;
   const control = new AbortController();
   let late = false;
   // The limit covers the full request: the headers and the body of the response.
@@ -37,9 +44,7 @@ async function ask(text) {
       signal: control.signal,
       cache: "no-store",
     });
-    if (response.status === 413) {
-      return { reason: "the status was 413. The SQL is longer than 2,000 bytes" };
-    }
+    if (response.status === 413) return { reason: `the status was 413. ${TOO_LONG}` };
     if (response.status !== 200) return { reason: `the status was ${response.status}` };
     const body = await response.text();
     const ms = Math.round(performance.now() - start);
@@ -52,8 +57,11 @@ async function ask(text) {
     if (!isAnswer(answer)) return { reason: "the response was not in the expected form" };
     return { answer, ms };
   } catch (error) {
-    if (late) return { reason: `no answer in ${TIMEOUT_MS / 1000} seconds` };
-    return { reason: `the request failed (${error.message})` };
+    const reason = late
+      ? `no answer in ${TIMEOUT_MS / 1000} seconds`
+      : `the request failed (${error.message})`;
+    // No status came. When the SQL is too long, that is the likely cause, so say it.
+    return { reason: tooLong ? `${reason}. ${TOO_LONG}` : reason };
   } finally {
     clearTimeout(timer);
   }

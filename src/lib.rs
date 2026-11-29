@@ -189,7 +189,9 @@ impl Database {
     /// statements of each `execute_script` call and over each `execute` call, and nothing
     /// sets it back. A `SELECT` that takes the count above the limit is an error that names
     /// the limit. It is an error before it reads the first row, and it adds nothing to the
-    /// count.
+    /// count. A number of row combinations that does not fit 64 bits is above each limit.
+    /// A `SELECT` with a table that has no row reads no row combination, so it is never
+    /// this error.
     ///
     /// This is a limit of the engine for a caller that runs the SQL of a stranger. SQLite has
     /// no such limit.

@@ -578,16 +578,17 @@ pub(super) fn select_from<'a>(
         }
     }
 
-    // A product that does not fit the type is above each limit.
-    let combinations = picked.iter().try_fold(1u64, |product, table| {
-        product.checked_mul(u64::try_from(table.rows.len()).ok()?)
-    });
-    limits.count(combinations.unwrap_or(u64::MAX))?;
-
+    // A table with no row makes the product 0, also when the product of the other tables
+    // does not fit the type. That SELECT reads no row combination, so no limit stops it.
     let mut result = Vec::new();
     if picked.iter().any(|table| table.rows.is_empty()) {
         return Ok(result);
     }
+    // `None` is a product that does not fit the type. `Limits::count` has the rule for it.
+    let combinations = picked.iter().try_fold(1u64, |product, table| {
+        product.checked_mul(u64::try_from(table.rows.len()).ok()?)
+    });
+    limits.count(combinations)?;
     let mut seen = HashSet::new();
     // The index of the current row of each table. The last table changes fastest.
     let mut at = vec![0; picked.len()];
@@ -1426,6 +1427,61 @@ mod tests {
             count(&mut tables, &mut Limits::default(), sql),
             Err("integer overflow".to_string())
         );
+    }
+
+    // A finding of the review of ticket #79: the product of the tables before an empty
+    // table did not fit 64 bits, and the SELECT was an error of the limit. It reads no row.
+    #[test]
+    fn empty_table_reads_no_row_combination_when_the_other_tables_do_not_fit() {
+        let mut tables = ten_and_six();
+        assert_eq!(run(&mut tables, "CREATE TABLE emp(z INTEGER)"), "");
+        // 10 to the power 20 does not fit 64 bits.
+        let twenty = vec!["d"; 20].join(", ");
+        for limit in [0, 1000, u64::MAX] {
+            let mut limits = Limits {
+                combination_limit: Some(limit),
+                ..Limits::default()
+            };
+            for sql in [
+                format!("SELECT 1 FROM {twenty}, emp"),
+                format!("SELECT 1 FROM emp, {twenty}"),
+                format!("SELECT z FROM {twenty}, emp, {twenty} WHERE 1"),
+            ] {
+                assert_eq!(count(&mut tables, &mut limits, &sql), Ok(0), "{limit}");
+            }
+            // The SELECTs added nothing to the count: one that reads the whole limit works.
+            if limit == 1000 {
+                assert_eq!(
+                    count(&mut tables, &mut limits, "SELECT 1 FROM d, d, d"),
+                    Ok(1000)
+                );
+            }
+        }
+        // With no limit too.
+        let sql = format!("SELECT 1 FROM {twenty}, emp");
+        assert_eq!(count(&mut tables, &mut Limits::default(), &sql), Ok(0));
+    }
+
+    // A finding of the review of ticket #79: with the largest limit, a product that does not
+    // fit 64 bits was not above the limit, and the SELECT started to read. Before the fix,
+    // the first SELECT of this test does not end.
+    #[test]
+    fn product_that_does_not_fit_is_above_the_largest_limit() {
+        let mut tables = ten_and_six();
+        let mut limits = Limits {
+            combination_limit: Some(u64::MAX),
+            ..Limits::default()
+        };
+        let from = vec!["d"; 24].join(", ");
+        assert_eq!(
+            count(&mut tables, &mut limits, &format!("SELECT 1 FROM {from}")),
+            Err("too many row combinations: this SELECT reads more than \
+                 18446744073709551615, the statements before it read 0, and the limit is \
+                 18446744073709551615"
+                .to_string())
+        );
+        // It added nothing to the count, so a SELECT that fits still works.
+        assert_eq!(count(&mut tables, &mut limits, "SELECT 1 FROM d"), Ok(10));
     }
 
     #[test]

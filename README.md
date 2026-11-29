@@ -178,6 +178,8 @@ The database counts them from the time when it is new: the count adds up over th
 A `SELECT` that takes the count above the limit is an error that names the limit, before it reads the first row: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`.
 That `SELECT` adds nothing to the count.
 A `SELECT` without `FROM`, a `CREATE TABLE` and an `INSERT` read no row combination.
+A `SELECT` with a table that has no row reads none too, so it is never this error.
+A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
 
 `Database::set_result_row_limit` sets the highest number of rows in the result of one `SELECT`.
 A `SELECT` with more rows is an error that names the limit, `the result has more than 1000 rows`, and it stops at the first row above the limit.

@@ -1229,17 +1229,35 @@ impl Limits {
     /// Counts the row combinations of one `SELECT` with `FROM`, before it reads them.
     /// A `SELECT` that takes the count above the limit is an error, and it reads none.
     /// The count then stays as it is.
-    fn count(&mut self, combinations: u64) -> Result<(), Error> {
-        let total = self.combinations.saturating_add(combinations);
-        match self.combination_limit {
-            Some(limit) if total > limit => Err(Error(format!(
-                "too many row combinations: this SELECT reads {combinations}, the statements \
-                 before it read {}, and the limit is {limit}",
-                self.combinations
-            ))),
-            _ => {
+    ///
+    /// `combinations` is `None` for a number that does not fit 64 bits. Such a number is
+    /// above each limit, also above the largest one, and so is a count that does not fit
+    /// after the addition. A `SELECT` that reads no row combination is never an error.
+    /// With no limit, the count stops at the largest number of 64 bits.
+    fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
+        if combinations == Some(0) {
+            return Ok(());
+        }
+        let total = combinations.and_then(|reads| self.combinations.checked_add(reads));
+        let Some(limit) = self.combination_limit else {
+            self.combinations = total.unwrap_or(u64::MAX);
+            return Ok(());
+        };
+        match total {
+            Some(total) if total <= limit => {
                 self.combinations = total;
                 Ok(())
+            }
+            _ => {
+                let reads = match combinations {
+                    Some(reads) => reads.to_string(),
+                    None => format!("more than {}", u64::MAX),
+                };
+                Err(Error(format!(
+                    "too many row combinations: this SELECT reads {reads}, the statements \
+                     before it read {}, and the limit is {limit}",
+                    self.combinations
+                )))
             }
         }
     }
@@ -1420,6 +1438,39 @@ fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two findings of the review of ticket #79. This test reads no table, so it fails and
+    // does not hang when `count` takes a number above the largest limit.
+    #[test]
+    fn count_of_row_combinations_has_no_number_above_the_largest_limit() {
+        let mut limits = Limits {
+            combination_limit: Some(u64::MAX),
+            ..Limits::default()
+        };
+        // A number that does not fit 64 bits is above the largest limit.
+        assert!(limits.count(None).is_err());
+        assert_eq!(limits.combinations, 0);
+        assert!(limits.count(Some(u64::MAX - 1)).is_ok());
+        // The count after the addition does not fit: 2 more are above the limit, 1 is not.
+        let error = limits.count(Some(2)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "too many row combinations: this SELECT reads 2, the statements before it read \
+             18446744073709551614, and the limit is 18446744073709551615"
+        );
+        assert!(limits.count(Some(1)).is_ok());
+        assert_eq!(limits.combinations, u64::MAX);
+        assert!(limits.count(Some(1)).is_err());
+        // A SELECT that reads no row combination is never above a limit.
+        assert!(limits.count(Some(0)).is_ok());
+        limits.combination_limit = Some(5);
+        assert!(limits.count(Some(0)).is_ok());
+        // With no limit, the count stops at the largest number.
+        let mut limits = Limits::default();
+        assert!(limits.count(None).is_ok());
+        assert!(limits.count(Some(7)).is_ok());
+        assert_eq!(limits.combinations, u64::MAX);
+    }
 
     fn run(sql: &str) -> Vec<Value> {
         select(sql).unwrap_or_else(|error| panic!("{sql}: {error}"))

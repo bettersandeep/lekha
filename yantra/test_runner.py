@@ -1617,6 +1617,51 @@ class LocalFlowTest(unittest.TestCase):
         text = runner.local_text("/run/input/local-review-1.md")
         self.assertIn("`Finding <n>: fixed` or `Finding <n>: not fixed, because <reason>`", text)
 
+    def test_a_list_number_before_the_word_finding_is_a_dispute_line(self):
+        reasons = runner.dispute_reasons
+        one, two = [finding()], [finding(), finding()]
+        self.assertEqual(reasons("1. Finding 1: not fixed, because the ticket asks for this.", one), ["the ticket asks for this."])
+        self.assertEqual(reasons("1) Finding 1: not fixed, because the ticket asks for this.", one), ["the ticket asks for this."])
+        # the number of the finding is the number after the word `Finding`, not the list number
+        swapped = "1. Finding 2: not fixed, because b\n2) Finding 1: not fixed, because a\n"
+        self.assertEqual(reasons(swapped, two), ["a", "b"])
+        self.assertIsNone(reasons("1. Finding 2: not fixed, because b", one))
+        self.assertIsNone(reasons("2) Finding 3: not fixed, because c", two))
+        # Markdown marks around the list number
+        self.assertEqual(reasons("  1. **Finding 1**: not fixed, because a", one), ["a"])
+        self.assertEqual(reasons("- 1) Finding 1 (Stale count): not fixed, because a", one), ["a"])
+        self.assertEqual(reasons("**1.** Finding 1: not fixed, because a", one), ["a"])
+
+    def test_each_dispute_line_of_before_the_list_number_is_still_one_with_the_same_reason(self):
+        reasons = runner.dispute_reasons
+        one = [finding()]
+        for line, reason in (
+            ("Finding 1: not fixed, because 12 + 2 is 14.", "12 + 2 is 14."),
+            ("- Finding 1: not fixed, because " + self.REASON, self.REASON),
+            ("* finding 1: NOT FIXED because a", "a"),
+            ("### Finding 1 (Stale count): Not fixed, because  the count is measured ", "the count is measured"),
+            ("| Finding 1 | not fixed, because the count is measured |", "the count is measured"),
+            ("| **Finding 1** | not fixed, because a |", "a"),
+            ("> Finding 1: not fixed, because 1. is a list number", "1. is a list number"),
+        ):
+            self.assertEqual(reasons(line, one), [reason], line)
+
+    def test_a_line_with_other_words_before_the_word_finding_is_not_a_dispute_line(self):
+        reasons = runner.dispute_reasons
+        one = [finding()]
+        for line in (
+            "The Finding 1: not fixed, because a",
+            "About Finding 1: not fixed, because a",
+            "1. The Finding 1: not fixed, because a",
+            "2) See Finding 1: not fixed, because a",
+            "Step 1. Finding 1: not fixed, because a",
+            "1 Finding 1: not fixed, because a",  # a number with no `.` or `)` is not a list number
+            "1. 2. Finding 1: not fixed, because a",  # one list number, not two
+            "1. Finding 2: fixed. Finding 1: not fixed, because a",
+            "The findings were not fixed, because they are wrong.",
+        ):
+            self.assertIsNone(reasons(line, one), line)
+
     def test_a_full_revert_is_no_change_and_qodo_is_not_asked(self):
         state, note, run = self.flow([self.FOUND], rounds=["change", "revert"])
         self.assertEqual((state, self.steps), ("needs", self.ROUND + ["agent"]))

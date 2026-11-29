@@ -597,9 +597,11 @@ def local_summary(seen, review):
 
 # One line of a report that disputes a finding: `Finding <n>: not fixed, because <reason>`.
 # <n> is the number of the finding in the file of the fix round. Markdown marks can stand before the
-# word `Finding`, and text can stand between the number and `not fixed`, but not a second `Finding <m>`.
+# word `Finding`, and one number of a numbered list with them: `1.` or `2)`. That list number is not <n>.
+# No other word or number can stand before `Finding`. Text can stand between the number and `not fixed`,
+# but not a second `Finding <m>`.
 DISPUTE_LINE = re.compile(
-    r"\W*finding\s+(\d+)\b((?:(?!finding\s+\d).)*?)\bnot\s+fixed,?\s+because\b(.*)", re.IGNORECASE
+    r"\W*(?:\d+[.)]\W*)?finding\s+(\d+)\b((?:(?!finding\s+\d).)*?)\bnot\s+fixed,?\s+because\b(.*)", re.IGNORECASE
 )
 
 

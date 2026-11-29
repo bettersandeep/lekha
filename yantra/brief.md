@@ -106,6 +106,7 @@ It does not trust the report.
   Then a person decides.
 - In a round for the review before the commit, give each finding on one line of its own, with its number from the file: `Finding <n>: fixed` or `Finding <n>: not fixed, because <reason>`.
   The reason is the rest of that line, and the person reads it word for word.
+  Markdown marks and one list number (`1.` or `2)`) can stand before the word `Finding`. No other word can.
   When you change no file and each finding has such a line with a reason, the runner runs its checks, commits your work and opens the pull request for the person.
   Without a reason for each finding, the work is not committed.
 

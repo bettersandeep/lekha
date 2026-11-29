@@ -198,7 +198,8 @@ A person merges.
 ## The server
 
 `server/` holds `lekha-server`, a small HTTP server that runs one SQL statement per request on the engine.
-`server/README.md` has the routes, the limits and how to run it.
+`GET /` of the server is a home page where a visitor types a statement and sees the answer of that server.
+`server/README.md` has the routes, the page, the limits and how to run it.
 
 ## The live page
 

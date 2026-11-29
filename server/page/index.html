@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Run a SQL statement on lekha, a small SQL engine written by AI coding agents. This server runs the engine.">
+<title>lekha: run a SQL statement on this server</title>
+<link rel="stylesheet" href="/page.css">
+</head>
+<body>
+<main>
+<header>
+<h1>lekha</h1>
+<p class="lead">lekha is a small SQL engine written by AI coding agents, checked against SQLite's own tests. This server runs the engine: each answer on this page comes from it.</p>
+<p class="links"><a href="https://bettersandeep.github.io/lekha/">The project page: the score, its history and the engine in the browser</a> <a href="https://github.com/bettersandeep/lekha">Source on GitHub</a></p>
+</header>
+<section aria-labelledby="try">
+<h2 id="try">Try it</h2>
+<label for="sql">SQL statement</label>
+<textarea id="sql" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off">SELECT 7 / 2, -7 / 2, 7 % -2</textarea>
+<p><button id="run" type="button">Run</button> <span class="hint">Run: or Ctrl + Enter, or Cmd + Enter on a Mac</span></p>
+<p class="hint">"Run" sends the statement to this server with POST /query.</p>
+<h3 id="result-title">Result</h3>
+<div id="result" role="status" aria-labelledby="result-title"></div>
+<h3>Examples that work</h3>
+<ul class="examples">
+<li><button type="button">SELECT 7 / 2, -7 / 2, 7 % -2</button></li>
+<li><button type="button">SELECT 1 / 0, 5 % 0</button></li>
+<li><button type="button">SELECT 1 = NULL, NULL IS NULL, 2 &lt;&gt; 3</button></li>
+<li><button type="button">SELECT NOT 0, NULL AND 0, NULL OR 1</button></li>
+<li><button type="button">SELECT 5 BETWEEN 1 AND 10, 3 IN (1, 2, 3), 4 NOT IN (1, NULL)</button></li>
+<li><button type="button">SELECT CASE WHEN 1 &lt; 2 THEN 10 ELSE 20 END</button></li>
+<li><button type="button">SELECT COALESCE(NULL, 5), NULLIF(3, 3)</button></li>
+<li><button type="button">SELECT COUNT(*), COUNT(NULL), MAX(42)</button></li>
+<li><button type="button">SELECT CAST(2 + 3 * 4 AS INTEGER) AS answer</button></li>
+<li><button type="button">SELECT AVG(7), CAST(7 AS REAL) / 2, CAST(1 AS REAL) / 3</button></li>
+</ul>
+<h3>Examples that are not built yet</h3>
+<p class="hint">The engine gives an error for each input that it does not support. It never gives a guess.</p>
+<ul class="examples">
+<li><button type="button">SELECT 1 FROM t</button></li>
+</ul>
+<h3>Without a browser</h3>
+<p class="hint">Send one SQL statement as the body of POST /query. The answer is JSON.</p>
+<pre id="curl">curl --data-binary 'SELECT 7 / 2' https://&lt;this host&gt;/query</pre>
+</section>
+</main>
+<script src="/page.js"></script>
+</body>
+</html>

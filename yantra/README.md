@@ -68,7 +68,7 @@ It changes nothing.
 7. It runs its own checks.
    Each changed path is inside the scope.
    The guard of `origin/main` passes.
-   The four build checks pass in Docker with no network.
+   The five build checks pass in Docker with no network.
    The section "The build checks" below lists them.
    The score is not lower than the old score.
 8. If a check fails, it starts the agent again with the name of the check, and with the output of the check in a file.
@@ -129,6 +129,7 @@ The list is `CHECKS` in `runner.py`.
 - The Python image has no `git`.
   A test of the runner that needs the real `git` has the mark `needs_git` in `yantra/test_runner.py`.
   Such a test is skipped in the Python container, and the output of the tests gives the reason: there is no `git` there, and CI runs the test.
+  The command has no `-v`, and then unittest prints only `s` for a skip. So the mark prints the line itself, on stderr: `skipped: <test>: <reason>`.
   Today that is one test, `test_the_commit_is_the_tree_that_qodo_saw`.
   CI has `git` and runs it. When the variable `CI` is set, the mark never skips: with no `git` the test runs and fails.
   No test is removed.
@@ -302,8 +303,12 @@ The candidate must not change the checks that check it.
   So a candidate with a changed guard is checked by the guard of the base.
 - The build checks execute the candidate by design: `cargo fmt`, `cargo clippy` and `cargo test` run its code, its tests, `tests/slt.rs` and its cargo and toolchain files, for the engine crate, `server/` and `site/wasm/`.
   The Python tests of `site/` run the Python files of the candidate.
+  The Python tests of `yantra/` run `yantra/test_runner.py` and `yantra/runner.py` of the candidate.
   That happens in containers with no network and with the clone mounted read-only.
   The scope check runs before it, so each of those files is the file of `origin/main` unless the Scope of the ticket names it.
+- So a ticket with `yantra/` in its Scope can change the tests of the runner, and with them the result of the check `tests of the runner`.
+  No check stops that, as no check stops a ticket with `site/` in its Scope from a change to the tests of the site.
+  A ticket with `yantra/` in its Scope changes the measuring side, and a person reads each such pull request (rule 3 of `AGENTS.md`).
 - `runner.py` and `yt` are not in the clone.
   `brief.md` is read from the clone before the first agent starts.
 
@@ -360,7 +365,7 @@ docker pull python:3.13-slim
 
 `yantra-rust:1.96.1` runs the build checks of the three crates.
 `golang:1.23` runs the guard, because it has git and sha256sum.
-`python:3.13-slim` runs the Python tests of `site/`, and it is for `yt sqlite`.
+`python:3.13-slim` runs the Python tests of `site/` and of `yantra/`, and it is for `yt sqlite`.
 A run does not start when one of the three images is missing.
 A cleanup of unused Docker images removes them, and then they must be made again.
 
@@ -449,7 +454,7 @@ It builds each Docker command itself: only the clone is mounted, read-only, with
 
 | Command | What it does |
 |---|---|
-| `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, and the Python tests of `site/`. See "The build checks". |
+| `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, the Python tests of `site/`, and the Python tests of `yantra/`. See "The build checks". |
 | `yt failures <n>` | The first `<n>` failing test records. `<n>` must be digits. |
 | `yt sqlite <file>` | Runs each line of `<file>` as one statement in the real SQLite, in one in-memory database. `<file>` must be a regular file inside the clone. |
 | `yt status` | `git status --porcelain` of the clone. |

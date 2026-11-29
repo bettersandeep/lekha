@@ -48,8 +48,29 @@ def git_is_missing(environ, git):
     return git is None and not environ.get("CI")
 
 
-# The mark of a test that needs the real git.
-needs_git = unittest.skipIf(git_is_missing(os.environ, shutil.which("git")), NO_GIT)
+def git_mark(missing):
+    """The mark of a test that needs the real git. With missing, the test is skipped and says why.
+
+    The command of the check has no `-v`, and then unittest prints only `s` for a skip, without the reason.
+    So the skip prints its own line on stderr, with the name of the test and the reason.
+    """
+
+    def mark(test):
+        if not missing:
+            return test
+
+        def skipped(self):
+            print("\nskipped: %s: %s" % (self.id(), NO_GIT), file=sys.stderr)
+            self.skipTest(NO_GIT)
+
+        skipped.__name__ = test.__name__
+        skipped.__doc__ = test.__doc__
+        return skipped
+
+    return mark
+
+
+needs_git = git_mark(git_is_missing(os.environ, shutil.which("git")))
 
 HEAD = "d3a7d595862cee55a1de1482d66dc63ebdf78e02"  # the head commit in testdata/session-pr33.json
 
@@ -1975,6 +1996,52 @@ class ChecksTest(unittest.TestCase):
         self.assertIs(git_is_missing({"CI": "true"}, None), False)  # CI with no git: it runs and fails. No silent skip.
         for part in ("needs git", "Python container", "CI runs"):
             self.assertIn(part, NO_GIT)  # the reason of the skip says why
+
+    def test_the_brief_and_the_readme_give_the_list_of_checks_of_today(self):
+        """Each agent gets brief.md. It names each check of `yt check`, and the number of them."""
+        self.assertEqual(sum(len(parts) for _, _, _, parts in runner.CHECKS), 5)
+        texts = {}
+        for name in ("brief.md", "README.md"):
+            with open(os.path.join(HERE, name), encoding="utf-8") as f:
+                texts[name] = f.read()
+        brief, readme = texts["brief.md"], texts["README.md"]
+        self.assertIn("each of the five runs", brief)
+        self.assertIn("the Python tests of `yantra/`", brief)
+        self.assertIn("skipped: <test>: <reason>", brief)
+        self.assertNotIn("each of the four", brief)
+        self.assertIn("The five build checks pass", readme)
+        self.assertNotIn("four build checks", readme)
+        self.assertIn("`python:3.13-slim` runs the Python tests of `site/` and of `yantra/`", readme)
+        self.assertIn("the Python tests of `site/`, and the Python tests of `yantra/`. See", readme)  # the table of `yt`
+        self.assertIn("The Python tests of `yantra/` run `yantra/test_runner.py` and `yantra/runner.py` of the candidate.", readme)
+
+    def test_a_skipped_test_gives_its_reason_in_the_output_of_the_check(self):
+        """The command of the check has no `-v`. The output still has the name of the skipped test and the reason."""
+        self.assertNotIn("-v", dict(runner.PYTHON_PARTS)[self.RUNNER].split())
+        ran = []
+
+        def case(missing):
+            class Case(unittest.TestCase):
+                @git_mark(missing)
+                def test_with_git(self):
+                    ran.append(missing)
+
+            return Case("test_with_git")
+
+        def output(missing):
+            """Run one test as the check runs it: verbosity 1, all output on stderr. Return (result, output)."""
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = unittest.TextTestRunner(stream=err, verbosity=1).run(case(missing))
+            return result, err.getvalue()
+
+        result, text = output(True)
+        self.assertEqual((len(result.skipped), result.wasSuccessful(), ran), (1, True, []))
+        self.assertEqual(result.skipped[0][1], NO_GIT)
+        self.assertIn("test_with_git: " + NO_GIT, text)  # the name of the test and the reason
+        result, text = output(False)  # with git the test runs, and the output has no such line
+        self.assertEqual((len(result.skipped), result.wasSuccessful(), ran), (0, True, [False]))
+        self.assertNotIn(NO_GIT, text)
 
     def test_a_failure_has_the_name_of_its_crate(self):
         cases = (

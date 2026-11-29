@@ -50,10 +50,12 @@ The paths of this run and the ticket are below this brief.
 
 - `yt check`: the full check.
   It runs `cargo fmt --check`, `cargo clippy` with warnings as errors, and `cargo test` for three crates: the engine, `server/` and `site/wasm/`.
-  Then it runs the Python tests of `site/`.
-  The three crates run in one container with no network, and the Python tests in a second one.
-  A failure does not stop the check: each of the four runs.
+  Then it runs the Python tests of `site/`, and then the Python tests of `yantra/`, the tests of the runner.
+  The three crates run in one container with no network, and the two sets of Python tests in a second one.
+  A failure does not stop the check: each of the five runs.
   For each one that failed, a line `yt check: FAILED: <name>` says which one.
+  The Python container has no `git`, so a test of `yantra/` that needs `git` is skipped there.
+  The output has a line `skipped: <test>: <reason>` for it, and CI runs that test.
   Each container works on a copy, so it changes no file.
   Apply a format change with an edit of the file.
 - `yt failures <n>`: the first `<n>` failing test records of the sqllogictest files, with the SQL, the expected result and the result.

@@ -3,11 +3,14 @@
 It uses no network and no git program: fake_git() gives text to journey().
 """
 
+import contextlib
+import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
-from make_journey import BASELINE, LOG_FORMAT, journey, passed, render
+from make_journey import BASELINE, LOG_FORMAT, NO_MERGES, journey, main, passed, render
 
 HEAD = "f" * 40
 
@@ -113,6 +116,36 @@ class MakeJourneyTest(unittest.TestCase):
                 passed(text)
         with self.assertRaisesRegex(ValueError, "commit " + "b" * 40):
             journey(fake_git([("b" * 40, 1700000100, "Merge pull request #4 from o/first", "T\n", "a.test x\n")]))
+
+
+class MainTest(unittest.TestCase):
+    """main() gives the exit status that build.sh reads."""
+
+    def run_main(self, commits):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "journey.json"
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                status = main(fake_git(commits), out)
+            return status, stderr.getvalue(), out.read_text(encoding="utf-8") if out.exists() else None
+
+    def test_writes_the_file_with_status_0(self):
+        status, stderr, text = self.run_main(HISTORY)
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(text, render(journey(fake_git(HISTORY))))
+
+    def test_no_merge_of_a_pull_request_has_its_own_status_and_no_file(self):
+        status, stderr, text = self.run_main([HISTORY[0]])
+        self.assertEqual(status, NO_MERGES)
+        self.assertNotIn(NO_MERGES, (0, 1))
+        self.assertEqual(stderr, "make_journey.py: the first-parent history of HEAD has no merge of a pull request\n")
+        self.assertIsNone(text)
+
+    def test_each_other_error_has_status_1_and_no_file(self):
+        bad = [("b" * 40, 1700000100, "Merge pull request #4 from o/first", "T\n", "a.test x\n")]
+        status, stderr, text = self.run_main(bad)
+        self.assertEqual(status, 1)
+        self.assertIn("cannot understand the line", stderr)
+        self.assertIsNone(text)
 
 
 class BuildImageTest(unittest.TestCase):

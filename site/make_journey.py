@@ -23,6 +23,12 @@ MERGE = re.compile(r"Merge pull request #([0-9]+) from ")
 # The fields of one commit in the output of git log, and the end of one commit.
 FIELD, RECORD = "\x1f", "\x1e"
 LOG_FORMAT = "%H%x1f%ct%x1f%s%x1f%b%x1e"
+# The exit status when the history has no merge of a pull request. build.sh knows this number.
+NO_MERGES = 3
+
+
+class NoMerges(ValueError):
+    """The first-parent history of HEAD has no merge of a pull request."""
 
 
 def git(*args):
@@ -72,7 +78,7 @@ def journey(git):
         merged_at = datetime.fromtimestamp(int(seconds), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         merges.append({"pr": int(match[1]), "title": title, "merged_at": merged_at, "passed": count})
     if not merges:
-        raise ValueError("the first-parent history of HEAD has no merge of a pull request")
+        raise NoMerges("the first-parent history of HEAD has no merge of a pull request")
     merges.reverse()  # git log gives the newest commit first.
     return {"generated_from_commit": commit, "merges": merges}
 
@@ -82,14 +88,30 @@ def render(data):
     return json.dumps(data, indent=1) + "\n"
 
 
-if __name__ == "__main__":
+def main(git, out):
+    """Writes the file `out` and returns the exit status. An error goes to stderr as one line.
+
+    The status is NO_MERGES when the history has no merge of a pull request, and 1 for each other error.
+    build.sh reads the status: with NO_MERGES it builds the page with no journey.json.
+    """
     try:
         text = render(journey(git))
+    except NoMerges as error:
+        print(f"make_journey.py: {error}", file=sys.stderr)
+        return NO_MERGES
     except ValueError as error:
-        sys.exit(f"make_journey.py: {error}")
+        print(f"make_journey.py: {error}", file=sys.stderr)
+        return 1
     except OSError as error:
-        sys.exit(f"make_journey.py: cannot run git: {error}")
+        print(f"make_journey.py: cannot run git: {error}", file=sys.stderr)
+        return 1
     except subprocess.CalledProcessError as error:
         reason = error.stderr.decode("utf-8", errors="replace").strip()
-        sys.exit(f"make_journey.py: git {error.cmd[1]} failed: {reason}")
-    (Path(__file__).parent / "journey.json").write_text(text, encoding="utf-8")
+        print(f"make_journey.py: git {error.cmd[1]} failed: {reason}", file=sys.stderr)
+        return 1
+    out.write_text(text, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(git, Path(__file__).parent / "journey.json"))

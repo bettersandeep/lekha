@@ -13,6 +13,7 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
   Python 3, standard library only.
   It calls `git`.
 - `test_make_journey.py`: the test of `make_journey.py`.
+- `test_build.py`: the test of `build.sh`.
   It uses no `git` program.
 - `challenges.json`: the days of the hackathon.
   A person edits it.
@@ -77,8 +78,9 @@ The merges are in order, oldest first.
 A shallow clone has a short history, so the file has only the merges of that clone.
 That is not an error.
 For the full history, make a full clone, or run `git fetch --unshallow`.
-A history with no merge of a pull request is an error.
+A history with no merge of a pull request is an error: the script writes no file and ends with status 3.
 A baseline line that is not `<file> <count>` is an error too.
+That error, and each other error, ends with status 1.
 
 `challenges.json` has one entry for each day of the hackathon: `day`, `title`, `post` and `prs`.
 `post` is the address of the post of that day.
@@ -134,6 +136,12 @@ Make the score map first.
 `build.sh` runs `make_journey.py`, so the build needs `python3`, `git` and the `.git` folder of the checkout.
 The image has the two programs, and the command below copies the `.git` folder with the checkout.
 It copies `journey.json` and `challenges.json` to `dist/`.
+When the history has no merge of a pull request (status 3), the build goes on with no `journey.json`.
+A shallow clone of a commit that is not such a merge is that case.
+Then the section of the page says "The history did not load.", and the rest of the page works.
+`build.sh` removes a `journey.json` of an earlier build first, so the page never shows the history of a different checkout.
+Each other error of `make_journey.py` stops the build.
+`test_build.py` tests this with programs in the place of `python3` and `cargo`.
 Then build `site/dist` with no network:
 
 ```

@@ -192,7 +192,10 @@ A fix round for the local review is a dispute when both are true:
 - The report of the round has one line for each open finding at the threshold, in this form: `Finding <n>: not fixed, because <reason>`.
   `<n>` is the number of the finding in the file of the round (`## Finding <n>: <title>`).
   The reason is the rest of the line. The runner cuts only white space and the `|` of a table row from its ends.
-  Markdown marks can stand before `Finding`, and a title can stand between the number and `not fixed`.
+  Markdown marks can stand before `Finding`, and one number of a numbered list with them: `1. Finding 1: ...` or `2) Finding 2: ...`.
+  The list number is not `<n>`: `<n>` is the number after the word `Finding`.
+  No other word or number can stand before `Finding`.
+  A title can stand between the number and `not fixed`.
   Upper case and lower case are the same. When a finding has two such lines, the first one counts.
 
 Then the runner does this:

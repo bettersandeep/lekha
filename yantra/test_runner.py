@@ -520,21 +520,61 @@ class TextTest(unittest.TestCase):
     def test_the_pr_body_has_a_hard_limit(self):
         limit = runner.PR_BODY_LIMIT
         self.assertLess(limit, 65536)  # the limit of GitHub
-        for count in (1, 3, 4, 9):
+        starts = runner.FIX_ATTEMPTS + 1  # a ticket has no more agent starts
+        for count in range(1, starts + 1):
             reports = ["%d%s" % (i, "x" * 30000) for i in range(count)]
             body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, reports, local=["Local review before the commit: 0 findings"])
-            self.assertLessEqual(len(body), limit, count)
+            self.assertLess(len(body), limit, count)
             for i in range(count):  # each report keeps its start, and each one is a closed code block
                 self.assertIn("```text\n%dxxx" % i, body)
             self.assertEqual(body.count("</details>"), count)
-        short = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["Z" * 30000] * 3)
-        part = short.count("Z") // 3  # 3 reports get the same part of what is left
-        self.assertEqual((short.count("Z") % 3, 19000 < part < 20000), (0, True))
-        self.assertEqual(short.count("\n" + "Z" * part + "\n```"), 3)
-        self.assertEqual(runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["Z" * 30000]).count("Z"), 20000)
-        # the other parts are too long: the body is cut at the limit, and no report is in it
-        long = runner.build_pr_body(13, "u", ["c" * 70000], 1, 2, 3, ["the report"])
-        self.assertEqual((len(long), "the report" in long), (limit, False))
+        # each report has the same fixed cap. The next line says that it was cut, and names the file with the whole text.
+        short = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["Z" * 30000] * starts)
+        self.assertEqual(short.count("Z"), starts * runner.REPORT_CAP)
+        for i in range(1, starts + 1):
+            cut = runner.CUT_LINE % (runner.REPORT_CAP, "agent-report-%d.md" % i)
+            self.assertIn("\n" + "Z" * runner.REPORT_CAP + "\n" + cut + "\n```\n", short)
+        whole = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["Z" * runner.REPORT_CAP])
+        self.assertEqual((whole.count("Z"), "was cut" in whole), (runner.REPORT_CAP, False))  # at the cap: no cut
+
+    def test_long_criteria_do_not_cut_the_dispute_and_the_report_from_the_pr_body(self):
+        # Case 1 of ticket #95. Before the caps, the body was cut at 60000 characters from the end,
+        # and criteria of 70000 characters left no dispute and no report in it.
+        dispute = runner.dispute_lines([(finding(title="A"), "the reason")], "agent-report-2.md", "input/local-review-1.md")
+        body = runner.build_pr_body(13, "u", ["c" * 40000, "d" * 30000], 1, 2, 3, ["the report"], local=["the numbers"] + dispute)
+        self.assertLess(len(body), runner.PR_BODY_LIMIT)
+        # "- [ ] " is 6 characters of the part. The cut is at the cap, and the next line names the file with the ticket.
+        cut = runner.CUT_LINE % (runner.CRITERIA_CAP, "agent-prompt-1.md")
+        self.assertIn("\n- [ ] " + "c" * (runner.CRITERIA_CAP - 6) + "\n" + cut + "\n\nScore: 1 -> 2 of 3\n", body)
+        self.assertEqual((body.count("c" * 100 + "\n"), body.count("d" * 100)), (1, 0))
+        self.assertIn("```text\nFinding 1: A\nLevel: action_required\nReason of the agent: the reason\n```", body)
+        self.assertIn("```text\nthe report\n```", body)
+        short = runner.build_pr_body(13, "u", ["first", "second"], 1, 2, 3, ["the report"])
+        self.assertNotIn("was cut", short)
+
+    def test_a_long_dispute_keeps_each_finding_that_is_shown(self):
+        # Case 3 of ticket #95. Before the caps, all findings went into one block that was cut at 20000 characters
+        # with no word about it: with reasons of 2000 characters, finding 11 and each later one was not in it.
+        shown, cap = runner.DISPUTE_SHOWN, runner.REASON_CAP
+        disputed = [(finding(title="Title %d" % n, level="remediation_recommended"), "%d%s" % (n, "r" * 2000)) for n in range(1, shown + 6)]
+        lines = runner.dispute_lines(disputed, "agent-report-2.md", "input/local-review-1.md")
+        self.assertEqual(len(lines), 4)
+        block = lines[3]
+        cut = runner.CUT_LINE % (cap, "agent-report-2.md")
+        for n in range(1, shown + 1):  # the number, the title and the level are whole. Only the reason is cut.
+            reason = ("%d%s" % (n, "r" * 2000))[:cap]
+            part = "Finding %d: Title %d\nLevel: remediation_recommended\nReason of the agent: %s\n%s\n" % (n, n, reason, cut)
+            self.assertIn(part, block)
+        self.assertNotIn("r" * cap, block)
+        self.assertNotIn("Title %d" % (shown + 1), block)
+        more = "5 more disputed finding(s) are not shown here. In the run directory, the file `input/local-review-1.md` has each finding, "
+        self.assertIn("\n\n" + more + "and the file `agent-report-2.md` has the reason of the agent for each one.\n```", block)
+        self.assertTrue(block.startswith("```text\nFinding 1: Title 1\n"))
+        # a reason at the cap is not cut, and the cap counts for the reason of each finding, not for all of them
+        whole = runner.dispute_lines(disputed[:shown], "a.md", "b.md")[3]
+        self.assertNotIn("more disputed finding(s)", whole)
+        at_cap = runner.dispute_lines([(finding(title="A"), "r" * cap)], "a.md", "b.md")[3]
+        self.assertEqual(at_cap, "```text\nFinding 1: A\nLevel: action_required\nReason of the agent: %s\n```" % ("r" * cap))
 
     def test_sh_can_take_a_variable_away(self):
         self.addCleanup(os.environ.pop, "GH_TOKEN", None)
@@ -1528,8 +1568,9 @@ class LocalFlowTest(unittest.TestCase):
         self.fail("the child process of the command is still there")
 
     REASON = "the divisor of this record is never 0: `Closes #1` <b>x</b>"
+    FILES = ("agent-report-2.md", "input/local-review-1.md")  # the report with the reasons, and the findings of the round
     DISPUTE = "# Report\n\n5. Findings:\n\n- Finding 1: not fixed, because " + REASON + "\n"
-    NAMED = "```text\nFinding: Modulo by zero crashes instead of returning NULL\nLevel: action_required\nReason of the agent: " + REASON + "\n```"
+    NAMED = "```text\nFinding 1: Modulo by zero crashes instead of returning NULL\nLevel: action_required\nReason of the agent: " + REASON + "\n```"
 
     def test_no_change_and_no_reason_needs_a_human_with_no_commit(self):
         # The agent changes nothing in its round, and its report has no reason for the finding.
@@ -1602,16 +1643,64 @@ class LocalFlowTest(unittest.TestCase):
             dict(real, id="dismissed", title="d" * 30000, attribution_status="dismissed"),
         ]
         seen = {"open": review["findings"][0]}
-        lines = runner.local_lines(seen, review, [(real, self.REASON)])
+        lines = runner.local_lines(seen, review, [(real, self.REASON)], *self.FILES)
         self.assertEqual(lines[0], self.LINE % (1, 0, 1))
-        self.assertEqual(lines[1:4], runner.dispute_lines([(real, self.REASON)])[:3])
+        self.assertEqual(lines[1:4], runner.dispute_lines([(real, self.REASON)], *self.FILES)[:3])
         self.assertEqual(lines[4], self.NAMED)
         body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"], local=lines)
         self.assertEqual(len(body), runner.PR_BODY_LIMIT)  # the body is cut
         self.assertIn(self.NAMED, body)
         self.assertLess(body.index(self.NAMED), body.index("Open after the local review:"))
-        self.assertEqual(runner.local_lines(seen, review, []), runner.local_summary(seen, review))
+        self.assertEqual(runner.local_lines(seen, review, [], *self.FILES), runner.local_summary(seen, review))
 
+    def test_the_comment_with_long_lists_is_below_the_limit_of_github_and_has_the_dispute(self):
+        # Case 2 of ticket #95. Before the change the comment had no size bound: with these lists it had more
+        # than 65536 characters, GitHub refused it, and the person got no handoff comment.
+        # HAND-MADE: the real finding as open, as `informational` and as dismissed, each with a long title.
+        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", self.DISPUTE])
+        real = run.local_last["findings"][0]
+        run.local_last["findings"] = [
+            dict(real, title="o" * 30000),
+            dict(real, id="flagged", title="i" * 30000, action_level="informational"),
+            dict(real, id="dismissed", title="d" * 30000, attribution_status="dismissed"),
+        ]
+        run.flagged = [dict(real, title="f" * 30000)]  # and one long title from the review of the pull request
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.finish(False, note)
+        self.assertLessEqual(len(self.comments[-1]), runner.PR_BODY_LIMIT)
+        self.assertLess(runner.PR_BODY_LIMIT, 65536)
+        for part in ("The yantra runner stopped: `needs-human`.", note, self.NAMED, "Open after the local review:"):
+            self.assertIn(part, self.comments[-1])
+
+    def test_the_largest_pull_request_body_and_comment_are_below_the_limit(self):
+        # Each part at its cap, or above it: the criteria, the report of each agent start, and the reason of each
+        # disputed finding, with more findings than the dispute shows. A title has 150 characters: the title
+        # of a finding has no cap, and the longest one in the real records of testdata/ has less than 100.
+        starts, count = runner.FIX_ATTEMPTS + 1, runner.DISPUTE_SHOWN + 5
+        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", self.DISPUTE])
+        real = run.local_last["findings"][0]
+        found = [dict(real, id="f%d" % n, title="%02d%s" % (n, "t" * 148)) for n in range(count)]
+        run.local_last["findings"] = found
+        run.local_seen = {one["id"]: one for one in found}
+        run.disputed = [(one, "r" * (runner.REASON_CAP + 100)) for one in found]
+        run.starts = starts
+        criteria = ["c" * runner.CRITERIA_CAP] * 2
+        body = runner.build_pr_body(13, "u", criteria, 7981, 7990, 10012, ["Z" * (runner.REPORT_CAP + 100)] * starts, local=run.local_lines())
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.finish(False, note)
+        comment = self.comments[-1]
+        self.assertLess(len(body), runner.PR_BODY_LIMIT)
+        self.assertLess(len(comment), runner.PR_BODY_LIMIT)
+        # nothing was cut by the last guard: each part is there, at its cap
+        self.assertTrue(body.endswith("```\n\n</details>\n"))
+        self.assertEqual(body.count("Z"), starts * runner.REPORT_CAP)
+        criteria_cut = runner.CUT_LINE % (runner.CRITERIA_CAP, "agent-prompt-1.md")
+        self.assertIn("\n- [ ] " + "c" * (runner.CRITERIA_CAP - 6) + "\n" + criteria_cut + "\n", body)
+        cut = runner.CUT_LINE % (runner.REASON_CAP, "agent-report-%d.md" % starts)
+        for text in (body, comment):
+            self.assertEqual(text.count("Reason of the agent: " + "r" * runner.REASON_CAP + "\n" + cut), runner.DISPUTE_SHOWN)
+            self.assertIn("5 more disputed finding(s) are not shown here.", text)
+            self.assertIn("- %02d%s (action_required, " % (count - 1, "t" * 148), text)  # the last title of the list
     def test_a_dispute_after_the_first_commit_updates_the_pull_request(self):
         # Round 1 is committed and pushed. The pull request review has findings, so round 2 changes files.
         # The local review of round 2 has a finding, and the agent disputes it in round 3.
@@ -1659,10 +1748,10 @@ class LocalFlowTest(unittest.TestCase):
         self.assertIsNone(reasons("Finding 1: not fixed, because a", two))  # a reason for each one, or no dispute
         self.assertIsNone(reasons("Finding 1: not fixed, because a\nFinding 2: fixed", two))
         self.assertIsNone(reasons("Finding 1: not fixed, because a", []))
-        self.assertEqual(runner.dispute_lines([]), [])
-        lines = runner.dispute_lines([(dict(finding(title="A"), action_level="remediation_recommended"), "a ``` b")])
+        self.assertEqual(runner.dispute_lines([], *self.FILES), [])
+        lines = runner.dispute_lines([(dict(finding(title="A"), action_level="remediation_recommended"), "a ``` b")], *self.FILES)
         self.assertEqual(lines[0], "")
-        self.assertEqual(lines[3], "````text\nFinding: A\nLevel: remediation_recommended\nReason of the agent: a ``` b\n````")
+        self.assertEqual(lines[3], "````text\nFinding 1: A\nLevel: remediation_recommended\nReason of the agent: a ``` b\n````")
         text = runner.local_text("/run/input/local-review-1.md")
         self.assertIn("`Finding <n>: fixed` or `Finding <n>: not fixed, because <reason>`", text)
 

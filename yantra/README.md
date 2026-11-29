@@ -192,8 +192,19 @@ After each agent start the runner kills each process that the agent left behind.
   That includes a finding with no text `id`, an id in `finding_state.still_open` or `finding_state.introduced` that has no open finding in `findings`, and a finding that the review before had as open and that the next result does not list.
   A finding that an earlier review closed can be absent from a later result: Qodo leaves it out of an incremental review.
   It also needs a human when the clone has the file `.qodo/session-context.json`, because Qodo reads that file as context and the agent could write it.
-- The pull request body has a hard limit of 60000 characters.
-  The reports of the agent share what the other parts leave.
+- The pull request body and the comment on the issue have a hard limit of 60000 characters. GitHub takes 65536.
+  Each of these parts has its own fixed cap, in characters, so no part pushes out another one.
+  The caps are constants in `runner.py`:
+  - `CRITERIA_CAP`, 5000: the acceptance criteria of the ticket, all of them together.
+  - `REPORT_CAP`, 9000: the report of one agent start. A ticket has 3 starts at most.
+  - `REASON_CAP`, 500: the reason of the agent for one disputed finding.
+  - `DISPUTE_SHOWN`, 20: the number of disputed findings that the dispute shows.
+- A part above its cap is cut at the cap.
+  The next line says that the text was cut, and it names the file in the run directory that has the whole text:
+  `agent-prompt-1.md` for the criteria, and `agent-report-<k>.md` for a report and for a reason.
+- With each part at its cap, the body and the comment are below 60000 characters. A test builds that text.
+  The titles of findings and the note of the runner have no cap of their own.
+  When they are very long, the text is cut at 60000 characters from the end.
 
 ## A disputed finding
 
@@ -223,11 +234,15 @@ Then the runner does this:
 5. It stops with `needs-human` on the issue and on the pull request. It never sets `ready-for-human` after a dispute, and it never merges.
 
 - The body of the pull request and the comment on the issue have the part `Disputed findings of the local review`.
-  For each finding it gives the title, the level and the reason of the agent, word for word, in a code block.
+  For each finding it gives the number, the title, the level and the reason of the agent, word for word, in a code block.
+  The number is `<n>` of the file of the round.
   So a `Closes #x`, an `@name` or HTML in the reason is plain text.
-  The block holds 20000 characters at most.
+  A reason above 500 characters is cut there, and the next line names the report that has the whole reason.
+  The number, the title and the level are never cut.
+  The part shows the first 20 findings. For more, one line gives the number of findings that are not shown.
+  It names the file `input/local-review-<k>.md` with the findings and the report with the reasons.
   The part stands directly after the line with the numbers of the local review, before the lists of titles.
-  Those lists can be long, and the body of the pull request is cut at 60000 characters: the cut does not take the dispute.
+  Those lists can be long, and the body and the comment are cut at 60000 characters: the cut does not take the dispute.
 - The comment gives the result of the pull request review: the number of open findings at the threshold with their titles, and the state of CI.
   When the review gives no result in the time limit, or the runner cannot read it, the comment says that, and it still names the dispute.
 - No agent starts after a dispute, also when a fix attempt is left and the pull request review has findings.

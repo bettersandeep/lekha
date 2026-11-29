@@ -197,7 +197,15 @@ fn finite(real: f64) -> Result<Option<Num>, Error> {
     }
 }
 
-/// Compares two values by their exact numbers. `None` is a real number that has no order.
+/// Compares two values by their exact numbers.
+///
+/// Two values always have an order, and this is the one place that says why.
+/// Only a NaN has no order, and no value is a NaN: each real number of a `Num` is finite (`Num`
+/// has the reason, and `finite` is the gate). An integer always has an order.
+/// So the result is an `Ordering` and not an `Option`, and the compiler holds that no caller
+/// has a path for "no order". For two real numbers the order is `f64::total_cmp`, which the
+/// standard library defines for each pair. The test `order_of_finite_reals_is_the_numeric_order`
+/// holds that it is the numeric order for finite numbers.
 ///
 /// An integer and a real number are compared without a conversion that loses digits.
 /// SQLite 3.46.1 gives `0, 1, 0, 1, 1` for
@@ -208,46 +216,41 @@ fn finite(real: f64) -> Result<Option<Num>, Error> {
 /// CAST(-9223372036854775807 AS REAL) < -9223372036854775807`.
 /// A comparison as two real numbers gives 1 for the first one.
 /// The negative zero is equal to 0: `SELECT 0 * - CAST(1 AS REAL) = 0` gives 1.
-fn order(left: Num, right: Num) -> Option<std::cmp::Ordering> {
+fn order(left: Num, right: Num) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     /// 2 to the power 63. Each integer is below it, and no integer is below its negative.
     const LIMIT: f64 = 9_223_372_036_854_775_808.0;
     let int_real = |i: i64, r: f64| {
-        if r.is_nan() {
-            None
-        } else if r >= LIMIT {
-            Some(Ordering::Less)
+        if r >= LIMIT {
+            Ordering::Less
         } else if r < -LIMIT {
-            Some(Ordering::Greater)
+            Ordering::Greater
         } else {
             // The part of `r` before the point fits an integer, so the cast is exact.
             // When that part is equal to `i`, the part after the point decides.
             let whole = r.trunc();
-            Some(i.cmp(&(whole as i64)).then(if r > whole {
+            i.cmp(&(whole as i64)).then(if r > whole {
                 Ordering::Less
             } else if r < whole {
                 Ordering::Greater
             } else {
                 Ordering::Equal
-            }))
+            })
         }
     };
     match (left, right) {
-        (Num::Int(a), Num::Int(b)) => Some(a.cmp(&b)),
-        (Num::Real(a), Num::Real(b)) => a.partial_cmp(&b),
+        (Num::Int(a), Num::Int(b)) => a.cmp(&b),
+        // `total_cmp` puts the negative zero below 0, and the two are equal here.
+        // The sum with 0.0 changes only the negative zero, to 0.0 (IEEE 754, round to nearest).
+        (Num::Real(a), Num::Real(b)) => (a + 0.0).total_cmp(&(b + 0.0)),
         (Num::Int(a), Num::Real(b)) => int_real(a, b),
-        (Num::Real(a), Num::Int(b)) => int_real(b, a).map(Ordering::reverse),
+        (Num::Real(a), Num::Int(b)) => int_real(b, a).reverse(),
     }
 }
 
 /// True when two values are the same number. `NULLIF` and a `CASE` with a base use it.
-fn equal(left: Num, right: Num) -> Result<bool, Error> {
-    match order(left, right) {
-        Some(order) => Ok(order.is_eq()),
-        None => Err(Error(
-            "a value that is not a number has no order".to_string(),
-        )),
-    }
+fn equal(left: Num, right: Num) -> bool {
+    order(left, right).is_eq()
 }
 
 impl Node {
@@ -357,11 +360,7 @@ fn compare(op: Token, left: Option<Num>, right: Option<Num>) -> Result<Option<Nu
     let (Some(a), Some(b)) = (left, right) else {
         return Ok(None);
     };
-    let Some(order) = order(a, b) else {
-        return Err(Error(
-            "a value that is not a number has no order".to_string(),
-        ));
-    };
+    let order = order(a, b);
     let result = match op {
         Token::Equal => order.is_eq(),
         Token::NotEqual => order.is_ne(),
@@ -794,7 +793,7 @@ impl<'a> Parser<'a> {
             // An element with an error has no value: it is not equal and it is not a NULL.
             if self.deferred.len() == before {
                 match (x.value, element.value) {
-                    (Some(left), Some(right)) => found |= equal(left, right)?,
+                    (Some(left), Some(right)) => found |= equal(left, right),
                     (_, None) => has_null = true,
                     (None, Some(_)) => {}
                 }
@@ -982,7 +981,7 @@ impl<'a> Parser<'a> {
             // If `a` is NULL, the two branches give the same result.
             // If only `b` is NULL, the arguments are different.
             ("NULLIF", [a, b]) => match (a, b) {
-                (Some(x), Some(y)) if equal(*x, *y)? => None,
+                (Some(x), Some(y)) if equal(*x, *y) => None,
                 _ => *a,
             },
             // The number of values that are not NULL.
@@ -1100,7 +1099,7 @@ impl<'a> Parser<'a> {
             below = below.max(when.height).max(then.height);
             let matched = match (base, when.value) {
                 (None, when) => when.is_some_and(Num::truth),
-                (Some(Some(base)), Some(when)) => equal(base, when)?,
+                (Some(Some(base)), Some(when)) => equal(base, when),
                 (Some(_), _) => false,
             };
             if matched && found.is_none() {
@@ -1297,6 +1296,41 @@ mod tests {
 
     fn ints(values: &[i64]) -> Vec<Value> {
         values.iter().map(|v| Value::Integer(*v)).collect()
+    }
+
+    /// Holds the claim of `order`: each pair of finite real numbers has an order, and
+    /// `order` gives the numeric one. `finite` lets no other real number become a value.
+    #[test]
+    fn order_of_finite_reals_is_the_numeric_order() {
+        let reals = [
+            f64::MIN,
+            -9_223_372_036_854_775_808.0,
+            -1.5,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.5,
+            1.0,
+            9_007_199_254_740_992.0,
+            9_223_372_036_854_775_808.0,
+            f64::MAX,
+        ];
+        for a in reals {
+            assert!(finite(a).is_ok(), "{a}");
+            for b in reals {
+                assert_eq!(
+                    Some(order(Num::Real(a), Num::Real(b))),
+                    a.partial_cmp(&b),
+                    "{a} and {b}"
+                );
+            }
+        }
+        for real in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(finite(real).is_err(), "{real}");
+        }
     }
 
     #[test]

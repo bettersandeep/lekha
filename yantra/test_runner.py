@@ -492,9 +492,45 @@ class TextTest(unittest.TestCase):
         self.assertEqual((short.count("Z") % 3, 19000 < part < 20000), (0, True))
         self.assertEqual(short.count("\n" + "Z" * part + "\n```"), 3)
         self.assertEqual(runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["Z" * 30000]).count("Z"), 20000)
-        # the other parts are too long: the body is cut at the limit, and no report is in it
-        long = runner.build_pr_body(13, "u", ["c" * 70000], 1, 2, 3, ["the report"])
-        self.assertEqual((len(long), "the report" in long), (limit, False))
+        # a report that is cut has a line that says so and names the file with the whole text
+        whole = "/run/pr-body-whole.md"
+        cut = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["Z" * 30000, "short"], whole=whole)
+        self.assertIn("\n```\n\n%s\n\n</details>" % runner.cut_note("report 1", whole), cut)
+        self.assertEqual((cut.count("Z"), cut.count("[The runner cut")), (20000, 1))
+        self.assertIn("`%s`" % whole, runner.cut_note("report 1", whole))
+        self.assertIn("in no file", runner.cut_note("report 1", None))
+        parts = runner.pr_body_parts(13, "u", ["first"], 1, 2, 3, ["Z" * 30000, "short"], whole=whole)
+        self.assertEqual((runner.uncut(parts).count("Z"), "[The runner cut" in runner.uncut(parts)), (30000, False))
+        # the criteria are too long: they are cut, with a line that says so. A report that is shorter than that line stays.
+        long = runner.build_pr_body(13, "u", ["c" * 70000], 1, 2, 3, ["the report"], whole=whole)
+        self.assertLessEqual(len(long), limit)
+        self.assertGreater(long.count("c"), 59000)
+        self.assertIn("c\n%s\n\nScore: 1 -> 2 of 3\n" % runner.cut_note("the acceptance criteria", whole), long)
+        self.assertIn("```text\nthe report\n```\n\n</details>\n", long)
+        # the reports go before the criteria
+        long = runner.build_pr_body(13, "u", ["c" * 50000], 1, 2, 3, ["Z" * 30000], whole=whole)
+        self.assertEqual((long.count("c") > 50000, 0 < long.count("Z") < 10000), (True, True))
+        self.assertLessEqual(len(long), limit)
+
+    def test_a_cut_closes_an_open_code_block(self):
+        note = runner.cut_note("the note of the runner", None)
+        text = "before\n\n````text\n" + "x" * 500 + "\n````\nafter"
+        self.assertEqual(runner.cut_text(text, len(text), note), text)
+        cut = runner.cut_text(text, 300, note)
+        self.assertLessEqual(len(cut), 300)
+        self.assertTrue(cut.startswith("before\n\n````text\nxxx"))
+        self.assertTrue(cut.endswith("x\n````\n" + note))
+        self.assertEqual(runner.cut_text("x" * 500, 10, note), "\n" + note)  # no room: only the line about the cut
+        self.assertEqual(runner.open_fence("```text\na\n````\nb"), "")  # a longer row of backticks closes a block
+        self.assertEqual(runner.open_fence("```text\na\n```\nb"), "")
+        self.assertEqual(runner.open_fence("a\n```text\nb"), "```")
+        self.assertEqual(runner.open_fence("````text\n```\nb"), "````")  # a shorter row does not
+
+    def test_the_long_texts_share_the_room(self):
+        self.assertEqual(runner.shares([5, 100, 100], 65), [5, 30, 30])
+        self.assertEqual(runner.shares([100, 5, 7], 500), [100, 5, 7])
+        self.assertEqual(runner.shares([10, 10], -3), [0, 0])
+        self.assertEqual(runner.shares([], 10), [])
 
     def test_sh_can_take_a_variable_away(self):
         self.addCleanup(os.environ.pop, "GH_TOKEN", None)
@@ -1345,7 +1381,7 @@ class LocalFlowTest(unittest.TestCase):
         def push(criteria):
             self.steps.append("push")
             run.pr = 7
-            self.body = runner.build_pr_body(13, "u", criteria, 1, 2, 3, ["r"], local=run.local_lines())
+            self.body = runner.build_pr_body(13, "u", criteria, 1, 2, 3, ["r"], local=run.local_lines(), disputed=run.disputed)
             return "head"
 
         def wait_for_review(sha, seen):
@@ -1480,7 +1516,8 @@ class LocalFlowTest(unittest.TestCase):
 
     REASON = "the divisor of this record is never 0: `Closes #1` <b>x</b>"
     DISPUTE = "# Report\n\n5. Findings:\n\n- Finding 1: not fixed, because " + REASON + "\n"
-    NAMED = "```text\nFinding: Modulo by zero crashes instead of returning NULL\nLevel: action_required\nReason of the agent: " + REASON + "\n```"
+    NAMED_HEAD = "Finding 1: Modulo by zero crashes instead of returning NULL\nLevel: action_required\nReason of the agent: "
+    NAMED = "```text\n" + NAMED_HEAD + REASON + "\n```"
 
     def test_no_change_and_no_reason_needs_a_human_with_no_commit(self):
         # The agent changes nothing in its round, and its report has no reason for the finding.
@@ -1553,15 +1590,200 @@ class LocalFlowTest(unittest.TestCase):
             dict(real, id="dismissed", title="d" * 30000, attribution_status="dismissed"),
         ]
         seen = {"open": review["findings"][0]}
-        lines = runner.local_lines(seen, review, [(real, self.REASON)])
+        lines = runner.local_summary(seen, review)
         self.assertEqual(lines[0], self.LINE % (1, 0, 1))
-        self.assertEqual(lines[1:4], runner.dispute_lines([(real, self.REASON)])[:3])
-        self.assertEqual(lines[4], self.NAMED)
-        body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"], local=lines)
-        self.assertEqual(len(body), runner.PR_BODY_LIMIT)  # the body is cut
+        whole = "/run/pr-body-whole.md"
+        body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"], local=lines, disputed=[(real, self.REASON)], whole=whole)
+        self.assertLessEqual(len(body), runner.PR_BODY_LIMIT)
+        self.assertGreater(len(body), runner.PR_BODY_LIMIT - 10)  # the body is cut
+        # the dispute stands directly after the line with the numbers, and the lists are cut, not the dispute
+        self.assertIn(lines[0] + "\n\nDisputed findings of the local review.", body)
+        self.assertIn(self.NAMED + "\n\nOpen after the local review:", body)
+        note = runner.cut_note("the lists of the findings of the local review", whole)
+        self.assertIn("\n```\n%s\n\nOpened by the yantra runner. A person merges.\n" % note, body)  # the open block is closed
+        self.assertEqual(body.count("[The runner cut"), 1)
+        without = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"], local=lines[:1])
+        self.assertIn(lines[0] + "\n\nOpened by the yantra runner.", without)
+        self.assertNotIn("Disputed findings", without)
+
+    def test_long_criteria_do_not_cut_the_dispute_from_the_pull_request_body(self):
+        # Case 1 of ticket 87. Before, the criteria stood before the dispute, and the cut at the limit took the dispute.
+        real = local("local-review-findings.json")["findings"][0]
+        whole = "/run/pr-body-whole.md"
+        lines = [self.LINE % (1, 0, 1)]
+        body = runner.build_pr_body(13, "u", ["c" * 70000, "last"], 1, 2, 3, ["r"], local=lines, disputed=[(real, self.REASON)], whole=whole)
+        self.assertLessEqual(len(body), runner.PR_BODY_LIMIT)
         self.assertIn(self.NAMED, body)
-        self.assertLess(body.index(self.NAMED), body.index("Open after the local review:"))
-        self.assertEqual(runner.local_lines(seen, review, []), runner.local_summary(seen, review))
+        note = runner.cut_note("the acceptance criteria", whole)
+        self.assertLess(body.index(note), body.index(self.NAMED))
+        self.assertEqual(body.count("[The runner cut"), 1)  # the dispute has no cut
+        # the dispute is whole as long as it is not longer than the limit alone: here each other part is at its shortest
+        reason = "J" * 55000
+        body = runner.build_pr_body(13, "u", ["c" * 70000], 1, 2, 3, ["Z" * 30000], local=lines, disputed=[(real, reason)], whole=whole)
+        self.assertLessEqual(len(body), runner.PR_BODY_LIMIT)
+        self.assertEqual((body.count("J"), body.count("Z")), (55000, 0))
+        self.assertIn("```text\n" + self.NAMED_HEAD + reason + "\n```\n", body)
+        self.assertNotIn("the reason of finding", body)
+        for what in ("report 1", "the acceptance criteria"):
+            self.assertEqual(body.count(runner.cut_note(what, whole)), 1)
+
+    def test_each_disputed_finding_keeps_its_number_its_title_and_its_level(self):
+        # Case 3 of ticket 87. Before, all the findings were in one block of 20000 characters, and its cut said nothing.
+        real = local("local-review-findings.json")["findings"][0]
+        disputed = [(dict(real, title="title %d" % number), "%d " % number + "r" * 1500) for number in range(1, 31)]
+        text = "\n".join(runner.dispute_lines(disputed))
+        for number, (_, reason) in enumerate(disputed, 1):
+            block = "```text\nFinding %d: title %d\nLevel: action_required\nReason of the agent: %s\n```" % (number, number, reason)
+            self.assertIn(block, text)
+        self.assertNotIn("[The runner cut", text)
+        # A dispute that is longer than the limit alone: the cuts are inside the reasons, and each one has its line.
+        disputed = [
+            (dict(real, title="first"), "J" * 50000),
+            (dict(real, title="second ``` x", action_level="remediation_recommended"), "a short reason"),
+            (dict(real, title="third"), "```` " + "Z" * 50000),
+        ]
+        whole = "/run/whole.md"
+        lines = [self.LINE % (3, 0, 3), "", "Open after the local review:", "", runner.fenced("Y" * 9000)]
+        body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["W" * 9000], local=lines, disputed=disputed, whole=whole)
+        lists = ["", "Open `informational` findings of Qodo. They are flagged, not fixed:", "", runner.fenced("W" * 9000)]
+        parts = runner.comment_parts("needs-human", "X" * 9000, ["- Pull request: none"], lines, disputed, lists, whole)
+        comment = runner.fit(parts, runner.COMMENT_LIMIT, whole)
+        for text, limit in ((body, runner.PR_BODY_LIMIT), (comment, runner.COMMENT_LIMIT)):
+            self.assertLessEqual(len(text), limit)
+            self.assertIn("```text\nFinding 1: first\nLevel: action_required\nReason of the agent: JJJ", text)
+            cut = runner.cut_note("the reason of finding 1", whole)
+            self.assertIn("J\n```\n%s\n\n````text\nFinding 2: second ``` x\nLevel: remediation_recommended\n" % cut, text)
+            self.assertIn("Reason of the agent: a short reason\n````\n\n`````text\nFinding 3: third\nLevel: action_required\n", text)
+            self.assertIn("Reason of the agent: ```` ZZZ", text)
+            self.assertIn("Z\n`````\n%s\n" % runner.cut_note("the reason of finding 3", whole), text)
+            self.assertNotIn("the reason of finding 2", text)
+            # the two long reasons get the same room, and each other part lost its text first
+            self.assertEqual(text.count("J"), text.count("Z") + 5)  # the third reason starts with 5 other characters
+            self.assertGreater(text.count("J"), 25000)
+            self.assertEqual((text.count("W"), text.count("Y")), (0, 0))
+        self.assertEqual(comment.count("X"), 0)
+        self.assertIn(runner.cut_note("the note of the runner", whole), comment)
+        self.assertEqual((runner.uncut(parts).count("J"), runner.uncut(parts).count("Z")), (50000, 50000))
+        self.assertNotIn("[The runner cut", runner.uncut(parts))
+
+    def test_titles_that_are_too_long_together_do_not_cut_a_finding_out(self):
+        # Finding 1 of the local review of ticket 87. Before, the cut at the end of the text took the last findings.
+        # HAND-MADE: the real finding three times, two of them with a title that Qodo does not write.
+        real = local("local-review-findings.json")["findings"][0]
+        disputed = [
+            (dict(real, title="Z" * 40000), "J" * 500),
+            (dict(real, title="W" * 40000), "Y" * 500),
+            (dict(real, title="the last title", action_level="remediation_recommended"), "V" * 500),
+        ]
+        whole = "/run/whole.md"
+        lines = [self.LINE % (3, 0, 3)]
+        body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"], local=lines, disputed=disputed, whole=whole)
+        parts = runner.comment_parts("needs-human", "X" * 900, ["- Pull request: none"], lines, disputed, [], whole)
+        comment = runner.fit(parts, runner.COMMENT_LIMIT, whole)
+        for text, limit in ((body, runner.PR_BODY_LIMIT), (comment, runner.COMMENT_LIMIT)):
+            self.assertLessEqual(len(text), limit)
+            self.assertGreater(len(text), limit - 200)  # the titles get the room that there is
+            # each finding has its number and its level, and the short title is whole
+            self.assertIn("```text\nFinding 1: ZZZ", text)
+            self.assertIn("Z\nLevel: action_required\nReason of the agent:\n```\n", text)
+            self.assertIn("```text\nFinding 2: WWW", text)
+            self.assertIn("W\nLevel: action_required\nReason of the agent:\n```\n", text)
+            last = "```text\nFinding 3: the last title\nLevel: remediation_recommended\nReason of the agent:\n```\n"
+            self.assertIn(last + runner.cut_note("the reason of finding 3", whole), text)
+            for number in (1, 2):
+                note = runner.cut_note("the title and the reason of finding %d" % number, whole)
+                self.assertEqual(text.count("\n```\n" + note + "\n"), 1)
+            # the two long titles get the same room, and no reason has text left
+            self.assertEqual(text.count("Z"), text.count("W"))
+            self.assertGreater(text.count("Z"), 28000)
+            self.assertEqual((text.count("J"), text.count("Y"), text.count("V")), (0, 0, 0))
+            self.assertNotIn("the end of this text", text)
+        self.assertEqual((runner.uncut(parts).count("Z"), runner.uncut(parts).count("V")), (40000, 500))
+        # with room for the titles, a cut is a cut inside a reason, as before
+        part = runner.dispute_part(disputed[2:], whole)
+        text = part.cut(len(part.whole) - 100)
+        self.assertLessEqual(len(text), len(part.whole) - 100)
+        self.assertIn("Finding 1: the last title\nLevel: remediation_recommended\nReason of the agent: VVV", text)
+        self.assertIn("V\n```\n" + runner.cut_note("the reason of finding 1", whole), text)
+        self.assertNotIn("the title and the reason", text)
+
+    def test_the_comment_has_the_order_of_cuts_of_the_pull_request_body(self):
+        real = local("local-review-findings.json")["findings"][0]
+        whole = "/run/comment-whole.md"
+        lines = [self.LINE % (1, 0, 1), "", "Open after the local review:", "", runner.fenced("Y" * 15000)]
+        lists = ["", "Open `informational` findings of Qodo. They are flagged, not fixed:", "", runner.fenced("W" * 15000)]
+        facts = ["- Pull request: none", "- Score: not measured"]
+
+        def comment(note):
+            parts = runner.comment_parts("needs-human", note, facts, lines, [(real, self.REASON)], lists, whole)
+            return runner.fit(parts, runner.COMMENT_LIMIT, whole)
+
+        text = comment("X" * 1000)  # there is room: no cut
+        self.assertEqual((text.count("X"), text.count("Y"), text.count("W")), (1000, 15000, 15000))
+        self.assertNotIn("[The runner cut", text)
+        start = "The yantra runner stopped: `needs-human`.\n\n" + "X" * 1000 + "\n\n- Pull request: none\n- Score: not measured\n\n"
+        self.assertTrue(text.startswith(start + lines[0] + "\n\nDisputed findings of the local review."))
+        self.assertIn(self.NAMED + "\n\nOpen after the local review:\n\n```text\nY", text)
+        self.assertTrue(text.endswith("Y\n```\n\nOpen `informational` findings of Qodo. They are flagged, not fixed:\n\n" + lists[3]))
+        # too long: the lists of Qodo are cut first, and the block that the cut leaves open is closed
+        text = comment("X" * 40000)
+        self.assertLessEqual(len(text), runner.COMMENT_LIMIT)
+        self.assertEqual((text.count("X"), text.count("Y")), (40000, 15000))
+        self.assertTrue(0 < text.count("W") < 15000)
+        self.assertTrue(text.endswith("W\n```\n" + runner.cut_note("the lists of the findings of Qodo", whole)))
+        self.assertEqual(text.count("[The runner cut"), 1)
+        # then the lists of the local review, then the note. The dispute is whole.
+        text = comment("X" * 70000)
+        self.assertLessEqual(len(text), runner.COMMENT_LIMIT)
+        self.assertEqual((text.count("Y"), text.count("W")), (0, 0))
+        self.assertTrue(50000 < text.count("X") < 60000)
+        self.assertIn(self.NAMED, text)
+        self.assertEqual(text.count("[The runner cut"), 3)
+
+    def test_a_long_dispute_does_not_stop_the_handoff_comment(self):
+        # Case 2 of ticket 87. Before, the comment had no size bound, and GitHub refuses a comment that is too long.
+        self.assertLess(runner.COMMENT_LIMIT, 65536)  # the limit of GitHub
+        reason = "the divisor is never 0. " + "J" * 100000
+        report = "- Finding 1: not fixed, because " + reason + "\n"
+        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", report])
+        self.assertEqual((state, len(self.comments)), ("needs", 1))
+        comment = self.comments[-1]
+        self.assertLessEqual(len(comment), runner.COMMENT_LIMIT)
+        whole = os.path.join(run.dir, "comment-whole.md")
+        # the dispute alone is longer than the limit, so the note of the runner went before it, with its line
+        gone = runner.cut_note("the note of the runner", whole)
+        self.assertIn("The yantra runner stopped: `needs-human`.\n\n\n" + gone + "\n\n- Pull request:", comment)
+        self.assertIn("```text\n" + self.NAMED_HEAD + "the divisor is never 0. JJJ", comment)
+        self.assertIn("J\n```\n%s\n\nOpen after the local review:" % runner.cut_note("the reason of finding 1", whole), comment)
+        self.assertGreater(comment.count("J"), 55000)
+        with open(whole, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("```text\n" + self.NAMED_HEAD + reason + "\n```\n", text)
+        self.assertIn("The yantra runner stopped: `needs-human`.\n\n" + note + "\n\n- Pull request:", text)
+        # the pull request body of the same run
+        run.old, run.new, run.applicable = 1, 2, 3
+        body = run.pr_body(["first"])
+        whole = os.path.join(run.dir, "pr-body-whole.md")
+        self.assertLessEqual(len(body), runner.PR_BODY_LIMIT)
+        self.assertIn("```text\n" + self.NAMED_HEAD + "the divisor is never 0. JJJ", body)
+        self.assertIn("J\n```\n%s\n\nOpen after the local review:" % runner.cut_note("the reason of finding 1", whole), body)
+        with open(whole, encoding="utf-8") as f:
+            self.assertIn("```text\n" + self.NAMED_HEAD + reason + "\n```\n", f.read())
+        # a run with no cut writes no such file
+        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", self.DISPUTE])
+        self.assertFalse(os.path.exists(os.path.join(run.dir, "comment-whole.md")))
+
+    def test_a_cut_says_so_when_the_runner_cannot_write_the_whole_text(self):
+        state, note, run = self.flow([self.CLEAN])
+
+        def make(whole):
+            return [runner.text_part("t" * 500, runner.CUT_NOTE, "the note of the runner", whole)]
+
+        text = run.limited(os.path.join("no-such-directory", "whole.md"), 300, make)
+        self.assertLessEqual(len(text), 300)
+        self.assertTrue(text.startswith("ttt"))
+        self.assertTrue(text.endswith("t\n" + runner.cut_note("the note of the runner", None)))
+        self.assertEqual(run.limited(os.path.join("no-such-directory", "whole.md"), 500, make), "t" * 500)
 
     def test_a_dispute_after_the_first_commit_updates_the_pull_request(self):
         # Round 1 is committed and pushed. The pull request review has findings, so round 2 changes files.
@@ -1613,7 +1835,8 @@ class LocalFlowTest(unittest.TestCase):
         self.assertEqual(runner.dispute_lines([]), [])
         lines = runner.dispute_lines([(dict(finding(title="A"), action_level="remediation_recommended"), "a ``` b")])
         self.assertEqual(lines[0], "")
-        self.assertEqual(lines[3], "````text\nFinding: A\nLevel: remediation_recommended\nReason of the agent: a ``` b\n````")
+        self.assertEqual(lines[3], "````text\nFinding 1: A\nLevel: remediation_recommended\nReason of the agent: a ``` b\n````")
+        self.assertEqual(len(lines), 4)
         text = runner.local_text("/run/input/local-review-1.md")
         self.assertIn("`Finding <n>: fixed` or `Finding <n>: not fixed, because <reason>`", text)
 

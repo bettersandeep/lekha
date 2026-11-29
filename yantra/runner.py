@@ -39,6 +39,8 @@ REVIEW_WAIT_S = 20 * 60
 FIX_ATTEMPTS = 2
 FIXED_STATUS = ("implemented", "full_implementation")  # only these count as fixed
 PR_BODY_LIMIT = 60000  # GitHub takes 65536 characters
+COMMENT_LIMIT = 60000  # GitHub takes 65536 characters in a comment too
+REPORT_LIMIT = 20000  # one report of the agent in the pull request body
 # The agent and the local review of Qodo do not get the GitHub tokens of the runner.
 TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 LOCAL_REVIEW_LIMIT_S = 10 * 60
@@ -591,7 +593,7 @@ def local_summary(seen, review):
         ("Findings of the local review with the status `dismissed`. They were closed without a fix:", dismissed),
     ):
         if findings:
-            lines += ["", what, "", fenced(titles(findings))]
+            lines += ["", what, "", fenced(titles(findings), None)]
     return lines
 
 
@@ -622,33 +624,204 @@ def dispute_reasons(report, findings):
     return reasons if reasons and all(reasons) else None
 
 
-def dispute_lines(disputed):
+def dispute_head(number, finding, size=None):
+    """The number, the title and the level of one disputed finding.
+
+    size: how many characters of the title stay. None keeps the title whole. No size limit cuts the number or the level.
+    """
+    title = str(finding["title"])
+    title = title if size is None else title[:size]
+    return "Finding %d: %s\nLevel: %s\nReason of the agent: " % (number, title, finding["action_level"])
+
+
+def dispute_lines(disputed, keep=None, whole=None, heads=None):
     """The lines about the disputed findings for the pull request body and the handoff comment.
 
-    disputed: (finding, reason of the agent) for each one. [] gives no line.
-    The title is text of Qodo and the reason is text of the agent, so both are in a code block.
+    disputed: (finding, reason of the agent) for each one, in the order of the file of the fix round. [] gives no line.
+    The number of a finding is its number in that file.
+    The title is text of Qodo and the reason is text of the agent, so both are in a code block, one block for each finding.
+    keep: how many characters of each reason stay. None keeps each reason whole.
+    heads: how many characters of each title stay. None keeps each title whole.
+    A reason or a title that is cut gets a line after its block that says so. whole: the file that this line names.
     """
     if not disputed:
         return []
-    parts = [
-        "Finding: %s\nLevel: %s\nReason of the agent: %s" % (finding["title"], finding["action_level"], reason)
-        for finding, reason in disputed
-    ]
-    head = (
+    lines = [
+        "",
         "Disputed findings of the local review. They are open. The agent says that each one is wrong, "
-        "and it changed no file for them. A person decides:"
-    )
-    return ["", head, "", fenced("\n\n".join(parts))]
+        "and it changed no file for them. A person decides:",
+    ]
+    for number, (finding, reason) in enumerate(disputed, 1):
+        size = len(reason) if keep is None else keep[number - 1]
+        head = None if heads is None else heads[number - 1]
+        lines += ["", fenced(dispute_head(number, finding, head) + reason[:size], None)]
+        if head is not None and head < len(str(finding["title"])):
+            lines.append(cut_note("the title and the reason of finding %d" % number, whole))
+        elif size < len(reason):
+            lines.append(cut_note("the reason of finding %d" % number, whole))
+    return lines
 
 
-def local_lines(seen, review, disputed):
-    """The lines about the local review, and about a dispute, for the pull request body and the handoff comment.
+# ---- Size limits. A text for GitHub is a list of parts, and a limit cuts the parts in a fixed order. ----
 
-    The dispute stands directly after the line with the numbers, before the lists of titles.
-    Those lists can be long, and the pull request body is cut at PR_BODY_LIMIT: the cut must not take the dispute.
+# The order of the cuts: the lowest rank is cut first. The dispute is cut last.
+CUT_REPORTS, CUT_REVIEW_LISTS, CUT_LOCAL_LISTS, CUT_CRITERIA, CUT_NOTE, CUT_DISPUTE = range(6)
+
+
+class Part:
+    """One part of a text that has a size limit. The parts are joined with a line end.
+
+    whole: the part when there is room.
+    rank: None for a part that is never cut. Else its place in the order of the cuts.
+    cut: a function of room. It gives the part in at most room characters, or the shortest form of the part
+    when room is too small for it. Each form that leaves text out has a line of cut_note.
+    full: the part with no cut at all, for the file in the run directory. It is `whole` when not given.
     """
-    summary = local_summary(seen, review)
-    return summary[:1] + dispute_lines(disputed) + summary[1:]
+
+    def __init__(self, whole, rank=None, cut=None, full=None):
+        self.whole, self.rank, self.cut = whole, rank, cut
+        self.full = whole if full is None else full
+
+
+def cut_note(what, whole):
+    """The line that stands at each place where the runner cut text.
+
+    whole: the path of the file in the run directory that has the whole text. None: the runner could not write it.
+    """
+    where = "is in no file: the runner could not write it"
+    if whole:
+        where = "is in the file `%s` on the machine of the runner" % whole
+    return "[The runner cut %s here, for the size limit of GitHub. The whole text %s.]" % (what, where)
+
+
+def longest_ticks(text):
+    return max([len(ticks) for ticks in re.findall(r"`+", text)] + [0])
+
+
+def open_fence(text):
+    """The line that closes the code block that is open at the end of text, or "" when none is open.
+
+    Only code blocks with backticks count: the runner makes no other kind.
+    """
+    fence = 0
+    for line in text.split("\n"):
+        found = re.match(r" {0,3}(`{3,})(.*)$", line)
+        if not found:
+            continue
+        ticks, rest = len(found.group(1)), found.group(2)
+        if not fence and "`" not in rest:
+            fence = ticks
+        elif fence and ticks >= fence and not rest.strip():
+            fence = 0
+    return "`" * fence
+
+
+def cut_text(text, room, note):
+    """text in at most room characters: its start, then the note on a line of its own.
+
+    A code block that the cut leaves open is closed before the note, so that the note and each later part are not in it.
+    When room is too small, the result is an empty line and the note.
+    """
+    if len(text) <= room:
+        return text
+    # The line that closes a block is never longer than the longest row of backticks in the text.
+    start = text[: max(0, room - len(note) - longest_ticks(text) - 2)]
+    close = open_fence(start)
+    return start + ("\n" + close if close else "") + "\n" + note
+
+
+def text_part(text, rank, what, whole):
+    """A part that is cut at its end."""
+    return Part(text, rank, lambda room: cut_text(text, room, cut_note(what, whole)))
+
+
+def shares(sizes, room):
+    """How many characters of each text stay when all the texts together get room characters.
+
+    A short text stays whole. The long ones get the same part of the rest.
+    """
+    left, keep = max(0, room), [0] * len(sizes)
+    order = sorted(range(len(sizes)), key=lambda i: sizes[i])
+    for done, i in enumerate(order):
+        part = left // (len(sizes) - done)
+        if sizes[i] > part:  # this text and each longer one get the same part
+            for j in order[done:]:
+                keep[j] = part
+            break
+        keep[i] = sizes[i]
+        left -= sizes[i]
+    return keep
+
+
+def dispute_part(disputed, whole):
+    """The part with the disputed findings. A cut takes only characters from the end of a reason.
+
+    Each finding keeps its number, its title and its level, as long as these lines of all the findings are
+    not longer than the room. When they are, no reason has text left, and the cut takes characters from the end
+    of the long titles, each with its line. No finding is left out: each one keeps its number and its level.
+    The shortest form has each number and each level, and no title and no reason.
+    """
+    none = [0] * len(disputed)
+
+    def text(keep=None, heads=None):
+        return "\n".join(dispute_lines(disputed, keep, whole, heads))
+
+    def cut(room):
+        # A code block with a shorter text can have a shorter fence, never a longer one. So the form with
+        # no reason, and 2 fences of the longest size for each finding, is an upper bound of what is not reason.
+        # The form with no reason also loses the space after `Reason of the agent:`, 1 character for each finding.
+        ticks = sum(2 * longest_ticks(dispute_head(0, finding) + reason) for finding, reason in disputed)
+        fixed = len(text(none)) + len(disputed) + ticks
+        if room >= fixed:
+            return text(shares([len(reason) for _, reason in disputed], room - fixed))
+        # The titles and the levels alone are too long. The form with no title has the longer line about the cut
+        # for each finding, so it is an upper bound of what is not title.
+        fixed = len(text(none, none)) + len(disputed) + ticks
+        return text(none, shares([len(str(finding["title"])) for finding, _ in disputed], room - fixed))
+
+    return Part(text(), CUT_DISPUTE, cut)
+
+
+def local_parts(summary, disputed, whole):
+    """The parts about the local review, and about a dispute, for the pull request body and the handoff comment.
+
+    summary: the lines of local_summary. disputed: (finding, reason) for each disputed finding.
+    The dispute stands directly after the line with the numbers, before the lists of titles.
+    """
+    parts = [Part(summary[0])] if summary else []
+    if disputed:
+        parts.append(dispute_part(disputed, whole))
+    if summary[1:]:
+        parts.append(text_part("\n".join(summary[1:]), CUT_LOCAL_LISTS, "the lists of the findings of the local review", whole))
+    return parts
+
+
+def uncut(parts):
+    """The text of the parts with no cut, for the file in the run directory."""
+    return "\n".join(part.full for part in parts)
+
+
+def fit(parts, limit, whole):
+    """The text of the parts in at most limit characters.
+
+    A text that is too long loses the part with the lowest rank first. The next part is cut only when
+    the part before it is in its shortest form and the text is still too long.
+    A part that is shorter than its line about the cut stays whole: the cut would make the text longer.
+    """
+    texts = [part.whole for part in parts]
+    ranked = [i for i, part in enumerate(parts) if part.rank is not None]
+    for i in sorted(ranked, key=lambda i: parts[i].rank):
+        over = sum(len(text) for text in texts) + len(texts) - 1 - limit
+        if over <= 0:
+            break
+        shorter = parts[i].cut(len(texts[i]) - over)
+        if len(shorter) < len(texts[i]):
+            texts[i] = shorter
+    text = "\n".join(texts)
+    # The last guard: the parts that are never cut and the shortest forms of the other parts are too long together.
+    # That needs, for example, so many disputed findings that their numbers, their levels and their lines about
+    # the cut are longer than the limit. Only this cut can take a whole finding.
+    return cut_text(text, limit, cut_note("the end of this text", whole))
 
 
 def place(finding):
@@ -832,28 +1005,81 @@ def local_text(path):
 
 
 def fenced(report, limit=20000):
-    """The report as a code block, so that no `Closes #x`, @name or HTML in it can act."""
+    """The report as a code block, so that no `Closes #x`, @name or HTML in it can act.
+
+    The cut at limit says nothing, so the caller puts a line of cut_note after the block. A limit of None cuts nothing:
+    the lists of titles and the dispute have no limit of their own, and fit() cuts them with a line that says so.
+    """
     text = report.strip()[:limit]
-    longest = max([len(ticks) for ticks in re.findall(r"`+", text)] + [2])
-    fence = "`" * (longest + 1)
+    fence = "`" * (max(longest_ticks(text), 2) + 1)
     return "%stext\n%s\n%s" % (fence, text, fence)
 
 
-def build_pr_body(number, url, criteria, old, new, applicable, reports, local=()):
-    """local: the lines of local_summary."""
-    lines = ["Closes #%d" % number, "", "Ticket: %s" % url, "", "Acceptance criteria from the ticket:"]
-    lines += ["- [ ] %s" % item for item in criteria]
-    lines += ["", "Score: %d -> %d of %d" % (old, new, applicable), ""]
-    lines += list(local) + [""] if local else []
-    lines += ["Opened by the yantra runner. A person merges."]
-    # GitHub refuses a body that is too long. Each report gets the same part of what is left.
-    left = PR_BODY_LIMIT - len("\n".join(lines))
-    limit = max(0, min(20000, left // max(1, len(reports)) - 200))
-    for i, report in enumerate(reports, 1):
-        lines += ["", "<details>", "<summary>Report of agent start %d, as plain text</summary>" % i, ""]
-        lines += [fenced(report, limit), "", "</details>"]
-    # The last guard, for a body whose other parts are too long. A cut is safe: an open code block stays a code block.
-    return ("\n".join(lines) + "\n")[:PR_BODY_LIMIT]
+def reports_part(reports, whole):
+    """The part with the reports of the agent. A report has REPORT_LIMIT characters at most, also when there is room."""
+    texts = [report.strip() for report in reports]
+
+    def text(keep):
+        lines = []
+        for i, (report, size) in enumerate(zip(texts, keep), 1):
+            lines += ["", "<details>", "<summary>Report of agent start %d, as plain text</summary>" % i, ""]
+            lines.append(fenced(report, size))
+            if size < len(report):
+                lines += ["", cut_note("report %d" % i, whole)]
+            lines += ["", "</details>"]
+        return "\n".join(lines)
+
+    most = [min(len(report), REPORT_LIMIT) for report in texts]
+
+    def cut(room):
+        # As in dispute_part: the form with no report text, and 2 fences of the longest size for each report.
+        fixed = len(text([0] * len(texts))) + sum(2 * longest_ticks(report) for report in texts)
+        return text(shares(most, room - fixed))
+
+    return Part(text(most), CUT_REPORTS, cut, text([len(report) for report in texts]))
+
+
+def pr_body_parts(number, url, criteria, old, new, applicable, reports, local=(), disputed=(), whole=None):
+    """The parts of the pull request body, in the order of the text."""
+    parts = [Part("Closes #%d\n\nTicket: %s\n\nAcceptance criteria from the ticket:" % (number, url))]
+    if criteria:
+        listed = "\n".join("- [ ] %s" % item for item in criteria)
+        parts.append(text_part(listed, CUT_CRITERIA, "the acceptance criteria", whole))
+    parts.append(Part("\nScore: %d -> %d of %d\n" % (old, new, applicable)))
+    about_local = local_parts(list(local), list(disputed), whole)
+    parts += about_local + [Part("")] if about_local else []
+    parts.append(Part("Opened by the yantra runner. A person merges."))
+    if reports:
+        parts.append(reports_part(reports, whole))
+    return parts
+
+
+def build_pr_body(number, url, criteria, old, new, applicable, reports, local=(), disputed=(), whole=None):
+    """The pull request body in at most PR_BODY_LIMIT characters. GitHub refuses a body that is too long.
+
+    local: the lines of local_summary. disputed: (finding, reason) for each disputed finding of the local review.
+    whole: the path of the file that gets the text with no cut. Each line about a cut names it.
+    The order of the cuts: the reports, the lists of the local review, the criteria, and last the dispute.
+    """
+    parts = pr_body_parts(number, url, criteria, old, new, applicable, reports, local, disputed, whole)
+    return fit(parts, PR_BODY_LIMIT - 1, whole) + "\n"
+
+
+def comment_parts(label, note, facts, local, disputed, lists, whole):
+    """The parts of the handoff comment on the ticket, in the order of the text.
+
+    note: why the run stopped. facts: the lines with the pull request, the score, the starts and the run directory.
+    local: the lines of local_summary, or [] with no local review. lists: the lines with the lists of Qodo's findings.
+    The order of the cuts: the lists of Qodo, the lists of the local review, the note, and last the dispute.
+    """
+    parts = [Part("The yantra runner stopped: `%s`.\n" % label)]
+    parts.append(text_part(note, CUT_NOTE, "the note of the runner", whole))
+    parts.append(Part("\n" + "\n".join(facts)))
+    about_local = local_parts(local, disputed, whole)
+    parts += [Part("")] + about_local if about_local else []
+    if lists:
+        parts.append(text_part("\n".join(lists), CUT_REVIEW_LISTS, "the lists of the findings of Qodo", whole))
+    return parts
 
 
 # ---- Commands. ----
@@ -1217,7 +1443,7 @@ class Run:
                     raise NeedsHuman(
                         "the Qodo local review has %d open finding(s) at the threshold and no fix attempt is left for it. "
                         "The work of the last round is not committed. It is in the clone of the run directory:\n%s"
-                        % (len(blocking), fenced(titles(blocking)))
+                        % (len(blocking), fenced(titles(blocking), None))
                     )
                 attempts -= 1
                 local_round = False
@@ -1253,7 +1479,7 @@ class Run:
             if blocking:
                 raise NeedsHuman(
                     "the Qodo review of %s has %d open finding(s) at the threshold and no fix attempt is left:\n%s"
-                    % (sha, len(blocking), fenced(titles(blocking)))
+                    % (sha, len(blocking), fenced(titles(blocking), None))
                 )
             if ci != "success":
                 raise NeedsHuman("CI of %s did not complete with success" % sha)
@@ -1339,12 +1565,32 @@ class Run:
         if skipped:
             result += " Qodo did not review the commit in full (`review_complete` is false)."
         if blocking:
-            result += "\n\n" + fenced(titles(blocking))
+            result += "\n\n" + fenced(titles(blocking), None)
         raise NeedsHuman("%s\n\n%s" % (note, result))
 
     def local_lines(self):
-        """The lines about the local review, and about a dispute, for the pull request body and the handoff comment."""
-        return local_lines(self.local_seen, self.local_last, self.disputed)
+        """The lines of local_summary for the pull request body and the handoff comment. [] with no local review."""
+        return local_summary(self.local_seen, self.local_last) if self.local_last else []
+
+    def limited(self, name, limit, make):
+        """The text of the parts make(whole) in at most limit characters.
+
+        When the limit cuts text, the text with no cut goes to the file `name` in the run directory,
+        and each line about a cut names that file. Without the file, those lines say that there is none.
+        """
+        path = os.path.join(self.dir, name)
+        parts = make(path)
+        text = fit(parts, limit, path)
+        if text == uncut(parts):
+            return text
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(uncut(parts) + "\n")
+        except OSError as error:
+            self.log("the text with no cut was not saved in %s: %s" % (path, error))
+            return fit(make(None), limit, None)
+        self.log("the size limit cut text. The text with no cut is in %s" % path)
+        return text
 
     def make_clone(self):
         self.must(["gh", "repo", "clone", REPO, self.clone], "gh repo clone")
@@ -1599,15 +1845,19 @@ class Run:
         if code == 125:
             raise NeedsHuman("Docker could not start the check `%s`: %s" % (name, err.strip()[-300:]))
 
+    def pr_body(self, criteria):
+        """The pull request body. When the size limit cuts it, the text with no cut is in `pr-body-whole.md`."""
+        score = (self.old, self.new, self.applicable)
+        fixed = (self.number, self.issue["url"], criteria) + score + (self.reports, self.local_lines(), self.disputed)
+        return self.limited("pr-body-whole.md", PR_BODY_LIMIT - 1, lambda whole: pr_body_parts(*fixed, whole=whole)) + "\n"
+
     def push(self, criteria):
         """Push the branch, then open the pull request or set its new body. Return the head sha."""
         helper = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
         self.must_git(*(helper + ["push", "-u", "origin", self.branch]))
         body = os.path.join(self.dir, "pr-body.md")
         with open(body, "w", encoding="utf-8") as f:
-            score = (self.old, self.new, self.applicable)
-            local = self.local_lines()
-            f.write(build_pr_body(self.number, self.issue["url"], criteria, *score, reports=self.reports, local=local))
+            f.write(self.pr_body(criteria))
         if self.pr is None:
             create = ["gh", "pr", "create", "-R", REPO, "--head", self.branch, "--base", "main"]
             create += ["--title", self.issue["title"], "--body-file", body]
@@ -1669,19 +1919,22 @@ class Run:
         score = "not measured"
         if self.new is not None:
             score = "%d -> %d of %d" % (self.old, self.new, self.applicable)
-        lines = ["The yantra runner stopped: `%s`." % label, "", note, ""]
-        lines += ["- Pull request: %s" % (self.pr_url or "none"), "- Score: %s" % score]
+        facts = ["- Pull request: %s" % (self.pr_url or "none"), "- Score: %s" % score]
         gone = "" if os.path.isdir(self.input) else " (it is gone or not complete)"
-        lines += ["- Agent starts: %d" % self.starts, "- Run directory: `%s`%s" % (self.dir, gone)]
-        if self.local_last:
-            lines += [""] + self.local_lines()
+        facts += ["- Agent starts: %d" % self.starts, "- Run directory: `%s`%s" % (self.dir, gone)]
+        lists = []
         for what, findings in (
             ("Open `informational` findings of Qodo. They are flagged, not fixed:", self.flagged),
             ("Findings of Qodo with the status `dismissed`. They were closed without a fix:", self.dismissed),
         ):
             if findings:
-                lines += ["", what, "", fenced(titles(findings))]
-        text = redact("\n".join(lines))
+                lists += ["", what, "", fenced(titles(findings), None)]
+        # Each text loses its tokens before the size limit, so that no cut leaves a part of a token.
+        local = [redact(line) for line in self.local_lines()]
+        disputed = [(dict(finding, title=redact(finding["title"])), redact(reason)) for finding, reason in self.disputed]
+        fixed = (label, redact(note), [redact(line) for line in facts], local, disputed, [redact(line) for line in lists])
+        # GitHub refuses a comment that is too long, and then the person gets no handoff comment.
+        text = self.limited("comment-whole.md", COMMENT_LIMIT, lambda whole: comment_parts(*fixed, whole=whole))
         self.log("end state: %s. %s" % (label, note))
         number = self.number
         failed = []

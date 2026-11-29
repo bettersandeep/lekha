@@ -176,8 +176,35 @@ After each agent start the runner kills each process that the agent left behind.
   That includes a finding with no text `id`, an id in `finding_state.still_open` or `finding_state.introduced` that has no open finding in `findings`, and a finding that the review before had as open and that the next result does not list.
   A finding that an earlier review closed can be absent from a later result: Qodo leaves it out of an incremental review.
   It also needs a human when the clone has the file `.qodo/session-context.json`, because Qodo reads that file as context and the agent could write it.
-- The pull request body has a hard limit of 60000 characters.
-  The reports of the agent share what the other parts leave.
+- The pull request body has a hard limit of 60000 characters, and the comment on the issue has the same limit.
+  GitHub takes 65536 characters in each.
+  The section "The size limits" below says what is cut, and in which order.
+
+## The size limits
+
+GitHub refuses a pull request body or a comment that is too long.
+So the runner keeps each one at 60000 characters at most, and the comment on the issue is posted in each case.
+
+- One report of the agent has 20000 characters at most in the pull request body, also when there is room.
+- A text that is too long loses its parts in this order. The next part is cut only when the part before it has no text left.
+  1. The reports of the agent (pull request body). Each long report gets the same part of the room.
+  2. The lists of the findings of the pull request review (comment).
+  3. The lists of the findings of the local review.
+  4. The acceptance criteria (pull request body).
+  5. The note of the runner that says why the run stopped (comment).
+  6. The dispute. It is cut only when it is longer than the limit with each other part at its shortest.
+- A part that is shorter than the line about its cut stays whole, because the cut would make the text longer.
+- A cut in the dispute takes characters from the end of a reason, and nothing else.
+  Each disputed finding keeps its number, its title and its level. A short reason stays whole, and the long ones get the same part of the room.
+- Each place where text was cut has the line `[The runner cut <what> here, for the size limit of GitHub. The whole text is in the file <path> on the machine of the runner.]`.
+  The file is `pr-body-whole.md` or `comment-whole.md` in the run directory. It has the text with no cut. The runner writes it only when it cut text.
+  When the runner cannot write the file, the line says that the whole text is in no file.
+- A cut never leaves a code block open: the runner closes the block before the line about the cut.
+- The lists of titles and the dispute have no limit of their own. Before, a code block was cut at 20000 characters and no line said so.
+- When the titles and the levels of the disputed findings alone are longer than the limit, no text fits the limit with each title whole.
+  Then no reason has text left, and the runner cuts the end of the long titles. They get the same part of the room.
+  Each finding keeps its number, its level and the start of its title, and has the line `[The runner cut the title and the reason of finding <n> here, ...]`.
+- Not covered: when the numbers, the levels and these lines of the disputed findings alone are longer than the limit, the runner cuts the end of the text, with the same line. That cut can take a whole finding. It needs more than 100 disputed findings in one round.
 
 ## A disputed finding
 
@@ -204,11 +231,11 @@ Then the runner does this:
 5. It stops with `needs-human` on the issue and on the pull request. It never sets `ready-for-human` after a dispute, and it never merges.
 
 - The body of the pull request and the comment on the issue have the part `Disputed findings of the local review`.
-  For each finding it gives the title, the level and the reason of the agent, word for word, in a code block.
+  For each finding it gives the number, the title, the level and the reason of the agent, word for word, in a code block of its own.
+  The number is the number of the finding in the file of the round.
   So a `Closes #x`, an `@name` or HTML in the reason is plain text.
-  The block holds 20000 characters at most.
   The part stands directly after the line with the numbers of the local review, before the lists of titles.
-  Those lists can be long, and the body of the pull request is cut at 60000 characters: the cut does not take the dispute.
+  The dispute is the last part that a size limit cuts, and a cut takes only the end of a reason. See "The size limits" above.
 - The comment gives the result of the pull request review: the number of open findings at the threshold with their titles, and the state of CI.
   When the review gives no result in the time limit, or the runner cannot read it, the comment says that, and it still names the dispute.
 - No agent starts after a dispute, also when a fix attempt is left and the pull request review has findings.
@@ -413,6 +440,7 @@ With white space, a quote or a different special character in the real path, the
 - `runs/<branch>-<UTC time>/input/`: the files that the agent can read, which are the output of a failed check and the open findings of a Qodo review.
 - `runs/<branch>-<UTC time>/local-review-<k>.json` and `local-review-context.json`: the result of local review `<k>`, and its context file.
 - `runs/<branch>-<UTC time>/bin/yt` and `guard.sh`: the command of the agent, and the guard of `origin/main`.
+- `runs/<branch>-<UTC time>/pr-body-whole.md` and `comment-whole.md`: only when a size limit cut the pull request body or the comment. The text with no cut.
 - `runs/<branch>-<UTC time>/HANDOFF_FAILED`: only when a last write to GitHub failed.
 - `runs/<branch>-<UTC time>/repo`: the clone.
 

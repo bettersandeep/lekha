@@ -38,7 +38,14 @@ REVIEW_WAIT_S = 20 * 60
 # One budget for failed checks, findings of the local review and findings of the pull request review.
 FIX_ATTEMPTS = 2
 FIXED_STATUS = ("implemented", "full_implementation")  # only these count as fixed
-PR_BODY_LIMIT = 60000  # GitHub takes 65536 characters
+PR_BODY_LIMIT = 60000  # GitHub takes 65536 characters. The comment on the ticket has the same limit.
+# The cap of each part of a text for GitHub, in characters. Each part has its own cap, so no part pushes out another one.
+# With each part at its cap, the pull request body and the comment are below PR_BODY_LIMIT. A test builds that text.
+CRITERIA_CAP = 5000  # the acceptance criteria of the ticket, all of them together
+REPORT_CAP = 9000  # the report of one agent start. A ticket has FIX_ATTEMPTS + 1 starts at most.
+REASON_CAP = 500  # the reason of the agent for one disputed finding
+DISPUTE_SHOWN = 20  # the dispute shows this number of findings at most
+CUT_LINE = "[The text was cut here, at %d characters. The file `%s` in the run directory has the whole text.]"
 # The agent and the local review of Qodo do not get the GitHub tokens of the runner.
 TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 LOCAL_REVIEW_LIMIT_S = 10 * 60
@@ -634,33 +641,54 @@ def dispute_reasons(report, findings):
     return reasons if reasons and all(reasons) else None
 
 
-def dispute_lines(disputed):
+def capped(text, cap, name):
+    """text, cut at cap characters. After a cut, the next line says so and names the file with the whole text.
+
+    name: the path of that file, from the run directory.
+    """
+    if len(text) <= cap:
+        return text
+    return "%s\n%s" % (text[:cap], CUT_LINE % (cap, name))
+
+
+def dispute_lines(disputed, report, findings):
     """The lines about the disputed findings for the pull request body and the handoff comment.
 
     disputed: (finding, reason of the agent) for each one. [] gives no line.
+    report, findings: the files of the run directory with the report of the agent and with the findings of the round.
     The title is text of Qodo and the reason is text of the agent, so both are in a code block.
+    The number of a finding is its number in the file of the round. Only the reason is cut, at REASON_CAP.
+    The first DISPUTE_SHOWN findings are shown. One line gives the number of the other ones.
     """
     if not disputed:
         return []
     parts = [
-        "Finding: %s\nLevel: %s\nReason of the agent: %s" % (finding["title"], finding["action_level"], reason)
-        for finding, reason in disputed
+        "Finding %d: %s\nLevel: %s\nReason of the agent: %s"
+        % (number, finding["title"], finding["action_level"], capped(reason, REASON_CAP, report))
+        for number, (finding, reason) in enumerate(disputed[:DISPUTE_SHOWN], 1)
     ]
+    if len(disputed) > DISPUTE_SHOWN:
+        parts.append(
+            "%d more disputed finding(s) are not shown here. In the run directory, the file `%s` has each finding, "
+            "and the file `%s` has the reason of the agent for each one." % (len(disputed) - DISPUTE_SHOWN, findings, report)
+        )
     head = (
         "Disputed findings of the local review. They are open. The agent says that each one is wrong, "
         "and it changed no file for them. A person decides:"
     )
-    return ["", head, "", fenced("\n\n".join(parts))]
+    # No limit for the block: each reason has its cap, and the number of findings has one.
+    return ["", head, "", fenced("\n\n".join(parts), None)]
 
 
-def local_lines(seen, review, disputed):
+def local_lines(seen, review, disputed, report, findings):
     """The lines about the local review, and about a dispute, for the pull request body and the handoff comment.
 
+    report, findings: the two file names for dispute_lines.
     The dispute stands directly after the line with the numbers, before the lists of titles.
     Those lists can be long, and the pull request body is cut at PR_BODY_LIMIT: the cut must not take the dispute.
     """
     summary = local_summary(seen, review)
-    return summary[:1] + dispute_lines(disputed) + summary[1:]
+    return summary[:1] + dispute_lines(disputed, report, findings) + summary[1:]
 
 
 def place(finding):
@@ -844,7 +872,10 @@ def local_text(path):
 
 
 def fenced(report, limit=20000):
-    """The report as a code block, so that no `Closes #x`, @name or HTML in it can act."""
+    """The report as a code block, so that no `Closes #x`, @name or HTML in it can act.
+
+    limit=None: no cut here. That is for a text whose parts have their caps already.
+    """
     text = report.strip()[:limit]
     longest = max([len(ticks) for ticks in re.findall(r"`+", text)] + [2])
     fence = "`" * (longest + 1)
@@ -852,19 +883,21 @@ def fenced(report, limit=20000):
 
 
 def build_pr_body(number, url, criteria, old, new, applicable, reports, local=()):
-    """local: the lines of local_summary."""
+    """local: the lines of local_lines.
+
+    The criteria have the cap CRITERIA_CAP, and each report has the cap REPORT_CAP.
+    The file names are the ones of Run.start_agent: the prompt of the first start has the whole ticket.
+    """
     lines = ["Closes #%d" % number, "", "Ticket: %s" % url, "", "Acceptance criteria from the ticket:"]
-    lines += ["- [ ] %s" % item for item in criteria]
+    lines += [capped("\n".join("- [ ] %s" % item for item in criteria), CRITERIA_CAP, "agent-prompt-1.md")]
     lines += ["", "Score: %d -> %d of %d" % (old, new, applicable), ""]
     lines += list(local) + [""] if local else []
     lines += ["Opened by the yantra runner. A person merges."]
-    # GitHub refuses a body that is too long. Each report gets the same part of what is left.
-    left = PR_BODY_LIMIT - len("\n".join(lines))
-    limit = max(0, min(20000, left // max(1, len(reports)) - 200))
     for i, report in enumerate(reports, 1):
         lines += ["", "<details>", "<summary>Report of agent start %d, as plain text</summary>" % i, ""]
-        lines += [fenced(report, limit), "", "</details>"]
-    # The last guard, for a body whose other parts are too long. A cut is safe: an open code block stays a code block.
+        lines += [fenced(capped(report.strip(), REPORT_CAP, "agent-report-%d.md" % i), None), "", "</details>"]
+    # The last guard, for a body with a part that has no cap, for example the lists of titles of the local review.
+    # A cut is safe: an open code block stays a code block.
     return ("\n".join(lines) + "\n")[:PR_BODY_LIMIT]
 
 
@@ -1355,8 +1388,14 @@ class Run:
         raise NeedsHuman("%s\n\n%s" % (note, result))
 
     def local_lines(self):
-        """The lines about the local review, and about a dispute, for the pull request body and the handoff comment."""
-        return local_lines(self.local_seen, self.local_last, self.disputed)
+        """The lines about the local review, and about a dispute, for the pull request body and the handoff comment.
+
+        After a dispute no agent starts and no local review runs. So the last report has the reasons,
+        and the last file of findings has the findings that the agent disputes.
+        """
+        report = "agent-report-%d.md" % self.starts
+        findings = "input/local-review-%d.md" % self.local_reviews
+        return local_lines(self.local_seen, self.local_last, self.disputed, report, findings)
 
     def make_clone(self):
         self.must(["gh", "repo", "clone", REPO, self.clone], "gh repo clone")
@@ -1693,7 +1732,9 @@ class Run:
         ):
             if findings:
                 lines += ["", what, "", fenced(titles(findings))]
-        text = redact("\n".join(lines))
+        # The last guard, as in build_pr_body: GitHub refuses a comment that is too long, and then the person gets none.
+        # The dispute stands before the lists of titles, so a cut takes the lists first.
+        text = redact("\n".join(lines))[:PR_BODY_LIMIT]
         self.log("end state: %s. %s" % (label, note))
         number = self.number
         failed = []

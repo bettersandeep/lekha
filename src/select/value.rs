@@ -4,10 +4,10 @@ use crate::{Error, Value};
 
 /// An expression that the parser read: its value, and its height in SQLite's expression tree.
 /// The parser builds no tree, so each parse function returns the height with the value.
-/// A literal, `NULL` and `COUNT(*)` have height 1, parentheses add nothing, and each operator,
-/// `CAST`, `CASE` and function call has the height of its highest part plus 1.
-/// An `AND` with the integer literal 0 as an operand is the literal 0, with height 1.
-/// Measurements: `docs/sqlite-measurements.md`, section `Node`.
+/// Height 1: a literal, `NULL`, `COUNT(*)`, a column, and an `AND` with the integer literal 0.
+/// Height 2: a column with its table in front. Parentheses add nothing. Each other form has the
+/// height of its highest part plus 1, but `BETWEEN` and `IN` have rules of their own. Sections of
+/// `docs/sqlite-measurements.md`: `Node`, `Parser::column`, `Parser::between`, `Parser::in_list`.
 #[derive(Clone, Copy)]
 pub(super) struct Node {
     /// `None` is the SQL NULL.

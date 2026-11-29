@@ -131,7 +131,7 @@ The list is `CHECKS` in `runner.py`.
   Such a test is skipped in the Python container, and the output of the tests gives the reason: there is no `git` there, and CI runs the test.
   The command has no `-v`, and then unittest prints only `s` for a skip. So the mark prints the line itself, on stderr: `skipped: <test>: <reason>`.
   Today that is one test, `test_the_commit_is_the_tree_that_qodo_saw`.
-  CI has `git` and runs it. When the variable `CI` is set, the mark never skips: with no `git` the test runs and fails.
+  CI has `git` and runs it. The mark looks only for `git`, in each place: with no `git` the test is skipped with that line, also in CI, and it never fails for that.
   No test is removed.
 - The tests of the runner test the `runner.py` of the clone, the file of the candidate.
   The runner that runs the checks is the file in its own checkout, and a ticket cannot change that one.

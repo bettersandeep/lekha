@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -39,13 +40,13 @@ def issue(body=GOOD_BODY, state="OPEN", labels=("ticket",)):
 NO_GIT = "this test needs git, and there is no git here. The Python container of the build checks has no git. CI runs this test."
 
 
-def git_is_missing(environ, git):
-    """True when a test that needs git is skipped: there is no git, and this is not CI.
+def git_is_missing(git):
+    """True when a test that needs git is skipped: there is no git. `git` is the result of shutil.which.
 
-    CI sets the variable CI. There a missing git is not a skip: the test runs and fails,
-    so the test cannot leave CI without a notice.
+    The rule is the same in each place, also in CI: no git gives a skip with its reason, never a failed test.
+    The ticket (#90) asks for the skip only. CI has git, so CI runs the test.
     """
-    return git is None and not environ.get("CI")
+    return git is None
 
 
 def git_mark(missing):
@@ -70,7 +71,7 @@ def git_mark(missing):
     return mark
 
 
-needs_git = git_mark(git_is_missing(os.environ, shutil.which("git")))
+needs_git = git_mark(git_is_missing(shutil.which("git")))
 
 HEAD = "d3a7d595862cee55a1de1482d66dc63ebdf78e02"  # the head commit in testdata/session-pr33.json
 
@@ -1988,14 +1989,31 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(done.returncode, runner.COPY_FAILED)
 
     def test_a_test_that_needs_git_is_skipped_only_where_git_is_missing(self):
-        """The Python container has no git and no variable CI. CI has both."""
-        self.assertIs(git_is_missing({}, None), True)  # the Python container: skipped
-        self.assertIs(git_is_missing({"CI": ""}, None), True)
-        self.assertIs(git_is_missing({}, "/usr/bin/git"), False)  # the Mac of the runner: it runs
-        self.assertIs(git_is_missing({"CI": "true"}, "/usr/bin/git"), False)  # CI: it runs
-        self.assertIs(git_is_missing({"CI": "true"}, None), False)  # CI with no git: it runs and fails. No silent skip.
+        """The Python container has no git. CI and the Mac of the runner have it."""
+        self.assertIs(git_is_missing(None), True)  # the Python container: skipped
+        self.assertIs(git_is_missing("/usr/bin/git"), False)  # CI and the Mac of the runner: it runs
         for part in ("needs git", "Python container", "CI runs"):
             self.assertIn(part, NO_GIT)  # the reason of the skip says why
+
+    def test_the_variable_ci_does_not_turn_a_missing_git_into_a_failed_test(self):
+        """With no git, a test that needs git is skipped with its reason, also when CI is set. It does not fail."""
+
+        class Case(unittest.TestCase):
+            def test_it(self):
+                self.fail("the test ran with no git")
+
+        for value in ("true", "1", ""):
+            with unittest.mock.patch.dict(os.environ, {"CI": value}):
+                missing = git_is_missing(None)
+                self.assertIs(missing, True, value)
+                marked = type("Marked", (Case,), {"test_it": git_mark(missing)(Case.test_it)})
+                result = unittest.TestResult()
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    marked("test_it").run(result)
+            self.assertEqual([reason for _, reason in result.skipped], [NO_GIT], value)
+            self.assertEqual(result.failures + result.errors, [], value)
+            self.assertIn("skipped: ", stderr.getvalue())
+            self.assertIn(NO_GIT, stderr.getvalue())
 
     def test_the_brief_and_the_readme_give_the_list_of_checks_of_today(self):
         """Each agent gets brief.md. It names each check of `yt check`, and the number of them."""

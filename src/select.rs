@@ -3640,14 +3640,21 @@ mod tests {
                 Some(-i64::MAX)
             ])
         );
-        // The first argument is the real number.
+        // The first argument is the real number. A result that is not NULL is that real
+        // number, with its type: SQLite 3.46.1 gives `9007199254740992.0, real`, `NULL, null`
+        // and `9.223372036854776e+18, real` for the value and the `typeof` of the first three.
         assert_eq!(
             run(&format!(
-                "SELECT NULLIF(CAST({odd} AS REAL), {odd}) IS NULL, \
-                 NULLIF(CAST({odd} AS REAL), 9007199254740992) IS NULL, \
-                 NULLIF(CAST({max} AS REAL), {max}) IS NULL, NULLIF(CAST(1 AS REAL), 1) IS NULL"
+                "SELECT NULLIF(CAST({odd} AS REAL), {odd}), \
+                 NULLIF(CAST({odd} AS REAL), 9007199254740992), \
+                 NULLIF(CAST({max} AS REAL), {max}), NULLIF(CAST(1 AS REAL), 1)"
             )),
-            ints(&[0, 1, 0, 1])
+            [
+                Value::Real(9007199254740992.0),
+                Value::Null,
+                Value::Real(9223372036854775808.0),
+                Value::Null
+            ]
         );
     }
 

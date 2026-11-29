@@ -14,6 +14,11 @@ flowchart TD
     Q -->|"finding at the threshold: fix round"| R
     CI -->|pass| RH["ready-for-human<br/>low findings are listed, not fixed"]
     Q -->|"complete, nothing open"| RH
+    Q --> WF{{"Qodo workflow, after each review:<br/>no finding at Medium or higher?"}}
+    WF -->|"yes, and no file in yantra/"| QA["Label: Qodo approved<br/>a mark, not an approval"]
+    WF -->|"a file in yantra/: approval guard"| GP["No label, also when the review is clean<br/>a person reads the whole change"]
+    QA --> U
+    GP --> U
     RH --> U{{"Person: unseen-file check with the skill,<br/>reads the listed findings, decides"}}
     U -->|merge| M["main"]
     U -->|"new ticket for a listed finding"| T
@@ -25,6 +30,6 @@ flowchart TD
     classDef hand fill:#fff3cd,stroke:#b58900,color:#000
     classDef stop fill:#f8d7da,stroke:#a94442,color:#000
     classDef gate fill:#e7f1ff,stroke:#1f6feb,color:#000
-    class W,D,AR,U hand
+    class W,D,AR,U,GP hand
     class NH stop
-    class LR,K,CI,Q gate
+    class LR,K,CI,Q,WF gate

@@ -259,6 +259,24 @@ The runner makes these labels when they are missing.
 | `ready-for-human` | pull request | the runner | CI is green, and the Qodo review of the head commit is complete with no open finding at the threshold. |
 | `needs-human` | issue, and pull request if there is one | the runner | The run stopped, and the comment on the issue gives the reason. |
 
+One more label does not come from the runner.
+
+| Label | On | Who sets it | Meaning |
+|---|---|---|---|
+| `Qodo approved` | pull request | a workflow in the Qodo portal | Qodo finished a review of the pull request with no finding at Medium or higher. |
+
+The workflow has the name `lekha gate: nothing at Medium or higher`.
+Its setup is in the Qodo portal, not in this repo.
+The label is a mark.
+It is not an approval, and it says nothing about CI, the scope, the score or the check on unseen test files.
+The runner does not read the label.
+The runner reads Qodo's review record, and `ready-for-human` is its own result.
+When a pull request outside `yantra/` has `ready-for-human` and does not have `Qodo approved`, a person finds the reason before the merge.
+
+A pull request that changes a file in `yantra/` never gets the label, also when its review is clean.
+The Qodo portal has an approval guard for the path `yantra/**`.
+The runner decides what counts as done, so a person reads each change to the runner.
+
 `ready-for-human` has one more case.
 Qodo does not review a change that it judges trivial, and then `review_complete` is false in the record.
 If that happens after the runner handled an earlier review of the same pull request, and no finding at the threshold is open, the pull request is ready, and the comment says so.

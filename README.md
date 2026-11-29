@@ -408,7 +408,7 @@ A real result that is not a finite number is an error. SQLite keeps an infinity.
 Integer overflow is an error too. SQLite changes to a real number there.
 `lekha::real_text` gives the text of a real number as SQLite's `CAST(<real> AS TEXT)` gives it, for example `1.0`, `3.5` and `9.22337203685478e+18`.
 The server and the browser page print a real number with it.
-The rules for real numbers are measured on SQLite 3.46.1, and the comments in `src/select.rs` and `src/lib.rs` have the queries.
+The rules for real numbers are measured on SQLite 3.46.1, and the comments in `src/select/value.rs`, `src/select.rs` and `src/lib.rs` have the queries.
 
 #### CAST
 

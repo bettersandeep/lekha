@@ -3582,6 +3582,75 @@ mod tests {
         assert_eq!(run("SELECT CAST(1 IN (1) AS REAL)"), reals(&[1.0]));
     }
 
+    // Ticket #64. A `CASE` with a base compares the base with each `WHEN` value by exact
+    // value: the integer is not changed to a real number first. The real number cannot hold
+    // 9007199254740993, so its CAST is 9007199254740992. The expected values are the answers
+    // of SQLite 3.46.1 for the same statement.
+    #[test]
+    fn case_with_a_base_compares_real_values_by_exact_value() {
+        let max = "9223372036854775807";
+        let odd = "9007199254740993";
+        assert_eq!(
+            run(&format!(
+                "SELECT CASE {odd} WHEN CAST({odd} AS REAL) THEN 1 ELSE 0 END, \
+                 CASE CAST({odd} AS REAL) WHEN {odd} THEN 1 ELSE 0 END, \
+                 CASE CAST({odd} AS REAL) WHEN 9007199254740992 THEN 1 ELSE 0 END, \
+                 CASE 9007199254740992 WHEN CAST({odd} AS REAL) THEN 1 ELSE 0 END, \
+                 CASE {max} WHEN CAST({max} AS REAL) THEN 1 ELSE 0 END, \
+                 CASE CAST({max} AS REAL) WHEN {max} THEN 1 ELSE 0 END, \
+                 CASE {odd} WHEN CAST({odd} AS REAL) THEN 1 WHEN {odd} THEN 2 ELSE 0 END, \
+                 CASE 1 WHEN CAST(1 AS REAL) THEN 1 ELSE 0 END, \
+                 CASE {odd} WHEN CAST({odd} AS REAL) THEN 1 END"
+            )),
+            vals(&[
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(2),
+                Some(1),
+                None
+            ])
+        );
+    }
+
+    // Ticket #64. `NULLIF` compares its two arguments by exact value, as `=` does. The
+    // expected values are the answers of SQLite 3.46.1 for the same statements.
+    #[test]
+    fn nullif_compares_real_values_by_exact_value() {
+        let max = "9223372036854775807";
+        let odd = "9007199254740993";
+        // The first argument is the integer. A result that is not NULL is that integer.
+        assert_eq!(
+            run(&format!(
+                "SELECT NULLIF({odd}, CAST({odd} AS REAL)), \
+                 NULLIF(9007199254740992, CAST({odd} AS REAL)), \
+                 NULLIF({max}, CAST({max} AS REAL)), NULLIF(1, CAST(1 AS REAL)), \
+                 NULLIF(-{max} - 1, CAST(-{max} - 1 AS REAL)), \
+                 NULLIF(-{max}, CAST(-{max} AS REAL))"
+            )),
+            vals(&[
+                Some(9007199254740993),
+                None,
+                Some(i64::MAX),
+                None,
+                None,
+                Some(-i64::MAX)
+            ])
+        );
+        // The first argument is the real number.
+        assert_eq!(
+            run(&format!(
+                "SELECT NULLIF(CAST({odd} AS REAL), {odd}) IS NULL, \
+                 NULLIF(CAST({odd} AS REAL), 9007199254740992) IS NULL, \
+                 NULLIF(CAST({max} AS REAL), {max}) IS NULL, NULLIF(CAST(1 AS REAL), 1) IS NULL"
+            )),
+            ints(&[0, 1, 0, 1])
+        );
+    }
+
     #[test]
     fn between_and_in_with_aggregates() {
         assert_eq!(

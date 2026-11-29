@@ -88,7 +88,7 @@ The yantra runner enforces this gate on each ticket, in this order.
 A person merges.
 The runner never merges.
 
-1. Local review: before each commit, Qodo reviews the work that is not committed yet (`qodo review`). A finding at the threshold goes back to the agent 1 time in a run, and that uses a fix round of step 7. The runner commits only when no such finding is open. If the review cannot run, there is no commit. Qodo reviews a snapshot of the work in a copy that the agent cannot write to, and the runner makes the commit from that same snapshot.
+1. Local review: before each commit, Qodo reviews the work that is not committed yet (`qodo review`). A finding at the threshold goes back to the agent 1 time in a run, and that uses a fix round of step 7. The runner commits only when no such finding is open, or when the agent disputes each open one (see "A disputed finding" below). If the review cannot run, there is no commit. Qodo reviews a snapshot of the work in a copy that the agent cannot write to, and the runner makes the commit from that same snapshot.
 2. Scope: each changed path of the commit is inside the `Scope:` line of the ticket.
 3. Guard: `ci/guard.sh` from the base branch passes.
 4. Build, lint and tests: `cargo fmt --check`, `cargo clippy` with warnings as errors, and `cargo test` pass.
@@ -101,10 +101,25 @@ A finding is open when its status is `pending`, `partial_implementation`, `not_i
 A status, a level or a record shape that the runner does not know is never read as clean.
 When Qodo skips a head commit that it judges trivial, the gate passes only after an earlier full review of the same pull request.
 
+### A disputed finding
+
+The agent can judge a finding of the local review (step 1) wrong.
+Then it changes no file in its fix round, and its report has one line for each open finding at the threshold: `Finding <n>: not fixed, because <reason>`.
+`<n>` is the number of the finding in the file that the agent got.
+That is a dispute. The decision on it is the decision of a person, and the work must reach that person.
+
+- The runner runs steps 2 to 5 on the work: scope, guard, build and score.
+- When they pass, the runner makes the commit from the snapshot that Qodo reviewed, pushes the branch, and opens the pull request, or updates it when it exists.
+- The body of the pull request and the comment on the ticket name each disputed finding: its title, its level, and the reason of the agent, word for word from the report.
+- The runner waits for step 6, the Qodo review of the pull request, and puts its result in the comment. It starts no fix round after a dispute.
+- The end state is `needs-human`, never `ready-for-human`. The disputed findings are still open.
+- When a check of steps 2 to 5 fails or cannot run, or the report has no reason for one of the open findings, the run ends `needs-human` with no commit and no push. The work stays in the clone of the run directory.
+- Only a fix round for the local review can be a dispute. A round with no change after a failed check, or after the review of the pull request, ends `needs-human` as before.
+
 The end states:
 
 - `ready-for-human`: each step passed, and CI is green on the head commit.
-- NOT DONE, `needs-human`: a finding at the threshold is still open after the rounds, a check could not run, the review does not cover the head, or a round changed nothing.
+- NOT DONE, `needs-human`: a finding at the threshold is still open after the rounds, a finding of the local review is disputed, a check could not run, the review does not cover the head, or a round changed nothing.
 
 `python3 yantra/runner.py audit` lists the findings that Qodo recorded after a merge. Qodo files them as closed, but no pull request fixed them.
 

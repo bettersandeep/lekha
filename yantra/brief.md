@@ -104,6 +104,10 @@ It does not trust the report.
   If you judge a finding wrong, do not change the code for it, and say why in the report.
 - If no finding is real, change no file and say why in the report.
   Then a person decides.
+- In a round for the review before the commit, give each finding on one line of its own, with its number from the file: `Finding <n>: fixed` or `Finding <n>: not fixed, because <reason>`.
+  The reason is the rest of that line, and the person reads it word for word.
+  When you change no file and each finding has such a line with a reason, the runner runs its checks, commits your work and opens the pull request for the person.
+  Without a reason for each finding, the work is not committed.
 
 ## The report
 

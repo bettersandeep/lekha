@@ -61,6 +61,7 @@ It changes nothing.
    The time limit is 45 minutes.
 6. It runs the local review: `qodo review` on the changes of the agent that are not committed yet.
    If the agent changed no file, the run needs a human, and there is no review.
+   The one exception is a dispute: see "A disputed finding" below.
    The section "The local review" below has the rules.
    When that review has no open finding at the threshold, it commits the changes of the agent as one commit.
    Then it removes each file that git ignores, so the checks see the commit and nothing more.
@@ -163,7 +164,8 @@ After each agent start the runner kills each process that the agent left behind.
 - The runner commits only when the local review has no open finding at the threshold.
   If one is still open and no fix attempt is left, the run needs a human, and the work of the last round is not committed.
   It stays in the clone of the run directory.
-- If the agent changes no file in its round, for example because it judges each finding wrong, the run needs a human at once.
+- If the agent changes no file in its round and its report gives no reason for each open finding, the run needs a human at once, with no commit.
+  With a reason for each one, the round is a dispute. The section "A disputed finding" below has that path.
   If the agent removes each change, the run needs a human too, and Qodo is not asked.
 - The pull request body and the comment on the issue get the line `Local review before the commit: <n> findings, <m> fixed, <k> open`.
   `<n>` counts the findings at the threshold in the local reviews of the run.
@@ -176,6 +178,48 @@ After each agent start the runner kills each process that the agent left behind.
   It also needs a human when the clone has the file `.qodo/session-context.json`, because Qodo reads that file as context and the agent could write it.
 - The pull request body has a hard limit of 60000 characters.
   The reports of the agent share what the other parts leave.
+
+## A disputed finding
+
+A finding of the local review can be wrong.
+Before this path, a round that changed nothing ended the run, and the work stayed in the run directory of one Mac: tickets #45, #69 and #73.
+A person then ran the checks, made the commit and the pull request, and wrote the dispute there, all by hand.
+Now the runner does those steps. The decision on the finding stays with the person.
+
+A fix round for the local review is a dispute when both are true:
+
+- The agent changed no file in the round.
+- The report of the round has one line for each open finding at the threshold, in this form: `Finding <n>: not fixed, because <reason>`.
+  `<n>` is the number of the finding in the file of the round (`## Finding <n>: <title>`).
+  The reason is the rest of the line. The runner cuts only white space and the `|` of a table row from its ends.
+  Markdown marks can stand before `Finding`, and a title can stand between the number and `not fixed`.
+  Upper case and lower case are the same. When a finding has two such lines, the first one counts.
+
+Then the runner does this:
+
+1. It commits the snapshot that the last local review saw. The local review does not run again, because the tree is the same.
+2. It runs its own checks on that commit: scope, guard, build and score.
+3. When they pass, it pushes the branch and opens the pull request, or sets the new body when the pull request exists.
+4. It waits for CI and for the Qodo review of the head commit, as in a normal run, also with the one `/agentic_review`.
+5. It stops with `needs-human` on the issue and on the pull request. It never sets `ready-for-human` after a dispute, and it never merges.
+
+- The body of the pull request and the comment on the issue have the part `Disputed findings of the local review`.
+  For each finding it gives the title, the level and the reason of the agent, word for word, in a code block.
+  So a `Closes #x`, an `@name` or HTML in the reason is plain text.
+  The block holds 20000 characters at most.
+  The part stands directly after the line with the numbers of the local review, before the lists of titles.
+  Those lists can be long, and the body of the pull request is cut at 60000 characters: the cut does not take the dispute.
+- The comment gives the result of the pull request review: the number of open findings at the threshold with their titles, and the state of CI.
+  When the review gives no result in the time limit, or the runner cannot read it, the comment says that, and it still names the dispute.
+- No agent starts after a dispute, also when a fix attempt is left and the pull request review has findings.
+- When a check of step 2 fails, the runner takes its commit away again (`git reset` to the commit before it) and does not push.
+  The run ends `needs-human`. The work is in the clone as changes that are not committed, and the output of the check is in `input/check-<k>.txt`.
+- When a check of step 2 cannot run, for example Docker does not start it, the runner takes its commit away in the same way and does not push.
+  The run ends `needs-human`, and the comment gives the cause.
+- When the report has no reason for one of the open findings, the run ends `needs-human` with no commit, as before.
+- Only a round for the local review can be a dispute.
+  A round that changes nothing after a failed check or after the review of the pull request ends `needs-human`, as before.
+- The runner does not judge the reason. A reason of one word is a dispute too. The person reads it.
 
 ## The review record
 
@@ -257,7 +301,7 @@ The runner makes these labels when they are missing.
 | `agent-go` | issue | a person | Start the runner on this ticket. |
 | `agent-working` | issue | the runner | A run is in progress. |
 | `ready-for-human` | pull request | the runner | CI is green, and the Qodo review of the head commit is complete with no open finding at the threshold. |
-| `needs-human` | issue, and pull request if there is one | the runner | The run stopped, and the comment on the issue gives the reason. |
+| `needs-human` | issue, and pull request if there is one | the runner | The run stopped, and the comment on the issue gives the reason. A run with a disputed finding always ends here. |
 
 `ready-for-human` has one more case.
 Qodo does not review a change that it judges trivial, and then `review_complete` is false in the record.

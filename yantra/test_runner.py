@@ -1287,10 +1287,11 @@ class LocalReviewTest(unittest.TestCase):
 class LocalFlowTest(unittest.TestCase):
     """Run.work with the real local review step. qodo, the agent, git and GitHub are stand-ins."""
 
-    def flow(self, locals_, reviews=None, rounds=(), context_file=False):
+    def flow(self, locals_, reviews=None, rounds=(), context_file=False, reports=(), checks=()):
         """locals_: for each run of `qodo review`, (exit code, stdout, stderr). Return (state, note, run).
 
         rounds: what each agent round does to the tree: "change" (the default), "nothing" or "revert".
+        reports: the report of each agent round, then "the report". checks: the result of each check round, then None.
         """
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
@@ -1299,12 +1300,16 @@ class LocalFlowTest(unittest.TestCase):
         runner.STATE = state.name
         self.comments = []
         runner.add_comment = lambda number, text: self.comments.append(text) or (0, "", "")
-        runner.add_label = runner.remove_label = lambda number, label: (0, "", "")
+        self.labels = []  # (issue or pull request number, label) of each label that the runner set
+        runner.add_label = lambda number, label: self.labels.append((number, label)) or (0, "", "")
+        runner.remove_label = lambda number, label: (0, "", "")
         run = runner.Run(issue())
         for path, text in (("tests/slt/baseline.txt", "a.test 5\n"), ("yantra/brief.md", "the brief\n")):
             os.makedirs(os.path.dirname(os.path.join(run.clone, path)), exist_ok=True)
             with open(os.path.join(run.clone, path), "w", encoding="utf-8") as f:
                 f.write(text)
+        reports, checks = iter(reports), iter(checks)
+        self.waits = []  # the commit of each wait for the pull request review
         if context_file:
             os.makedirs(os.path.join(run.clone, ".qodo"))
             with open(os.path.join(run.clone, ".qodo", "session-context.json"), "w", encoding="utf-8") as f:
@@ -1320,6 +1325,7 @@ class LocalFlowTest(unittest.TestCase):
             run.starts += 1
             self.prompts.append(prompt)
             self.steps.append("agent")
+            run.reports.append(next(reports, "the report"))
             what = next(rounds, "change")
             if what != "nothing":
                 tree[1] += 1
@@ -1339,10 +1345,12 @@ class LocalFlowTest(unittest.TestCase):
         def push(criteria):
             self.steps.append("push")
             run.pr = 7
-            self.body = runner.build_pr_body(
-                13, "u", criteria, 1, 2, 3, ["r"], local=runner.local_summary(run.local_seen, run.local_last)
-            )
+            self.body = runner.build_pr_body(13, "u", criteria, 1, 2, 3, ["r"], local=run.local_lines())
             return "head"
+
+        def wait_for_review(sha, seen):
+            self.waits.append(sha)
+            return next(reviews)[:1] + (None, "success")
 
         run.make_clone = lambda: None
         run.base_tree = "base"
@@ -1352,9 +1360,17 @@ class LocalFlowTest(unittest.TestCase):
         run.start_agent = start_agent
         run.sh = sh
         run.commit = commit
-        run.checks = lambda scope: None
+        run.undo_commit = lambda: self.steps.append("undo commit")
+
+        def run_checks(scope):
+            result = next(checks, None)
+            if isinstance(result, Exception):  # a check that could not run
+                raise result
+            return result
+
+        run.checks = run_checks
         run.push = push
-        run.wait_for_review = lambda sha, seen: next(reviews)[:1] + (None, "success")
+        run.wait_for_review = wait_for_review
         try:
             result = "ready", run.work(), run
         except runner.NeedsHuman as stop:
@@ -1462,12 +1478,144 @@ class LocalFlowTest(unittest.TestCase):
             time.sleep(0.1)
         self.fail("the child process of the command is still there")
 
-    def test_a_finding_that_the_agent_rejects_needs_a_human_at_once(self):
-        # The agent changes nothing in its round, and says why in its report. A person decides.
-        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"])
-        self.assertEqual((state, self.steps), ("needs", self.ROUND + ["agent"]))  # no second review, no commit
-        self.assertIn("the agent changed no file in round 2", note)
-        self.assertIn(self.LINE % (1, 0, 1), self.comments[-1])
+    REASON = "the divisor of this record is never 0: `Closes #1` <b>x</b>"
+    DISPUTE = "# Report\n\n5. Findings:\n\n- Finding 1: not fixed, because " + REASON + "\n"
+    NAMED = "```text\nFinding: Modulo by zero crashes instead of returning NULL\nLevel: action_required\nReason of the agent: " + REASON + "\n```"
+
+    def test_no_change_and_no_reason_needs_a_human_with_no_commit(self):
+        # The agent changes nothing in its round, and its report has no reason for the finding.
+        for report in ("the report", "Finding 1: fixed", "Finding 1: not fixed, because", "Finding 2: not fixed, because x"):
+            state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", report])
+            self.assertEqual((state, self.steps), ("needs", self.ROUND + ["agent"]), report)  # no second review, no commit
+            self.assertIn("the agent changed no file in round 2", note)
+            self.assertIn("this is not a dispute. The work is not committed.", note)
+            self.assertIn(self.LINE % (1, 0, 1), self.comments[-1])
+            self.assertNotIn("Disputed findings", self.comments[-1])
+            self.assertEqual((run.pr, self.waits, self.labels), (None, [], [(13, "needs-human")]))
+
+    def test_a_dispute_with_a_reason_and_green_checks_goes_to_a_pull_request(self):
+        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", self.DISPUTE])
+        # no second local review: the tree is the one that Qodo saw. Then the commit, the push and the wait.
+        self.assertEqual((state, run.starts), ("needs", 2))
+        self.assertEqual((self.steps, self.waits), (self.ROUND + ["agent", "commit", "push"], ["head"]))
+        self.assertEqual(self.labels, [(7, "needs-human"), (13, "needs-human")])  # never `ready-for-human`
+        for text in (self.body, self.comments[-1]):  # the title, the level and the reason, word for word, as plain text
+            self.assertIn("Disputed findings of the local review.", text)
+            self.assertIn(self.NAMED, text)
+            self.assertIn(self.LINE % (1, 0, 1), text)
+        self.assertIn("The yantra runner stopped: `needs-human`.", self.comments[-1])
+        self.assertIn("The agent says that 1 open finding(s) of the Qodo local review are wrong", note)
+        self.assertIn("The Qodo review of the pull request, for the commit head: 0 open finding(s) at the threshold. CI: success.", note)
+        self.assertIn(note, self.comments[-1])
+
+    def test_no_fix_round_starts_after_a_dispute(self):
+        # the pull request review has 2 open findings, and 1 fix attempt is left: the agent does not start again
+        both = (record("session-pr35.json"), "success")
+        state, note, run = self.flow([self.FOUND], reviews=[both], rounds=["change", "nothing"], reports=["first", self.DISPUTE])
+        self.assertEqual((state, run.starts, self.steps), ("needs", 2, self.ROUND + ["agent", "commit", "push"]))
+        self.assertIn("2 open finding(s) at the threshold", note)
+        self.assertIn("- Incomplete review records pass the gate (action_required", self.comments[-1])
+        # a review that the runner cannot wait for or read: the comment still names the dispute
+        state, note, run = self.flow([self.FOUND], reviews=[(made([finding(status="resolved")]), "success")],
+                                     rounds=["change", "nothing"], reports=["first", self.DISPUTE])
+        self.assertEqual((state, run.starts), ("needs", 2))
+        self.assertIn("The runner cannot read the Qodo review of the pull request", note)
+        self.assertIn(self.NAMED, self.comments[-1])
+
+    def test_a_dispute_with_a_failed_check_needs_a_human_with_no_commit(self):
+        failed = ("score", "the score went down: 5 -> 4")
+        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", self.DISPUTE], checks=[failed])
+        # the checks need a commit. The runner takes it away again, and it does not push.
+        self.assertEqual((state, self.steps), ("needs", self.ROUND + ["agent", "commit", "undo commit"]))
+        self.assertEqual((run.pr, self.body, self.waits, self.labels), (None, "", [], [(13, "needs-human")]))
+        self.assertIn("The check `score` of the runner failed on the work, so there is no commit and no push.", note)
+        with open(os.path.join(run.dir, "input", "check-2.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), failed[1])
+        self.assertIn(self.NAMED, self.comments[-1])
+
+    def test_a_dispute_with_a_check_that_cannot_run_leaves_no_commit(self):
+        # Docker does not start a check: `checks` raises, it does not return. The commit still goes away.
+        stop = runner.NeedsHuman("Docker could not start the check `guard`: no such image")
+        state, note, run = self.flow([self.FOUND], rounds=["change", "nothing"], reports=["first", self.DISPUTE], checks=[stop])
+        self.assertEqual((state, self.steps), ("needs", self.ROUND + ["agent", "commit", "undo commit"]))
+        self.assertEqual((run.pr, self.body, self.waits, self.labels), (None, "", [], [(13, "needs-human")]))
+        self.assertIn("The checks of the runner could not run on the work, so there is no commit and no push.", note)
+        self.assertIn("Docker could not start the check `guard`: no such image", note)
+        self.assertIn(self.NAMED, self.comments[-1])
+
+    def test_long_lists_of_the_local_review_do_not_cut_the_dispute_from_the_pull_request_body(self):
+        # HAND-MADE: the real finding three times, as open, as `informational` and as dismissed, each with a long title.
+        review = local("local-review-findings.json")
+        real = review["findings"][0]
+        review["findings"] = [
+            dict(real, id="open", title="o" * 30000),
+            dict(real, id="flagged", title="i" * 30000, action_level="informational"),
+            dict(real, id="dismissed", title="d" * 30000, attribution_status="dismissed"),
+        ]
+        seen = {"open": review["findings"][0]}
+        lines = runner.local_lines(seen, review, [(real, self.REASON)])
+        self.assertEqual(lines[0], self.LINE % (1, 0, 1))
+        self.assertEqual(lines[1:4], runner.dispute_lines([(real, self.REASON)])[:3])
+        self.assertEqual(lines[4], self.NAMED)
+        body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"], local=lines)
+        self.assertEqual(len(body), runner.PR_BODY_LIMIT)  # the body is cut
+        self.assertIn(self.NAMED, body)
+        self.assertLess(body.index(self.NAMED), body.index("Open after the local review:"))
+        self.assertEqual(runner.local_lines(seen, review, []), runner.local_summary(seen, review))
+
+    def test_a_dispute_after_the_first_commit_updates_the_pull_request(self):
+        # Round 1 is committed and pushed. The pull request review has findings, so round 2 changes files.
+        # The local review of round 2 has a finding, and the agent disputes it in round 3.
+        both = (record("session-pr35.json"), "success")
+        state, note, run = self.flow([self.CLEAN, self.FOUND], reviews=[both, (made(), "success")],
+                                     rounds=["change", "change", "nothing"], reports=["first", "second", self.DISPUTE])
+        self.assertEqual((state, run.starts), ("needs", 3))
+        self.assertEqual(self.steps, self.ROUND + ["commit", "push"] + self.ROUND + ["agent", "commit", "push"])
+        self.assertEqual((run.pr, self.waits), (7, ["head", "head"]))
+        self.assertEqual(self.labels, [(7, "needs-human"), (13, "needs-human")])
+        for text in (self.body, self.comments[-1]):
+            self.assertIn(self.NAMED, text)
+
+    def test_only_a_round_for_the_local_review_can_be_a_dispute(self):
+        # The same report after a failed check, with no change: there is no finding to dispute.
+        failed = ("score", "the score went down: 5 -> 4")
+        state, note, run = self.flow([self.CLEAN], rounds=["change", "nothing"], reports=["first", self.DISPUTE], checks=[failed])
+        self.assertEqual((state, self.steps), ("needs", self.ROUND + ["commit", "agent"]))
+        self.assertEqual(note, "the agent changed no file in round 2. Read its report.")
+        self.assertEqual(run.disputed, [])
+
+    def test_the_reasons_of_a_report(self):
+        reasons = runner.dispute_reasons
+        one, two = [finding()], [finding(), finding()]
+        self.assertEqual(reasons("Finding 1: not fixed, because 12 + 2 is 14.", one), ["12 + 2 is 14."])
+        self.assertEqual(reasons(self.DISPUTE, one), [self.REASON])
+        # Markdown around the line, a title after the number, and a row of a table
+        self.assertEqual(reasons("### Finding 1 (Stale count): Not fixed, because  the count is measured ", one), ["the count is measured"])
+        self.assertEqual(reasons("| Finding 1 | not fixed, because the count is measured |", one), ["the count is measured"])
+        table = "| Finding 2 | not fixed because b |\n| **Finding 1** | not fixed, because a |\n"
+        self.assertEqual(reasons(table, two), ["a", "b"])
+        self.assertEqual(reasons("Finding 1: not fixed, because a\nFinding 1: not fixed, because b", one), ["a"])  # the first line counts
+        for report in (
+            "",
+            "Each finding is wrong.",
+            "Finding 1: fixed",
+            "Finding 1: not fixed",
+            "Finding 1: not fixed, because",
+            "Finding 1: not fixed, because ...",
+            "Finding 1: not fixed, because\nthe reason is on the next line",
+            "Finding 1: fixed. Finding 2: not fixed, because the reason is for a different finding",
+            "The findings were not fixed, because they are wrong.",
+        ):
+            self.assertIsNone(reasons(report, one), report)
+        self.assertIsNone(reasons("Finding 1: not fixed, because a", two))  # a reason for each one, or no dispute
+        self.assertIsNone(reasons("Finding 1: not fixed, because a\nFinding 2: fixed", two))
+        self.assertIsNone(reasons("Finding 1: not fixed, because a", []))
+        self.assertEqual(runner.dispute_lines([]), [])
+        lines = runner.dispute_lines([(dict(finding(title="A"), action_level="remediation_recommended"), "a ``` b")])
+        self.assertEqual(lines[0], "")
+        self.assertEqual(lines[3], "````text\nFinding: A\nLevel: remediation_recommended\nReason of the agent: a ``` b\n````")
+        text = runner.local_text("/run/input/local-review-1.md")
+        self.assertIn("`Finding <n>: fixed` or `Finding <n>: not fixed, because <reason>`", text)
 
     def test_a_full_revert_is_no_change_and_qodo_is_not_asked(self):
         state, note, run = self.flow([self.FOUND], rounds=["change", "revert"])
@@ -1594,6 +1742,12 @@ class LocalFlowTest(unittest.TestCase):
         self.assertTrue(run.commit(second))
         log = run.must_git("log", "--format=%s", "-2").splitlines()
         self.assertEqual(log, ["Ticket #13: fixes after checks or review, round 2", "Ticket #13: t"])
+
+        # a dispute whose checks failed: the last commit goes away again, and its changes stay in the clone
+        run.undo_commit()
+        self.assertEqual(run.must_git("rev-parse", "HEAD^{tree}").strip(), reviewed)
+        self.assertEqual((read(path), run.commits), ("round 2\n", 1))
+        self.assertEqual(run.must_git("status", "--porcelain").strip(), "M a.txt")
 
 
 class AuditTest(unittest.TestCase):

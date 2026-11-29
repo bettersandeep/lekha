@@ -1,7 +1,7 @@
 # site
 
 The demo site of lekha.
-It has two parts: the score map and the playground page.
+It has three parts: the score map, the history of the score and the playground page.
 The workflow `.github/workflows/pages.yml` builds the site and publishes it with GitHub Pages on each push to `main`.
 
 ## Files
@@ -9,13 +9,20 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
 - `make_map.py`: draws the score map.
   Python 3, standard library only.
 - `test_make_map.py`: the test of `make_map.py`.
+- `make_journey.py`: writes `journey.json`, the score after each merge of a pull request.
+  Python 3, standard library only.
+  It calls `git`.
+- `test_make_journey.py`: the test of `make_journey.py`.
+  It uses no `git` program.
+- `challenges.json`: the days of the hackathon.
+  A person edits it.
 - `test_run_order.html`: the test of the order of the runs on the page.
 - `wasm/`: a separate crate that compiles the engine to WebAssembly.
 - `index.html`, `site.css`, `site.js`: the page.
 - `build.sh`: builds the folder `dist/`, which is ready to publish.
-- `Dockerfile`: the image for the wasm build.
+- `Dockerfile`: the image for the build of the site: Rust with the wasm target, `git` and `python3`.
 
-git ignores each output: `slt-map.tsv`, `score-map.svg`, `score.json`, `dist/` and `wasm/target/`.
+git ignores each output: `slt-map.tsv`, `score-map.svg`, `score.json`, `journey.json`, `dist/` and `wasm/target/`.
 The outputs are not in the repo, because a copy in the repo would be wrong after the next change of the score.
 
 ## The score map
@@ -38,6 +45,62 @@ Each line is `<file>`, `<line>` and `P` or `F`, with a tab between them.
 The second command writes `site/score-map.svg` and `site/score.json`.
 The same input gives the same output, byte for byte.
 
+## The history of the score
+
+The section "How the score grew" of the page shows the score after each merge of a pull request.
+`site.js` builds it from two files: `journey.json` and `challenges.json`.
+
+`make_journey.py` writes `site/journey.json`.
+It takes no argument and uses no network:
+
+```
+python3 site/make_journey.py
+```
+
+It reads the history of the checkout with `git`: the first-parent line of `HEAD`.
+A merge of a pull request is a commit with the subject `Merge pull request #<n> from <branch>`.
+The first line of its body is the title of the pull request.
+The pass count is the sum of the counts of all lines of `tests/slt/baseline.txt` at that commit, and 0 when the file is not there.
+The time is the commit time of the merge, in UTC.
+The same history gives the same file, byte for byte.
+
+```
+{
+ "generated_from_commit": "<commit>",
+ "merges": [
+  {"pr": 3, "title": "<title>", "merged_at": "<YYYY-MM-DDTHH:MM:SSZ>", "passed": 0}
+ ]
+}
+```
+
+The merges are in order, oldest first.
+A shallow clone has a short history, so the file has only the merges of that clone.
+That is not an error.
+For the full history, make a full clone, or run `git fetch --unshallow`.
+A history with no merge of a pull request is an error.
+A baseline line that is not `<file> <count>` is an error too.
+
+`challenges.json` has one entry for each day of the hackathon: `day`, `title`, `post` and `prs`.
+`post` is the address of the post of that day.
+`prs` has the numbers of the merged pull requests that the post names.
+`make_journey.py` does not read this file.
+
+The section has three parts:
+
+- A chart, as an inline SVG: one step for each merge, with the pass count as the height.
+  A large full diamond is a merge that raised the score, and a small open circle is a merge that did not.
+  Each mark has the pull request, its title and its pass count as a `<title>` and as an `aria-label`.
+  `site.js` draws the chart for the width of the page, and draws it again when the width changes.
+- A table with one row for each day of `challenges.json`.
+  Its last column is the pass count after the newest pull request of that day that is in `journey.json`.
+  A pull request that is not in `journey.json` is a link, and does not count.
+- A closed `<details>` element with the list of all merges.
+
+When one of the two files does not load, or is not in this form, the section says "The history did not load."
+Each text of the two files goes into the page as text.
+A link to a pull request uses only its number.
+The title of a day is a link only when `post` starts with `https://github.com/qodo-hackathon/`.
+
 ## The playground page
 
 The page runs a SQL statement in the real engine, in the browser.
@@ -58,13 +121,19 @@ Each run has a number, and the page shows an answer only when it is the answer o
 ## Build
 
 Make the image one time, with a network.
-It downloads the Rust standard library for the target `wasm32-unknown-unknown`.
+It downloads the Rust standard library for the target `wasm32-unknown-unknown`, and the Debian packages `git` and `python3`.
 
 ```
 docker build -t lekha-wasm:1.96.1 - < site/Dockerfile
 ```
 
+An image from before the section "How the score grew" has no `git` and no `python3`.
+Make it again with the same command.
+
 Make the score map first.
+`build.sh` runs `make_journey.py`, so the build needs `python3`, `git` and the `.git` folder of the checkout.
+The image has the two programs, and the command below copies the `.git` folder with the checkout.
+It copies `journey.json` and `challenges.json` to `dist/`.
 Then build `site/dist` with no network:
 
 ```
@@ -111,3 +180,7 @@ It shows `PASS` or `FAIL` with the reason.
 
 A person must switch on one setting of the repo, one time: Settings, Pages, Build and deployment, Source: "GitHub Actions".
 Before that, the `deploy` job of the workflow fails.
+
+The workflow makes a shallow clone today.
+So the published page shows a short history: only the merges that the clone has.
+The full history needs a change of the checkout step of `pages.yml` (`fetch-depth: 0`).

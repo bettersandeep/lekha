@@ -1,0 +1,3 @@
+head eb6636ae MERGEABLE CLEAN checks: test=SUCCESS guard=SUCCESS
+session: {'run_id': 2212752, 'status': 'completed', 'commit_sha': 'eb6636ae3993', 'started_at': '2026-11-29T1', 'git_provider': 'github', 'review_complete': False}
+findings: 0

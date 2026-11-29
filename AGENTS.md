@@ -71,7 +71,7 @@ docker run --rm --network none -v "$PWD":/src:ro rust:1.96.1 sh -c 'cp -r /src /
 ### 5. Take SQLite's behaviour from a source, not from memory
 
 - Scope: `tests/slt.rs`, and each place in `src/**` that copies a rule of SQLite.
-- Rule: for the test file format, read `tests/slt/FORMAT.wiki`. For SQL behaviour, name the SQLite document or the test record that shows it, in a code comment or in the pull request.
+- Rule: for the test file format, read `tests/slt/FORMAT.wiki`. For SQL behaviour, name the SQLite document or the test record that shows it, in a code comment or in the pull request. A measurement of SQLite, which is a query and what SQLite gave for it, goes into `docs/sqlite-measurements.md`, in the section with the name of the item of the code. The code has a short comment that names the section: 6 lines at most above an item, and 10 lines at most for the module comment at the top of a file.
 - Reason: pull request #3. The harness was written from a description of the format that came from memory. Qodo found three places where it differed from the format document, and all three were real.
 - Check: none that is automatic. The review is the check.
 

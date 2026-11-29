@@ -164,7 +164,7 @@ Each post has the evidence of its day.
 | `yantra/` | The runner of the factory, and the brief that each agent gets |
 | `ci/guard.sh` | The check that a change cannot edit the engine and its measure together |
 | `AGENTS.md` | The rules for the agents and the quality gate |
-| `docs/` | The diagram of the factory |
+| `docs/` | The diagram of the factory, and `sqlite-measurements.md`: the queries that the rules of the engine are measured with |
 
 lekha is under the MIT licence, in `LICENSE`.
 
@@ -224,7 +224,7 @@ It runs one statement, or a script of statements with a `;` between them.
 The tables live in the `Database` value, in memory.
 A new `Database` has no tables, and nothing is written to a file.
 `Database::execute` gives an empty list of rows for `CREATE TABLE` and for `INSERT`.
-The rules of this part are measured on SQLite 3.46.1, and the comments in `src/select/tables.rs` have the queries.
+The rules of this part are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections of the items of `src/select/tables.rs`.
 
 #### CREATE TABLE
 
@@ -364,7 +364,7 @@ An `IN` with all that is on its left is the left operand of an operator of a hig
 The engine computes each operand of `BETWEEN` and each element of the list of `IN`.
 A value that the engine does not compute, such as an integer overflow, is an error for the statement, with two exceptions where SQLite's result does not depend on that value: the left operand of an empty list, and the elements of a list in which an element is equal to the left operand.
 So `9223372036854775807 + 1 IN ()` is 0 and `1 IN (1, 9223372036854775807 + 1)` is 1, and `1 IN (2, 9223372036854775807 + 1)` is an error.
-The rules for `BETWEEN` and `IN` are measured on SQLite 3.46.1, and the comments in `src/select.rs` have the queries.
+The rules for `BETWEEN` and `IN` are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `Parser::between`, `Parser::in_list` and `Parser::equality`.
 
 #### Operators that are errors
 
@@ -408,7 +408,7 @@ A real result that is not a finite number is an error. SQLite keeps an infinity.
 Integer overflow is an error too. SQLite changes to a real number there.
 `lekha::real_text` gives the text of a real number as SQLite's `CAST(<real> AS TEXT)` gives it, for example `1.0`, `3.5` and `9.22337203685478e+18`.
 The server and the browser page print a real number with it.
-The rules for real numbers are measured on SQLite 3.46.1, and the comments in `src/select/value.rs`, `src/select.rs` and `src/lib.rs` have the queries.
+The rules for real numbers are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections of the items of `src/select/value.rs`, `src/select.rs` and `src/lib.rs`.
 
 #### CAST
 

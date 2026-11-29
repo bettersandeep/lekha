@@ -47,6 +47,7 @@ pub fn is_blank(text: &str) -> bool {
 /// A script uses this for one statement: `sql` is the script up to the end of the statement,
 /// and `from` is the first byte of the statement. So the byte number in an error text is the
 /// place in the whole script.
+/// Measurements: `docs/sqlite-measurements.md`, section `lex_from`.
 pub fn lex_from(sql: &str, from: usize) -> Result<Vec<Token<'_>>, Error> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();

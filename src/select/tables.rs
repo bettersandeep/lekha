@@ -2,14 +2,12 @@
 //!
 //! The syntax is from https://www.sqlite.org/lang_createtable.html,
 //! https://www.sqlite.org/lang_insert.html and https://www.sqlite.org/lang_select.html.
-//! Each behaviour that a comment gives as "measured" is the answer of SQLite 3.46.1, on these
-//! tables: `t(a, b)` with the rows `(1, 2)` and `(3, NULL)`, `u(a, c)` with the rows `(1, 10)`
-//! and `(5, 50)`, and `v(d)` with the row `(8)`.
+//! `docs/sqlite-measurements.md` has the measured behaviour of SQLite 3.46.1, and its section
+//! `mod tables` has the tables of the measurements.
 //!
 //! The parser of the parent module computes a value while it reads the tokens, and it builds
 //! no tree. So a `SELECT` with `FROM` reads the tokens of an expression one time for each row.
-//! ponytail: that costs the number of rows times the number of tokens. A tree that is built
-//! one time is the faster design, when tables get large.
+//! ponytail: the cost is rows times tokens. A tree that is built one time is faster.
 
 use std::collections::HashSet;
 
@@ -61,32 +59,11 @@ pub(super) fn from_at(tokens: &[Token<'_>]) -> Option<usize> {
 }
 
 /// The column of the row for a name in an expression, as an index.
-///
 /// `table` is the name in front of the `.`, when there is one. It names a table of the `FROM`
-/// by its alias, and by its table name only when the table has no alias. Measured:
-/// - `SELECT t.a FROM t AS x` and `SELECT t.a FROM t x` give "no such column: t.a", and
-///   `SELECT x.a FROM t AS x` and `SELECT a FROM t AS x` give the rows 1 and 3.
-/// - The names are case-insensitive: `SELECT T.A, X.B FROM T, t AS X` gives four rows, and
-///   `SELECT t.a FROM t AS T` gives the rows 1 and 3.
-/// - A name that matches a column of two tables is an error: `SELECT a FROM t, u` gives
-///   "ambiguous column name: a", and `SELECT b, c FROM t, u` gives four rows.
-/// - The same table two times with no alias is not an error on its own:
-///   `SELECT 1 FROM t, t` gives four rows. A column of it is: `SELECT a FROM t, t` and
-///   `SELECT t.a FROM t, t` give "ambiguous column name".
-/// - The same alias two times is the same: `SELECT 1 FROM t AS x, t AS x` gives four rows,
-///   and `SELECT x.a FROM t AS x, t AS x` gives "ambiguous column name: x.a". With two
-///   different tables, `SELECT x.b FROM t AS x, u AS x` and `SELECT x.c FROM t AS x, u AS x`
-///   give four rows, and `SELECT x.a FROM t AS x, u AS x` gives "ambiguous column name: x.a".
-/// - An alias that is the name of another table of the `FROM`: `SELECT u.b FROM t AS u, u`
-///   and `SELECT u.c FROM t AS u, u` give four rows, `SELECT u.a FROM t AS u, u` gives
-///   "ambiguous column name: u.a", and `SELECT t.a FROM t AS u, u` gives
-///   "no such column: t.a". `SELECT t.a FROM t AS x, t` gives four rows of the second table.
-/// - `SELECT nosuch FROM t`, `SELECT t.nosuch FROM t` and `SELECT x.a FROM t` give
-///   "no such column".
-///
-/// So the rule is one: the column must be in exactly one table of the `FROM` that has the
+/// by its alias, and by its table name only when the table has no alias. The names are
+/// case-insensitive. The column must be in exactly one table of the `FROM` that has the
 /// name `table`, or in exactly one table of the `FROM` when there is no `table`.
-/// One table has no two columns of one name, because `create` gives an error for that.
+/// Measurements: `docs/sqlite-measurements.md`, section `resolve`.
 fn resolve(sources: &[Source<'_>], table: Option<&str>, column: &str) -> Result<usize, Error> {
     let shown = || match table {
         Some(table) => format!("{table}.{column}"),
@@ -112,27 +89,10 @@ fn resolve(sources: &[Source<'_>], table: Option<&str>, column: &str) -> Result<
 }
 
 /// The columns of `*`, or of `<table>.*` when `table` is a name, as indexes of the row.
-///
-/// Section 2.3 of https://www.sqlite.org/lang_select.html: "If an expression is the special
-/// expression "*" then the text of that expression is replaced by one expression for each
-/// column of the input data. If the expression is the alias of a table or subquery in the
-/// FROM clause followed by ".*" then all columns from the named table or subquery are
-/// substituted for the single expression."
-///
-/// Each column is found by the name of its table and its own name, with the rule of
-/// `resolve`. Measured:
-/// - `SELECT * FROM t, u` gives the columns `a, b, a, c`, and `SELECT * FROM u, t` gives
-///   `a, c, a, b`: the order of the `FROM`.
-/// - `SELECT *, t.*, u.c, 7 FROM t, u`, `SELECT 1, * FROM t`, `SELECT t.*, * FROM t` and
-///   `SELECT *, * FROM v` work: a `*` can stand next to other items.
-/// - `SELECT * FROM t, t`, `SELECT t.* FROM t, t`, `SELECT * FROM t AS x, t AS x`,
-///   `SELECT * FROM t AS x, u AS x`, `SELECT x.* FROM t AS x, u AS x` and
-///   `SELECT u.* FROM t AS u, u` give "ambiguous column name".
-/// - `SELECT * FROM t AS x, v AS x` and `SELECT x.* FROM t AS x, v AS x` give the columns
-///   `a, b, d`: two tables with one name and no common column name are not an error.
-/// - `SELECT t.* FROM t AS x, t` gives the columns of the second table.
-/// - `SELECT nosuch.* FROM t` gives "no such table: nosuch", and `SELECT t.* FROM t AS x`
-///   gives "no such table: t".
+/// Section 2.3 of https://www.sqlite.org/lang_select.html has the rule: one expression for
+/// each column of the input data, or of the named table, in the order of the `FROM`.
+/// Each column is found by the name of its table and its own name, with the rule of `resolve`.
+/// Measurements: `docs/sqlite-measurements.md`, section `star`.
 fn star(sources: &[Source<'_>], table: Option<&str>) -> Result<Vec<usize>, Error> {
     let mut indexes = Vec::new();
     let mut matched = false;
@@ -152,25 +112,11 @@ fn star(sources: &[Source<'_>], table: Option<&str>) -> Result<Vec<usize>, Error
 }
 
 /// The value of a row for `DISTINCT`. Two values are the same value when their keys are equal.
-///
 /// Section 2.5 of https://www.sqlite.org/lang_select.html: "For the purposes of detecting
 /// duplicate rows, two NULL values are considered to be equal."
-/// Measured on a table `n(a, b)` with the rows `(NULL, 1)`, `(NULL, 2)`, `(1, 3)`, `(1, 4)`
-/// and `(2, 5)`:
-/// - `SELECT DISTINCT a FROM n` gives `NULL, 1, 2`, and `SELECT DISTINCT a, NULL FROM n`
-///   gives three rows.
-/// - An integer and a real number with the same value are one value, and the row that comes
-///   first stays: `SELECT DISTINCT CASE WHEN b = 3 THEN a ELSE CAST(a AS REAL) END FROM n`
-///   gives `NULL, 1, 2.0`, and with `b = 4` it gives `NULL, 1.0, 2.0`.
-/// - The negative zero is the value 0:
-///   `SELECT DISTINCT CASE WHEN b = 3 THEN 0 ELSE 0 * - CAST(1 AS REAL) END FROM n` gives
-///   one row.
-/// - The values compare by their exact numbers, as `=` does. On a table `g(a, b)` with the
-///   rows `(9007199254740993, 1)`, `(9007199254740993, 2)` and `(9007199254740992, 3)`,
-///   `SELECT DISTINCT CASE WHEN b = 1 THEN a ELSE CAST(a AS REAL) END FROM g` gives
-///   `9007199254740993, 9007199254740992.0`, and with `b = 3` it gives one row.
-///
-/// So a real number that is exactly an integer has the key of that integer.
+/// The values compare by their exact numbers, as `=` does, so a real number that is exactly
+/// an integer has the key of that integer.
+/// Measurements: `docs/sqlite-measurements.md`, section `Key`.
 #[derive(PartialEq, Eq, Hash)]
 enum Key {
     Null,
@@ -208,16 +154,10 @@ impl<'a> Parser<'a> {
 
     /// `<column>` or `<table> . <column>` in an expression. The parser is at the first name.
     /// `resolve` has the rules for the names.
-    ///
-    /// A name with a schema in front, `main.t.a`, gives a value in SQLite and an error
-    /// here. So do the hidden columns `rowid`, `oid` and `_rowid_`, and the names `true` and
-    /// `false` when no column has that name: measured, `SELECT rowid FROM t` gives `1, 2`
-    /// and `SELECT true FROM t` gives `1, 1`. Here they are names that match no column.
-    ///
-    /// The height in SQLite's expression tree, measured on a table `t(a)` with one row and
-    /// with a chain of `~` in front: `<999 times ~> a` works and 1000 times is an error, so a
-    /// column has height 1. `<998 times ~> t.a` works and 999 times is an error, so a column
-    /// with its table in front has height 2. The same holds in a `WHERE`.
+    /// A schema in front, the hidden columns `rowid`, `oid` and `_rowid_`, and the names `true`
+    /// and `false` give a value in SQLite. Here they are names that match no column.
+    /// In SQLite's expression tree a column has height 1, and height 2 with its table in front.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::column`.
     pub(super) fn column(&mut self, name: &'a str) -> Result<Node, Error> {
         if is_keyword(name) {
             return Err(self.unexpected());
@@ -243,16 +183,10 @@ impl<'a> Parser<'a> {
 
     /// `<table> [[AS] <alias>] {(, | CROSS JOIN) <table> [[AS] <alias>]}`.
     /// The parser is after `FROM`. Fills `sources` and returns the tables in their order.
-    ///
-    /// Section 2.1 of https://www.sqlite.org/lang_select.html: for a comma and for
-    /// `CROSS JOIN` with no `ON` and no `USING`, "the result of the join is simply the
-    /// cartesian product of the left and right-hand datasets".
-    /// Measured: `SELECT * FROM t, u` and `SELECT * FROM t CROSS JOIN u` give the same four
-    /// rows, and `SELECT * FROM nosuch` gives "no such table: nosuch".
-    /// SQLite gives rows for `JOIN`, `INNER JOIN`, `LEFT JOIN` and `NATURAL JOIN`, for `ON`
-    /// and `USING` after a join, for `main.t` and for a subquery. Each of them is an error
-    /// here: the token after a table is then not one that this function reads, and the
-    /// caller gives the error.
+    /// Section 2.1 of https://www.sqlite.org/lang_select.html: a comma and `CROSS JOIN` give
+    /// the cartesian product. Each other join, `ON`, `USING`, a schema name and a subquery are
+    /// errors here: this function does not read that token, and the caller gives the error.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::table_list`.
     fn table_list(&mut self, tables: &'a [Table]) -> Result<Vec<&'a Table>, Error> {
         let mut picked = Vec::new();
         let mut first = 0;
@@ -289,13 +223,10 @@ impl<'a> Parser<'a> {
 
     /// `<item> {, <item>}`, where an item is `*`, `<table> . *` or `<expr> [[AS] <alias>]`.
     /// The items end at the token with the index `end`, which is the `FROM`.
-    ///
     /// This reads each expression one time, with a row of NULLs. It finds each error that
     /// does not depend on the values of a row: the syntax, the names and the heights.
-    /// Measured: `SELECT * x FROM t`, `SELECT t.* AS x FROM t` and `SELECT (*) FROM t` are
-    /// syntax errors, so a `*` has no alias and is no operand.
-    /// The limit on the result columns counts the columns of a `*`. The source of the limit
-    /// is at `MAX_COLUMNS`: it bounds "the number of columns in the result set".
+    /// A `*` has no alias and is no operand. `MAX_COLUMNS` counts the columns of a `*`.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::items`.
     fn items(&mut self, end: usize) -> Result<Vec<Item>, Error> {
         let mut items = Vec::new();
         let mut width = 0;
@@ -354,8 +285,8 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The table with this name. Table names are case-insensitive: measured,
-/// `CREATE TABLE T(z INTEGER)` after `CREATE TABLE t(a INTEGER)` gives "table T already exists".
+/// The table with this name. Table names are case-insensitive.
+/// Measurements: `docs/sqlite-measurements.md`, section `find`.
 fn find<'a>(tables: &'a [Table], name: &str) -> Option<&'a Table> {
     tables
         .iter()
@@ -363,18 +294,11 @@ fn find<'a>(tables: &'a [Table], name: &str) -> Option<&'a Table> {
 }
 
 /// Runs `CREATE TABLE <name> ( <column> INTEGER {, <column> INTEGER} )`.
-///
 /// Each other form of https://www.sqlite.org/lang_createtable.html is an error here, also
-/// where SQLite makes a table: another type or no type, a constraint, `IF NOT EXISTS`, `TEMP`,
-/// `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`. A name that is a keyword of
-/// SQLite is an error for the table and for a column.
-/// Measured on SQLite 3.46.1:
-/// - `CREATE TABLE t(a INTEGER)` for a table that exists gives "table t already exists".
-/// - `CREATE TABLE d(a INTEGER, A INTEGER)` gives "duplicate column name: A".
-/// - `CREATE TABLE sqlite_x(a INTEGER)` and `CREATE TABLE SQLITE_y(a INTEGER)` give "object
-///   name reserved for internal use", and `CREATE TABLE sqlitex(a INTEGER)` and a column with
-///   the name `sqlite_a` work.
-/// - `CREATE TABLE e()` and `CREATE TABLE k(a INTEGER,)` are syntax errors.
+/// where SQLite makes a table. A name that is a keyword of SQLite is an error for the table
+/// and for a column. A table name that exists, a column name two times and a table name
+/// that starts with `sqlite_` are errors, as in SQLite.
+/// Measurements: `docs/sqlite-measurements.md`, section `create`.
 pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
     if !(parser.keyword("CREATE") && parser.keyword("TABLE")) {
@@ -425,23 +349,11 @@ pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<
 }
 
 /// Runs `INSERT INTO <name> VALUES ( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}`.
-///
 /// Each other form of https://www.sqlite.org/lang_insert.html is an error here, also where
-/// SQLite adds a row: a column list after the table name, `DEFAULT VALUES`, a `SELECT`,
-/// `INSERT OR REPLACE`, `REPLACE INTO`, a schema name, an alias and `RETURNING`.
-/// A value is an integer or NULL. A real value is an error: SQLite stores it in a column of
-/// the type INTEGER as an integer when that loses nothing, and that rule is not built.
-/// Measured on SQLite 3.46.1, for `t(a, b)`:
-/// - `INSERT INTO t VALUES(1)` gives "table t has 2 columns but 1 values were supplied", and
-///   so do three values.
-/// - `INSERT INTO t VALUES(7,8),(9)` and `INSERT INTO t VALUES(7,8),(9,nosuch)` are errors,
-///   and the table has no new row after them.
-/// - `INSERT INTO t VALUES(1 + 2, - NULL)` adds the row `(3, NULL)`.
-/// - `INSERT INTO t VALUES(a, 1)` and `INSERT INTO t VALUES(t.a, 1)` give "no such column".
-/// - `INSERT INTO nosuch VALUES(1)` gives "no such table: nosuch", and
-///   `INSERT INTO t VALUES()` is a syntax error.
-///
-/// `Parser::call` has the measured rule for an aggregate function in a value.
+/// SQLite adds a row. A value is an integer or NULL, and a real value is an error.
+/// Each list has one value for each column. When one row is an error, no row is added.
+/// `Parser::call` has the rule for an aggregate function in a value.
+/// Measurements: `docs/sqlite-measurements.md`, section `insert`.
 pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
     parser.no_aggregates = true;
@@ -509,38 +421,11 @@ pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(),
 }
 
 /// Runs `SELECT [ALL | DISTINCT] <items> FROM <tables> [WHERE <expr>]`.
-/// `from_at` is the index of the `FROM`. `Parser::items` and `Parser::table_list` have the
-/// syntax of the two lists.
-///
-/// The result has one row for each combination of one row of each table, in this order: the
-/// rows of one table in the order of their inserts, and the first table of the `FROM` as the
-/// outer loop. SQLite makes no promise about the order of the rows of a `SELECT` with no
-/// `ORDER BY`. Measured, SQLite 3.46.1 gives this order for `SELECT * FROM t, u` and for
-/// `SELECT * FROM u, t`.
-///
-/// Section 2.2 of https://www.sqlite.org/lang_select.html: "If a WHERE clause is specified,
-/// the WHERE expression is evaluated for each row in the input data as a boolean expression.
-/// Only rows for which the WHERE clause expression evaluates to true are included".
-/// A value is true when it is not 0 and not NULL. Measured: `SELECT * FROM t WHERE b` gives
-/// the row `(1, 2)`, `WHERE NOT b`, `WHERE 0` and `WHERE NULL` give no row, `WHERE - 3` gives
-/// two rows, `WHERE b IS NULL` gives the row `(3, NULL)`, `WHERE CAST(a AS REAL) / 4` gives
-/// two rows and `WHERE CAST(a AS REAL) * 0` gives no row.
-/// A name in the `WHERE` is a column of a table. SQLite also takes the alias of a result
-/// column there: `SELECT a AS z FROM t WHERE z = 1` gives the row 1. That is an error here.
-///
-/// The items of a row are computed only when the `WHERE` keeps the row, so a table with no
-/// row gives no row and no error of arithmetic. Measured on a table `emp(a)` with no row:
-/// `SELECT 9223372036854775807 + 1 FROM emp` and `SELECT * FROM t, emp` give no row, and
-/// `SELECT nosuch FROM emp` and `SELECT * FROM emp WHERE nosuch` give "no such column".
-///
-/// An aggregate function is an error. SQLite gives one row for `SELECT COUNT(*) FROM t`, and
-/// `Parser::call` has the reason for the error.
-///
-/// `limits` has the two limits of the database. They are limits of this engine and not of
-/// SQLite. The number of row combinations is the product of the row counts of the tables of
-/// the `FROM`, also when a `WHERE` keeps few of them: the engine reads each one. The
-/// statement is an error before it reads the first one when that number takes the count of
-/// the database above the limit. Each error of the syntax and of the names comes first.
+/// `from_at` is the index of the `FROM`. The result has one row for each combination of one
+/// row of each table, with the first table of the `FROM` as the outer loop.
+/// The `WHERE` keeps a row when it is true (section 2.2 of
+/// https://www.sqlite.org/lang_select.html), and the items of a row are computed only then.
+/// Measurements and the limits: `docs/sqlite-measurements.md`, section `select_from`.
 pub(super) fn select_from<'a>(
     tables: &'a [Table],
     limits: &mut Limits,

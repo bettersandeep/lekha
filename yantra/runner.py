@@ -44,7 +44,7 @@ TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERP
 LOCAL_REVIEW_LIMIT_S = 10 * 60
 RUST_IMAGE = "yantra-rust:1.96.1"
 GUARD_IMAGE = "golang:1.23"
-PYTHON_IMAGE = "python:3.13-slim"  # the Python tests of site/, and real SQLite for `yt sqlite`
+PYTHON_IMAGE = "python:3.13-slim"  # the Python tests of site/ and of yantra/, and real SQLite for `yt sqlite`
 FINAL_WRITE_TRIES = 3
 RETRY_WAIT_S = 5
 CHECK_LIMIT_S = 30 * 60  # one Docker check
@@ -103,6 +103,14 @@ RUST_PARTS = (
 )
 RUST_CHECK = "build of the Rust crates"  # the container of RUST_PARTS
 SITE_CHECK = "tests of the site (Python tests of site/)"
+RUNNER_CHECK = "tests of the runner (Python tests of yantra/)"
+# The parts of the one Python container, in their order: (name, commands). The commands are the commands of CI.
+# The image has no git, so a test of yantra/ that needs git is skipped there. CI runs it.
+PYTHON_PARTS = (
+    (SITE_CHECK, "python3 -m unittest discover -s site -p 'test_*.py'"),
+    (RUNNER_CHECK, "python3 -m unittest discover -s yantra -p 'test_*.py'"),
+)
+PYTHON_CHECK = "tests in the Python container"  # the container of PYTHON_PARTS
 PART_MARK = "yantra check: start: "  # a line on stdout before the output of each part
 COPY_FAILED = 64  # the exit code when the container could not copy the clone. It names no part.
 
@@ -157,19 +165,21 @@ def engine_output(text):
 
 
 RUST_SCRIPT = parts_script(RUST_PARTS)
-# One part: the script exits with 0, 1 or COPY_FAILED, and never with the exit code of a test.
-# So a test of the site that exits with 125 is a failed test, and not "Docker could not start".
-SITE_SCRIPT = parts_script(((SITE_CHECK, "python3 -m unittest discover -s site -p 'test_*.py'"),))
+# Two parts: the script exits with 0, 1, 2, 3 or COPY_FAILED, and never with the exit code of a test.
+# So a Python test that exits with 125 is a failed test, and not "Docker could not start".
+# Each part runs, also after a failure of the other part.
+PYTHON_SCRIPT = parts_script(PYTHON_PARTS)
 # The build checks, in their order: (name of the container, image, script, names of its parts).
 # `yt check` and the runner's own check both run this list. The three Rust crates share one
-# container, and the Python tests of site/ need the Python image, so they have a second one.
+# container. The Python tests of site/ and of yantra/ need the Python image, so they share a second one.
 # Each container runs, also after a failure, so one round shows each part that failed.
 # Where the code comes from at run time (rule 6 of AGENTS.md): from this file in the checkout of the
 # runner, and from `bin/yt` in the run directory. Neither is in the clone, so a candidate cannot change
-# the commands. The commands execute the code and the tests of the candidate by design.
+# the commands. The commands execute the code and the tests of the candidate by design: the tests of
+# yantra/ test the runner.py of the clone. They do not replace the runner that runs them.
 CHECKS = (
     (RUST_CHECK, RUST_IMAGE, RUST_SCRIPT, tuple(name for name, _ in RUST_PARTS)),
-    (SITE_CHECK, PYTHON_IMAGE, SITE_SCRIPT, (SITE_CHECK,)),
+    (PYTHON_CHECK, PYTHON_IMAGE, PYTHON_SCRIPT, tuple(name for name, _ in PYTHON_PARTS)),
 )
 FAILURES_SCRIPT = "cp -r /src /tmp/w && cd /tmp/w && cargo test --locked --offline --test slt -- --nocapture"
 # `yt sqlite`: each line of the file is one statement for one in-memory database.

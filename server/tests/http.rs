@@ -100,12 +100,45 @@ fn index_not_found_and_wrong_method() {
     let addr = start("", LONG);
     let answer = send(addr, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n");
     assert_eq!(status(&answer), "HTTP/1.1 200");
-    assert!(answer.contains("Content-Type: text/plain"), "{answer}");
+    assert!(
+        answer.contains("Content-Type: text/html; charset=utf-8\r\n"),
+        "{answer}"
+    );
+    assert!(body(&answer).starts_with("<!doctype html>"), "{answer}");
     let answer = send(addr, b"GET /nothing HTTP/1.1\r\nHost: test\r\n\r\n");
     assert_eq!(status(&answer), "HTTP/1.1 404");
     let answer = send(addr, b"GET /query HTTP/1.1\r\nHost: test\r\n\r\n");
     assert_eq!(status(&answer), "HTTP/1.1 405");
     assert!(answer.contains("Allow: POST, OPTIONS\r\n"), "{answer}");
+}
+
+/// The home page and its two files, over a TCP stream.
+#[test]
+fn page_files() {
+    let addr = start("", LONG);
+    for (path, content_type) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/page.css", "text/css; charset=utf-8"),
+        ("/page.js", "text/javascript; charset=utf-8"),
+    ] {
+        let get = format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
+        let answer = send(addr, get.as_bytes());
+        assert_eq!(status(&answer), "HTTP/1.1 200");
+        for header in [
+            format!("Content-Type: {content_type}\r\n"),
+            format!("Content-Length: {}\r\n", body(&answer).len()),
+            "X-Content-Type-Options: nosniff\r\n".to_string(),
+            "Cache-Control: no-cache\r\n".to_string(),
+            "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n".to_string(),
+        ] {
+            assert!(answer.contains(&header), "{header} {answer}");
+        }
+        assert!(!body(&answer).is_empty(), "{answer}");
+        let post = format!("POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n");
+        let answer = send(addr, post.as_bytes());
+        assert_eq!(status(&answer), "HTTP/1.1 405");
+        assert!(answer.contains("Allow: GET\r\n"), "{answer}");
+    }
 }
 
 #[test]

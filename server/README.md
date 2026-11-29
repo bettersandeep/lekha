@@ -43,11 +43,22 @@ An address that the server cannot listen on stops it with exit code 1.
 
 ## Routes
 
-`GET /` returns three lines of text that say how to call the server.
+`GET /` returns the home page, as `text/html; charset=utf-8`.
+`GET /page.css` returns its style sheet, as `text/css; charset=utf-8`.
+`GET /page.js` returns its script, as `text/javascript; charset=utf-8`.
 
 ```
-curl http://127.0.0.1:8080/
+curl -i http://127.0.0.1:8080/
 ```
+
+These three responses have `Cache-Control: no-cache` and this header:
+
+```
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+```
+
+Each other response has `Cache-Control: no-store` and no such policy.
+"The home page" below says what the page does.
 
 `GET /health` returns `{"ok":true,"engine":"lekha","version":"0.0.0"}`.
 
@@ -80,6 +91,24 @@ Each other path returns 404.
 A known path with a wrong method returns 405 with an `Allow` header.
 A query string is ignored: `/health?a=1` is `/health`.
 The body of each error status is `{"ok":false,"error":"..."}` with the name of the status.
+
+## The home page
+
+The page is three files in `page/`: `index.html`, `page.css` and `page.js`.
+The binary holds them with `include_str!`, so there is no build step and the server reads no file at run time.
+The page loads nothing from another host.
+The HTML has no inline script, no inline style and no `style` attribute.
+
+- A visitor types one SQL statement in the box. The button "Run" sends it with `POST` to `/query` of the same server. Ctrl + Enter and Cmd + Enter in the box do the same.
+- On load, the box holds `SELECT 7 / 2, -7 / 2, 7 % -2` and the page runs it.
+- Rows show as a table. An error of the engine shows as text. The result says how many milliseconds the request took.
+- When the status is not 200, the body is not the JSON of `POST /query`, or no answer comes in 5 seconds, the page says that the server did not answer, with the status when there is one. For status 413 it also says that the SQL is longer than 2,000 bytes. The server refuses such a request from its headers and closes the connection, so the browser can see a failed request and no status. The page measures the SQL as UTF-8, and when it is longer than 2,000 bytes and no status came, it says so too. It still sends the request.
+- The page has a list of examples that work and a list of examples that are not built yet, the same statements as `site/index.html`. A click on an example puts it in the box and runs it.
+- The page shows the `curl` command for `POST /query` with its own host, from `location.origin`.
+- Text from the server goes into the page with `textContent`, never as HTML.
+- The look is the look of the live page. `page/page.css` is a copy of the rules of `site/site.css` that the page needs, and one new rule for the `curl` command.
+
+The page has no icon. The policy has `default-src 'none'`, so the browser loads no image.
 
 ## Limits
 

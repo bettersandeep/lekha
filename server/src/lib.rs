@@ -23,10 +23,15 @@ pub const MAX_BODY: usize = 2000;
 const WORKERS: usize = 4;
 const QUEUE: usize = 16;
 
-const INDEX: &str = "lekha-server: the lekha SQL engine behind HTTP.
-Send one SQL statement as the body of POST /query. The answer is JSON.
-curl --data-binary 'SELECT 7 / 2' https://<this host>/query
-";
+// The home page: three files that the binary holds. No file is read at run time.
+const PAGE_HTML: &str = include_str!("../page/index.html");
+const PAGE_CSS: &str = include_str!("../page/page.css");
+const PAGE_JS: &str = include_str!("../page/page.js");
+/// The policy of the three responses of the page.
+/// The page loads its style sheet and its script from this server, and talks to this server only.
+const PAGE_POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; \
+style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+frame-ancestors 'none'\r\n";
 const PREFLIGHT: &str = "Access-Control-Allow-Methods: POST, OPTIONS\r\n\
 Access-Control-Allow-Headers: content-type\r\n\
 Access-Control-Max-Age: 600\r\n";
@@ -52,6 +57,8 @@ pub struct Request {
 pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
+    /// The value of `Cache-Control`.
+    pub cache: &'static str,
     /// More header lines. Each one has its line end.
     pub extra: String,
     pub body: String,
@@ -62,8 +69,21 @@ impl Response {
         Self {
             status,
             content_type: "application/json",
+            cache: "no-store",
             extra: String::new(),
             body,
+        }
+    }
+
+    /// One of the three files of the home page.
+    /// `no-cache`: the browser can keep the file, but asks the server before each use.
+    fn page(content_type: &'static str, body: &str) -> Self {
+        Self {
+            status: 200,
+            content_type,
+            cache: "no-cache",
+            extra: PAGE_POLICY.to_string(),
+            body: body.to_string(),
         }
     }
 
@@ -83,8 +103,10 @@ impl Response {
                 self.body.len()
             );
         }
-        out.push_str(
-            "Connection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+        let _ = write!(
+            out,
+            "Connection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: {}\r\n",
+            self.cache
         );
         if !allow_origin.is_empty() {
             let _ = write!(out, "Access-Control-Allow-Origin: {allow_origin}\r\n");
@@ -268,17 +290,14 @@ pub fn read_request(reader: &mut impl Read) -> Result<Request, u16> {
 /// The answer to one request. `allow_origin` is empty when CORS is off.
 pub fn respond(request: &Request, allow_origin: &str) -> Response {
     let allow = match request.path.as_str() {
-        "/" | "/health" => "GET",
+        "/" | "/page.css" | "/page.js" | "/health" => "GET",
         "/query" => "POST, OPTIONS",
         _ => return Response::error(404),
     };
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/") => Response {
-            status: 200,
-            content_type: "text/plain; charset=utf-8",
-            extra: String::new(),
-            body: INDEX.to_string(),
-        },
+        ("GET", "/") => Response::page("text/html; charset=utf-8", PAGE_HTML),
+        ("GET", "/page.css") => Response::page("text/css; charset=utf-8", PAGE_CSS),
+        ("GET", "/page.js") => Response::page("text/javascript; charset=utf-8", PAGE_JS),
         ("GET", "/health") => Response::json(
             200,
             format!(
@@ -629,8 +648,150 @@ mod tests {
             preflight,
             "HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: https://a.example\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 600\r\n\r\n"
         );
-        let index = respond(&request("GET", "/", b""), "");
-        assert_eq!(index.content_type, "text/plain; charset=utf-8");
-        assert_eq!(index.body.lines().count(), 3);
+    }
+
+    const PAGE_ROUTES: [(&str, &str, &str); 3] = [
+        ("/", "text/html; charset=utf-8", PAGE_HTML),
+        ("/page.css", "text/css; charset=utf-8", PAGE_CSS),
+        ("/page.js", "text/javascript; charset=utf-8", PAGE_JS),
+    ];
+
+    #[test]
+    fn page_routes() {
+        for (path, content_type, body) in PAGE_ROUTES {
+            let response = respond(&request("GET", path, b""), "");
+            assert_eq!(response.status, 200, "{path}");
+            assert_eq!(response.content_type, content_type, "{path}");
+            assert_eq!(response.body, body, "{path}");
+            assert!(!body.is_empty(), "{path}");
+            assert_eq!(
+                response.to_http(""),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n{body}",
+                    body.len()
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_routes_with_a_wrong_method() {
+        for (path, _, _) in PAGE_ROUTES {
+            for method in ["POST", "HEAD", "OPTIONS", "BREW"] {
+                let response = respond(&request(method, path, b""), "");
+                assert_eq!(response.status, 405, "{method} {path}");
+                assert_eq!(response.content_type, "application/json", "{method} {path}");
+                assert_eq!(response.cache, "no-store", "{method} {path}");
+                assert_eq!(response.extra, "Allow: GET\r\n", "{method} {path}");
+            }
+        }
+    }
+
+    /// The parts of `text` that are between `start` and the next `end`.
+    fn between<'a>(text: &'a str, start: &str, end: &str) -> Vec<&'a str> {
+        text.split(start)
+            .skip(1)
+            .map(|rest| rest.split(end).next().unwrap_or(rest))
+            .collect()
+    }
+
+    #[test]
+    fn page_loads_only_the_two_files_of_this_server() {
+        let html = PAGE_HTML.to_ascii_lowercase();
+        // One script and one style sheet, both by a path of this server.
+        assert_eq!(
+            between(&html, "<script", "</script>"),
+            [" src=\"/page.js\">"]
+        );
+        assert_eq!(
+            between(&html, "<link", ">"),
+            [" rel=\"stylesheet\" href=\"/page.css\""]
+        );
+        assert_eq!(between(&html, "src=", ">"), ["\"/page.js\""]);
+        // No inline style, no `style` attribute and no event attribute.
+        for part in ["<style", "style=", "<img", "<iframe", "<object", "<form"] {
+            assert!(!html.contains(part), "{part}");
+        }
+        for word in html.split_whitespace() {
+            assert!(!(word.starts_with("on") && word.contains('=')), "{word}");
+        }
+        // The only addresses of another host are the two links.
+        assert_eq!(
+            between(&html, "href=\"", "\""),
+            [
+                "/page.css",
+                "https://bettersandeep.github.io/lekha/",
+                "https://github.com/bettersandeep/lekha"
+            ]
+        );
+        // The style sheet and the script name no other file and no other host.
+        assert!(!PAGE_CSS.contains("url(") && !PAGE_CSS.contains("@import"));
+        assert!(!PAGE_JS.contains("://") && !PAGE_JS.contains("import"));
+        assert_eq!(between(PAGE_JS, "fetch(", ","), ["\"/query\""]);
+    }
+
+    #[test]
+    fn page_content() {
+        // The box, its label, the button and the result area.
+        for part in [
+            "<label for=\"sql\">",
+            "<textarea id=\"sql\"",
+            ">SELECT 7 / 2, -7 / 2, 7 % -2</textarea>",
+            "<button id=\"run\" type=\"button\">Run</button>",
+            "<div id=\"result\"",
+            "<pre id=\"curl\">curl --data-binary ",
+        ] {
+            assert!(PAGE_HTML.contains(part), "{part}");
+        }
+        // Text from the server goes into the page as text.
+        for part in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!PAGE_JS.contains(part), "{part}");
+        }
+    }
+
+    /// The server refuses a long body from the headers and closes the connection, so the
+    /// browser can see a failed request and not the status 413. The page measures the SQL
+    /// with the limit of this server, and names the limit when no status came.
+    /// No JavaScript runs in these tests: this reads the text of the script.
+    #[test]
+    fn page_names_the_size_limit_when_no_status_came() {
+        assert!(PAGE_JS.contains(&format!("const MAX_BODY = {MAX_BODY};")));
+        assert!(
+            PAGE_JS.contains("const tooLong = new TextEncoder().encode(text).length > MAX_BODY;")
+        );
+        let (_, after) = PAGE_JS.split_once("} catch (error) {").unwrap();
+        let (no_status, _) = after.split_once("} finally {").unwrap();
+        assert!(no_status.contains("tooLong ? `${reason}. ${TOO_LONG}` : reason"));
+        // The text for the status 413 and the text for no status are one text.
+        assert!(PAGE_JS.contains("`the status was 413. ${TOO_LONG}`"));
+        assert_eq!(PAGE_JS.matches("is longer than").count(), 1);
+    }
+
+    /// Each example that the page says works gives rows, and each other one an error.
+    #[test]
+    fn page_examples() {
+        let (works, not_built) = PAGE_HTML
+            .split_once("Examples that are not built yet")
+            .unwrap();
+        let examples = |html: &str| -> Vec<String> {
+            between(html, "<li><button type=\"button\">", "</button>")
+                .into_iter()
+                .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
+                .collect()
+        };
+        assert_eq!(examples(works).len(), 10);
+        for sql in examples(works) {
+            assert!(query_json(&sql).starts_with(r#"{"ok":true"#), "{sql}");
+        }
+        assert_eq!(examples(not_built), ["SELECT 1 FROM t"]);
+        for sql in examples(not_built) {
+            assert!(query_json(&sql).starts_with(r#"{"ok":false"#), "{sql}");
+        }
     }
 }

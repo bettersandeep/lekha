@@ -1,0 +1,5 @@
+head 04253bd9 MERGEABLE CLEAN checks: test=SUCCESS guard=SUCCESS
+session: {'run_id': 2213811, 'status': 'completed', 'commit_sha': '04253bd98fd0', 'started_at': '2026-11-29T1', 'git_provider': 'github', 'review_complete': True}
+findings: 1
+ - informational | pending | Parenthesized numbers trigger disputes
+     `DISPUTE_LINE` consumes an opening `(` through its punctuation prefix before treating `1)` as a list marker, and its new marker group also allows no separator before `Finding`, so it accepts `(1) Finding 1: not fixed, because a`, `1.Finding 1: not fixed, because a`, and `1)Finding 1: not fixed, because a`. If an agent submits any of these lines without changing a file, `dispute_reasons` supplies a

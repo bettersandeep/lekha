@@ -269,6 +269,53 @@ impl<'a> Parser<'a> {
         }
         Ok(items)
     }
+
+    /// `( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}`, to the end of the statement.
+    /// The parser is after `VALUES`. Adds one list to `lists` for each `(`, with the trees
+    /// of its values, and computes no value. `columns` is the number of values of a list.
+    /// At an error, `lists` has each value that the parser read before it, so the caller
+    /// knows the values that are before the error in the statement.
+    fn value_lists(
+        &mut self,
+        table: &str,
+        columns: usize,
+        lists: &mut Vec<Vec<Id>>,
+    ) -> Result<(), Error> {
+        loop {
+            if self.peek() != Some(Token::LeftParen) {
+                return Err(self.unexpected());
+            }
+            self.pos += 1;
+            lists.push(Vec::new());
+            let mut values = 0;
+            loop {
+                let id = self.checked(true)?;
+                if let Some(list) = lists.last_mut() {
+                    list.push(id);
+                }
+                values += 1;
+                match self.peek() {
+                    Some(Token::Comma) => self.pos += 1,
+                    Some(Token::RightParen) => break,
+                    _ => return Err(self.unexpected()),
+                }
+            }
+            self.pos += 1;
+            if values != columns {
+                return Err(Error(format!(
+                    "table {table} has {columns} columns but {values} values were supplied"
+                )));
+            }
+            if self.peek() != Some(Token::Comma) {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos < self.tokens.len() {
+            return Err(self.unexpected());
+        }
+        Ok(())
+    }
 }
 
 /// The table with this name. Table names are case-insensitive.
@@ -342,8 +389,6 @@ pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<
 /// Measurements: `docs/sqlite-measurements.md`, section `insert`.
 pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
-    // The first error of arithmetic of the statement. `Deferred::computed` has the rule.
-    let mut deferred = None;
     if !(parser.keyword("INSERT") && parser.keyword("INTO")) {
         return Err(parser.unexpected());
     }
@@ -357,19 +402,23 @@ pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(),
     if !parser.keyword("VALUES") {
         return Err(parser.unexpected());
     }
+    // The statement is parsed to its end or to its first error, and then the values are
+    // computed: the trees of the values, and the error that stopped the parser.
+    let mut lists = Vec::new();
+    let stopped = parser
+        .value_lists(&table.name, table.columns.len(), &mut lists)
+        .err();
+    // The first error of arithmetic of the statement. `Deferred::computed` has the rule.
+    let mut deferred = None;
+    // A value has no column in it, so it is computed with no row. `lists` has only the
+    // values before the error of the parser, so a real value is an error before that
+    // error, as it is before each other error that is after it in the statement.
     let mut rows = Vec::new();
-    loop {
-        if parser.peek() != Some(Token::LeftParen) {
-            return Err(parser.unexpected());
-        }
-        parser.pos += 1;
+    for list in &lists {
         let mut row = Vec::new();
-        loop {
-            // A value has no column in it, so it is computed with no row, before the parser
-            // reads the next value. So a real value is an error before each later error.
-            let id = parser.checked(true)?;
+        for id in list {
             let mut compute = Compute::new(&parser.tree);
-            let value = compute.value(id);
+            let value = compute.value(*id);
             deferred = deferred.or(compute.deferred.first());
             row.push(match value {
                 None => None,
@@ -380,29 +429,11 @@ pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(),
                     ));
                 }
             });
-            match parser.peek() {
-                Some(Token::Comma) => parser.pos += 1,
-                Some(Token::RightParen) => break,
-                _ => return Err(parser.unexpected()),
-            }
-        }
-        parser.pos += 1;
-        if row.len() != table.columns.len() {
-            return Err(Error(format!(
-                "table {} has {} columns but {} values were supplied",
-                table.name,
-                table.columns.len(),
-                row.len()
-            )));
         }
         rows.push(row);
-        if parser.peek() != Some(Token::Comma) {
-            break;
-        }
-        parser.pos += 1;
     }
-    if parser.pos < parser.tokens.len() {
-        return Err(parser.unexpected());
+    if let Some(error) = stopped {
+        return Err(error);
     }
     // A value that the engine did not compute.
     if let Some(error) = deferred {

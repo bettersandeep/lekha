@@ -940,7 +940,7 @@ fn statement_with_two_errors_gives_the_same_one() {
         ("SELECT MAX(+) FROM t".to_string(), aggregate),
         ("SELECT MAX(nosuch) FROM t".to_string(), aggregate),
         ("SELECT nosuch + MAX(a) FROM t".to_string(), no_column),
-        // An INSERT computes each value before it reads the next one.
+        // In an INSERT, a real value is an error before each error that is after it.
         (
             format!("INSERT INTO t VALUES({overflow}, 1 2)"),
             "error: unsupported syntax at Integer(2)",
@@ -982,6 +982,62 @@ fn statement_with_two_errors_gives_the_same_one() {
         assert_eq!(run(&mut tables, &sql), want, "{sql}");
     }
     // No statement of the list added a row.
+    assert_eq!(run(&mut tables, "SELECT * FROM t"), "1,2 | 3,NULL");
+}
+
+// Ticket #103, review finding 1. The parser reads the values of an INSERT to the end of the
+// statement, or to its first error, and computes no value: it gives the trees.
+// `value_lists` gives the number of trees that it read in each list, and its error.
+#[test]
+fn parser_reads_the_values_of_an_insert_and_computes_none() {
+    fn parsed(values: &str) -> (Vec<usize>, String) {
+        let mut parser = Parser::new(crate::lexer::lex(values).unwrap());
+        let mut lists = Vec::new();
+        let error = match parser.value_lists("t", 2, &mut lists) {
+            Ok(()) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        (lists.iter().map(Vec::len).collect(), error)
+    }
+    // A real value and an overflow are no errors of the parser.
+    assert_eq!(
+        parsed("(CAST(1 AS REAL), 2), (9223372036854775807 + 1, NULL)"),
+        (vec![2, 2], String::new())
+    );
+    // The parser reads past a real value to the error of the syntax, and it gives that
+    // error. `insert` then gives the error of the real value, which is before it.
+    assert_eq!(
+        parsed("(CAST(1 AS REAL), 1 2)"),
+        (vec![2], "unsupported syntax at Integer(2)".to_string())
+    );
+    assert_eq!(
+        parsed("(1, 2), (CAST(1 AS REAL)), (3, 4)"),
+        (
+            vec![2, 1],
+            "table t has 2 columns but 1 values were supplied".to_string()
+        )
+    );
+    // The value with the error is in no list.
+    assert_eq!(
+        parsed("(1, MAX(1))").0,
+        vec![1],
+        "an aggregate function in a value"
+    );
+    assert_eq!(parsed("(1, 2) junk").0, vec![2]);
+    let mut tables = tables();
+    let real = "error: a real value in an INSERT is not supported";
+    for sql in [
+        "INSERT INTO t VALUES(CAST(1 AS REAL), 1 2)",
+        "INSERT INTO t VALUES(1, 2), (CAST(1 AS REAL)), (3, 4)",
+        "INSERT INTO t VALUES(1, 2), (CAST(1 AS REAL), 3) junk",
+    ] {
+        assert_eq!(run(&mut tables, sql), real, "{sql}");
+    }
+    // A real value after the error of the parser is not computed.
+    assert_eq!(
+        run(&mut tables, "INSERT INTO t VALUES(1), (CAST(1 AS REAL), 2)"),
+        "error: table t has 2 columns but 1 values were supplied"
+    );
     assert_eq!(run(&mut tables, "SELECT * FROM t"), "1,2 | 3,NULL");
 }
 

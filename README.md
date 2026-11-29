@@ -7,10 +7,10 @@ AI coding agents write it, SQLite's public test suite scores it, and Qodo review
 **Try it in your browser: https://bettersandeep.github.io/lekha/**
 The page runs the engine in your browser, and its second button asks the same engine on a Raspberry Pi.
 
-**Score: 10,000 of 10,012** queries of one SQLite test file give the same answer as SQLite.
-On 20,024 more queries that the agents never saw, 19,987 are right and 0 give a wrong value.
+**Score: 10,012 of 10,012** records of one SQLite test file give the same answer as SQLite.
+On 20,024 more queries that the agents never saw, 19,987 are right and 0 give a wrong value. This is the measure from before the engine had tables.
 Each miss is an error that says "not supported".
-A second test file, with 10,012 queries on tables and joins, is in the measure too: 0 of them pass, because the engine has no tables yet.
+A second test file, with 10,012 records on tables and joins, is in the measure too: 10,012 of them pass.
 
 ```mermaid
 xychart-beta
@@ -94,7 +94,68 @@ The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
 ## Status
 
-The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>}` without `FROM`.
+The engine runs three statements: `CREATE TABLE`, `INSERT` and `SELECT`.
+
+### Tables
+
+The tables live in the `Database` value, in memory.
+A new `Database` has no tables, and nothing is written to a file.
+`Database::execute` gives an empty list of rows for `CREATE TABLE` and for `INSERT`.
+The rules of this part are measured on SQLite 3.46.1, and the comments in `src/select/tables.rs` have the queries.
+
+`CREATE TABLE <name> ( <column> INTEGER {, <column> INTEGER} )` makes a table with no rows.
+Each other form is an error: another type or no type, a constraint, `IF NOT EXISTS`, `TEMP`, `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`.
+A table name that exists, the same column name two times, and a table name that starts with `sqlite_` are errors, as in SQLite.
+A name that is a SQLite keyword is an error for a table and for a column. SQLite accepts some keywords as a name, for example `key`.
+
+`INSERT INTO <name> VALUES ( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}` adds one row for each list.
+The number of values of each list must be the number of columns of the table.
+A value is an integer or NULL.
+A value that is a real number is an error. SQLite stores it.
+An expression in `VALUES` cannot name a column, and an aggregate function is an error there, as in SQLite.
+A column list after the table name, `DEFAULT VALUES`, `INSERT ... SELECT`, `INSERT OR REPLACE`, `REPLACE INTO`, a schema name and `RETURNING` are errors.
+When one row of a statement is an error, the statement adds no row.
+
+`SELECT [ALL | DISTINCT] <item> {, <item>} FROM <table> {<join> <table>} [WHERE <expr>]` reads from tables.
+A `<table>` is `<name>`, `<name> AS <alias>` or `<name> <alias>`, and a `<join>` is a comma or `CROSS JOIN`.
+The result has one row for each combination of one row of each table.
+`ON`, `USING`, `JOIN` without `CROSS`, `INNER`, `LEFT`, `NATURAL`, a schema name and a subquery in `FROM` are errors.
+So are `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `UNION` and each subquery.
+
+The rows of one table come in the order of their inserts, and with more tables the first table of the `FROM` is the outer loop.
+SQLite makes no promise about the order of the rows of a `SELECT` without `ORDER BY`, and the test file does not test this order: each of its queries sorts the result.
+
+A column in an expression is `<column>`, `<table>.<column>` or `<alias>.<column>`.
+Table names, aliases and column names are case-insensitive.
+A table that has an alias has only that name: `SELECT t.a FROM t AS x` is an error.
+A name that matches no column is an error, and so is a name that matches a column of two tables of the `FROM`.
+The same table two times with no alias, and the same alias two times, are not errors on their own: `SELECT 1 FROM t, t` gives rows. A column of such a table is an error when its name with the table name in front matches two columns: `SELECT t.a FROM t, t` and `SELECT * FROM t, t` are errors.
+`<schema>.<table>.<column>`, the hidden column `rowid`, and `true` and `false` are errors. SQLite gives a value for them.
+
+`*` as an item gives each column of each table of the `FROM`, in the order of the `FROM`.
+`<table>.*` and `<alias>.*` give the columns of that table.
+Both can stand next to other items, and the limit of 2000 result columns counts each column of a `*`.
+
+`WHERE <expr>` keeps a row when the expression is true: not 0 and not NULL.
+A name in the `WHERE` is a column of a table. The alias of a result column is an error there. SQLite accepts it.
+The engine computes the items of a row only when the `WHERE` keeps the row.
+
+`DISTINCT` removes a row when an earlier row has the same values.
+For this, NULL is the same value as NULL, and an integer and a real number with the same value are the same value, as in SQLite.
+
+An aggregate function (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`) in a `SELECT` with `FROM` is an error, in the items and in the `WHERE`.
+SQLite gives a value in the items. The engine does not compute an aggregate over the rows of a table yet.
+
+The engine has no limit on the number of tables, of columns of a table or of rows.
+The engine reads the tokens of each expression one time for each row, so a large table is slow.
+
+In a database with no table, each `SELECT` with `FROM` gives the error text `unsupported syntax at Word("FROM")`, as before the engine had tables.
+With a table in the database, a table that does not exist gives `no such table`.
+The server and the page make a new database for each request, so a visitor cannot use a table there yet.
+
+### SELECT without FROM
+
+The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>}` without `FROM`, as before the engine had tables.
 An item is an expression with an optional alias.
 An expression can use integer literals, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` with a list, `NOT IN` with a list, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
 The precedence of the operators is the table in section 2 of https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
@@ -175,8 +236,8 @@ An integer literal, `NULL` and `COUNT(*)` have height 1, parentheses add nothing
 So a sum of 1000 terms works and a sum of 1001 terms is an error.
 `BETWEEN` and `IN` differ, as measured on SQLite 3.46.1: `x BETWEEN y AND z` has the height of `x` plus 1, `IN` with one element that has no aggregate function counts that element with one level more, each `NOT` form is one level more, and `IN ()` and `NOT IN ()` have height 1.
 An `AND` with the integer literal 0 as an operand has height 1, because SQLite's parser replaces it with the literal 0.
-Score: 10000 of 10012 records pass in `random/expr/slt_good_0.test`.
-Score: 0 of 10012 records pass in `random/select/slt_good_0.test`. The engine has no tables yet.
+Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.
+Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 
 ## Rules and checks
 

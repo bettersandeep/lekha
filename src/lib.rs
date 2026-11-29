@@ -143,21 +143,25 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One database in memory.
+/// One database in memory. Its tables live in this value, and nothing is written to a file.
 #[derive(Default)]
-pub struct Database;
+pub struct Database {
+    tables: Vec<select::Table>,
+}
 
 impl Database {
+    /// A database with no tables.
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     /// Runs one SQL statement and returns its result rows.
     /// Returns an error for each statement that it does not support.
-    /// The only supported statement is `SELECT` without `FROM`.
-    /// `README.md` lists the supported expressions.
+    /// The supported statements are `CREATE TABLE`, `INSERT` and `SELECT`.
+    /// `CREATE TABLE` and `INSERT` give an empty list of rows.
+    /// `README.md` lists the supported forms and expressions.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
-        Ok(vec![select::select(sql)?])
+        select::execute(&mut self.tables, sql)
     }
 }
 
@@ -179,6 +183,38 @@ mod tests {
         assert_eq!(error.to_string(), "unsupported syntax at Word(\"FROM\")");
         let rows = db.execute("SELECT CAST(7 AS REAL) / 2, AVG(1)").unwrap();
         assert_eq!(rows, [[Value::Real(3.5), Value::Real(1.0)]]);
+    }
+
+    #[test]
+    fn tables_live_in_the_database_value() {
+        let mut db = Database::new();
+        let none: [[Value; 0]; 0] = [];
+        assert_eq!(
+            db.execute("CREATE TABLE t(a INTEGER, b INTEGER)").unwrap(),
+            none
+        );
+        assert_eq!(db.execute("SELECT * FROM t").unwrap(), none);
+        assert_eq!(
+            db.execute("INSERT INTO t VALUES(1, NULL), (2, 3)").unwrap(),
+            none
+        );
+        assert_eq!(
+            db.execute("SELECT b, a FROM t WHERE a > 0").unwrap(),
+            [
+                [Value::Null, Value::Integer(1)],
+                [Value::Integer(3), Value::Integer(2)]
+            ]
+        );
+        assert_eq!(
+            db.execute("SELECT * FROM u").unwrap_err().to_string(),
+            "no such table: u"
+        );
+        // A new database has no tables.
+        assert!(Database::new().execute("SELECT * FROM t").is_err());
+        let error = Database::default()
+            .execute("INSERT INTO t VALUES(1, 2)")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "no such table: t");
     }
 
     /// The one value of `SELECT <expr>`, as a real number.

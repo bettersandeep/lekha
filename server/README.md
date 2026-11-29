@@ -2,7 +2,9 @@
 
 A small HTTP server for the lekha SQL engine.
 A client sends one SQL statement and gets the answer as JSON.
-The engine has no files and no tables, so a request cannot read or change data.
+The engine has no files, and it keeps its tables in memory.
+The server makes a new database for each request, and a request is one statement.
+So a table that a request makes is gone after the answer, and a request cannot read or change the data of another request.
 
 The crate uses the engine and the Rust standard library, and nothing else.
 It forbids `unsafe` code.

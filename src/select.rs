@@ -1,4 +1,5 @@
-//! Parses and evaluates `SELECT` without `FROM`.
+//! Parses and evaluates expressions, and `SELECT` without `FROM`.
+//! The module `tables` has `CREATE TABLE`, `INSERT` and `SELECT` with `FROM`.
 //!
 //! The parser computes each value while it reads the tokens.
 //! `None` is the SQL NULL.
@@ -13,6 +14,10 @@
 
 use crate::lexer::{Token, lex};
 use crate::{Error, Value};
+
+mod tables;
+
+pub use tables::Table;
 
 /// The keywords of SQLite, from https://www.sqlite.org/lang_keywords.html.
 /// A keyword is not accepted as an alias.
@@ -37,6 +42,11 @@ const KEYWORDS: [&str; 147] = [
     "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES", "VIEW", "VIRTUAL", "WHEN", "WHERE",
     "WINDOW", "WITH", "WITHOUT",
 ];
+
+/// True if `word` is a keyword of SQLite.
+fn is_keyword(word: &str) -> bool {
+    KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word))
+}
 
 /// ponytail: a fixed limit on nested parentheses and unary operators.
 /// Deeper input is an error and not a stack overflow.
@@ -377,9 +387,36 @@ struct Parser<'a> {
     /// The errors of arithmetic that no result needed so far, in the order of the statement.
     /// `computed` has the rule. `select` returns the first one that is left at the end.
     deferred: Vec<Error>,
+    /// True when an aggregate function is an error: in the `VALUES` of an `INSERT`, and in
+    /// a `SELECT` with `FROM`. `call` has the reason.
+    no_aggregates: bool,
+    /// The tables of the `FROM`. It is empty when the statement has no `FROM`, and a name
+    /// is then no column.
+    sources: Vec<tables::Source<'a>>,
+    /// The row that the columns have their values from: the rows of the tables of
+    /// `sources`, one after the other.
+    row: Vec<Option<i64>>,
+    /// The number of column names that the parser read.
+    /// `in_list` reads it to know if a list element has a column in it.
+    names: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token<'a>>) -> Self {
+        Parser {
+            tokens,
+            pos: 0,
+            depth: 0,
+            in_aggregate: false,
+            aggregates: 0,
+            deferred: Vec::new(),
+            no_aggregates: false,
+            sources: Vec::new(),
+            row: Vec::new(),
+            names: 0,
+        }
+    }
+
     /// The value of arithmetic. An error is kept in `deferred`, and the value is then NULL.
     ///
     /// Each error of arithmetic here is a value that this engine does not compute and SQLite
@@ -741,6 +778,7 @@ impl<'a> Parser<'a> {
             });
         }
         let aggregates = self.aggregates;
+        let names = self.names;
         // The length of `deferred` before the list.
         let list = self.deferred.len();
         let mut count = 0;
@@ -772,7 +810,12 @@ impl<'a> Parser<'a> {
             self.deferred.truncate(list);
         }
         // The unary `+` that SQLite's parser puts on one constant element.
-        if count == 1 && self.aggregates == aggregates {
+        // An element with a column in it is not constant. Measured on SQLite 3.46.1 with a
+        // table `t(a)` of one row, `~` as the operator of the chain and `1 IN (<chain> a)`:
+        // a chain of 998 works and a chain of 999 is an error, so the element of height 999
+        // counts with no level more. With a constant element and a column on the left,
+        // `a IN (<chain> 1)`, a chain of 997 works and a chain of 998 is an error.
+        if count == 1 && self.aggregates == aggregates && self.names == names {
             below = Node::above(None, below)?.height;
         }
         let inside = if x.value.is_none() {
@@ -879,6 +922,17 @@ impl<'a> Parser<'a> {
         let aggregate = matches!(function.as_str(), "COUNT" | "MIN" | "MAX" | "SUM" | "AVG");
         if !aggregate && function != "COALESCE" && function != "NULLIF" {
             return Err(self.unexpected());
+        }
+        // "An aggregate sees one value" is the rule of a SELECT without FROM only. With the
+        // rows of a table an aggregate function needs all rows, and that is not built.
+        // In the VALUES of an INSERT, SQLite 3.46.1 gives "misuse of aggregate function
+        // COUNT()" for `INSERT INTO t VALUES(COUNT(*), 1)`, and the same for `MAX(1)`.
+        // In a WHERE it gives "misuse of aggregate function MAX()" for
+        // `SELECT a FROM t WHERE MAX(a) > 0`.
+        if aggregate && self.no_aggregates {
+            return Err(Error(format!(
+                "the aggregate function {name} is not supported in a statement with a table"
+            )));
         }
         self.pos += 2;
         if aggregate {
@@ -1139,6 +1193,8 @@ impl<'a> Parser<'a> {
                     self.call(name)?
                 }
             }
+            // A column of a table of the `FROM`. `column` in the module `tables` has the rules.
+            Some(Token::Word(name)) if !self.sources.is_empty() => self.column(name)?,
             // Parentheses add no height, and `(0)` is still the literal 0.
             Some(Token::LeftParen) => {
                 self.pos += 1;
@@ -1156,18 +1212,43 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Runs one statement on the tables of a database and returns its result rows.
+/// `CREATE TABLE` and `INSERT` give no rows.
+/// A statement with the keyword `FROM` outside of parentheses is a `SELECT` with `FROM`.
+/// No expression of this engine has that keyword, and there is no subquery.
+pub fn execute(tables: &mut Vec<Table>, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
+    let tokens = lex(sql)?;
+    let first = match tokens.first() {
+        Some(Token::Word(word)) => word.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    match first.as_str() {
+        "CREATE" => {
+            tables::create(tables, tokens)?;
+            Ok(Vec::new())
+        }
+        "INSERT" => {
+            tables::insert(tables, tokens)?;
+            Ok(Vec::new())
+        }
+        _ => match tables::from_at(&tokens) {
+            Some(from_at) => tables::select_from(tables, tokens, from_at),
+            None => Ok(vec![select_row(tokens)?]),
+        },
+    }
+}
+
+/// Runs a `SELECT` without `FROM`.
+#[cfg(test)]
+pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
+    select_row(lex(sql)?)
+}
+
 /// Runs `SELECT [ALL | DISTINCT] <item> {, <item>}` and returns its one row.
 /// An item is `<expr> [[AS] <alias>]`.
 /// Returns an error for each other statement.
-pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
-    let mut parser = Parser {
-        tokens: lex(sql)?,
-        pos: 0,
-        depth: 0,
-        in_aggregate: false,
-        aggregates: 0,
-        deferred: Vec::new(),
-    };
+fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
+    let mut parser = Parser::new(tokens);
     if !parser.keyword("SELECT") {
         return Err(parser.unexpected());
     }
@@ -1185,7 +1266,7 @@ pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
         // The alias has no effect on the result.
         let has_as = parser.keyword("AS");
         match parser.peek() {
-            Some(Token::Word(word)) if !KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word)) => {
+            Some(Token::Word(word)) if !is_keyword(word) => {
                 parser.pos += 1;
             }
             _ if has_as => return Err(parser.unexpected()),

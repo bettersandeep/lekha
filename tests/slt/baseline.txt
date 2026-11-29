@@ -1,2 +1,2 @@
-random/expr/slt_good_0.test 10000
-random/select/slt_good_0.test 0
+random/expr/slt_good_0.test 10012
+random/select/slt_good_0.test 10012

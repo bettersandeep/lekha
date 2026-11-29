@@ -105,16 +105,34 @@ The title of a day is a link only when `post` starts with `https://github.com/qo
 
 ## The playground page
 
-The page runs a SQL statement in the real engine, in the browser.
+The page runs a SQL script in the real engine, in the browser.
 The engine is `lekha.wasm`.
 The page uses no server, no script of a different site, no font from the network and no tracking.
+
+A script is one statement, or more statements with a `;` between them. One `;` after the last statement is allowed.
+The box has room for 6 lines.
+Each run makes a new database, runs the whole script on it, and shows the rows of the last statement.
+Nothing is kept after a run: a table lives for one run, so a script that reads a table makes that table first.
+"Run", "Ask the Pi", Ctrl + Enter and a link with `?q=` take the whole text of the box as one script.
+The script stops at the first statement that is an error. When the script has more than one statement, the error text starts with the number of that statement, from 1: `statement 2: no such column: b`.
+A text with no statement, and an empty statement between two `;`, are errors.
+
+One run has two limits. The server of `server/` has the same two numbers, so "Run" and "Ask the Pi" give the same answer for the same script.
+
+- 100,000 row combinations for all `SELECT`s of the script together. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables: 3 tables of 10 rows each are 1,000. A `SELECT` that takes the count above the limit is an error before it reads a row.
+- 1,000 rows for the result of a `SELECT`. A result with more rows is an error, also for a `SELECT` that is not the last statement.
+
+The list "Examples that work" has two scripts with a table: one makes a table, adds three rows and reads them with `WHERE`, and one reads two tables with `CROSS JOIN`.
+The list "Examples that are not built yet" has `COUNT(*)` on a table.
+A test of `wasm/` runs each example of the two lists.
 
 The engine crate forbids `unsafe` and has no dependency.
 So `wasm/` is a separate crate with its own `Cargo.lock`.
 It depends only on the engine, by path.
 It exports three functions by hand: `alloc`, `dealloc` and `run`.
 The `unsafe` code for the shared memory is only in `wasm/src/lib.rs`.
-`run` takes SQL of 2,000 bytes at most and returns JSON: `{"ok":true,"rows":[["3",null]]}` or `{"ok":false,"error":"..."}`.
+`run` takes a SQL script of 2,000 bytes at most and returns JSON: `{"ok":true,"rows":[["3",null]]}` or `{"ok":false,"error":"..."}`.
+It calls `Database::execute_script` on a new database, with the two limits above.
 Each value is a string, so a large integer keeps each digit, and NULL is `null`.
 A panic of the engine is a trap in WebAssembly.
 `site.js` catches the trap, shows an error, and makes a new instance for the next run.
@@ -172,6 +190,9 @@ The `pages` workflow does the wasm build after the merge.
 The page has a test hook.
 Each `?q=<sql>` in the address runs on load, in order.
 For example, `http://127.0.0.1:8000/?q=SELECT%201%20%2F%200` shows `NULL`.
+Each `q` is one script with its own new database, so a table of one `q` is not there for the next `q`.
+For example, `?q=CREATE%20TABLE%20t(a%20INTEGER)%3B%20INSERT%20INTO%20t%20VALUES(7)%3B%20SELECT%20a%20FROM%20t` shows `7`.
+No test opens the page, so this example is not run by a check.
 
 `test_run_order.html` tests that an older run that ends late does not replace the answer of a newer run.
 It needs `site/dist`, and no workflow runs it.

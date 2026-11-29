@@ -30,14 +30,32 @@ pub enum Token<'a> {
 /// Returns the tokens of `sql`.
 /// Returns an error for text that is not a supported token.
 pub fn lex(sql: &str) -> Result<Vec<Token<'_>>, Error> {
+    lex_from(sql, 0)
+}
+
+/// True for a byte that is white space between two tokens.
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+}
+
+/// True when the text has no token: it is empty, or all of it is white space.
+pub fn is_blank(text: &str) -> bool {
+    text.bytes().all(is_space)
+}
+
+/// Returns the tokens of `sql` from the byte `from` to the end.
+/// A script uses this for one statement: `sql` is the script up to the end of the statement,
+/// and `from` is the first byte of the statement. So the byte number in an error text is the
+/// place in the whole script.
+pub fn lex_from(sql: &str, from: usize) -> Result<Vec<Token<'_>>, Error> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
-    let mut i = 0;
+    let mut i = from;
     while i < bytes.len() {
         let start = i;
         i += 1;
         let token = match bytes[start] {
-            b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' => continue,
+            byte if is_space(byte) => continue,
             b'+' => Token::Plus,
             // `--` starts a comment in SQLite. It is not two minus signs.
             b'-' if bytes.get(i) == Some(&b'-') => {
@@ -226,6 +244,39 @@ mod tests {
                 Token::Word("a"),
             ]
         );
+    }
+
+    #[test]
+    fn lex_from_starts_at_a_byte_and_counts_from_the_start_of_the_text() {
+        let sql = "SELECT 1;\n SELECT 2 ? 3";
+        assert_eq!(
+            lex_from(&sql[..8], 0).unwrap(),
+            [Token::Word("SELECT"), Token::Integer(1)]
+        );
+        assert_eq!(
+            lex_from(&sql[..19], 9).unwrap(),
+            [Token::Word("SELECT"), Token::Integer(2)]
+        );
+        assert_eq!(lex_from(sql, sql.len()).unwrap(), []);
+        // The `?` is byte 20 of the text, and byte 11 of the second statement.
+        assert_eq!(
+            lex_from(sql, 9).unwrap_err().to_string(),
+            "unsupported character at byte 20"
+        );
+        // A `.` after a number at the first byte is still a part of a real literal.
+        assert!(lex_from("1;2.a", 2).is_err());
+        assert_eq!(lex_from("1;.a", 2).unwrap(), [Token::Dot, Token::Word("a")]);
+    }
+
+    #[test]
+    fn is_blank_is_true_for_white_space_only() {
+        for text in ["", " ", " \t\n\x0c\r "] {
+            assert!(is_blank(text), "{text:?}");
+            assert_eq!(lex(text).unwrap(), []);
+        }
+        for text in ["1", " a ", ";", "\u{a0}", "\x0b"] {
+            assert!(!is_blank(text), "{text:?}");
+        }
     }
 
     #[test]

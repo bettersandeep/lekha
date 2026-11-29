@@ -15,9 +15,9 @@ A second test file, with 10,012 records on tables and joins, is in the measure t
 ```mermaid
 xychart-beta
     title "Queries right after each ticket (of 10,012)"
-    x-axis ["start", "arithmetic", "NULL", "aggregates", "CAST", "comparisons", "CASE", "limits", "real numbers", "BETWEEN, IN"]
+    x-axis ["start", "arithmetic", "NULL", "aggregates", "CAST", "comparisons", "CASE", "limits", "real numbers", "BETWEEN, IN", "tables"]
     y-axis "queries right" 0 --> 10012
-    line [0, 4577, 5021, 7981, 8995, 8995, 9644, 9644, 9986, 10000]
+    line [0, 4577, 5021, 7981, 8995, 8995, 9644, 9644, 9986, 10000, 10012]
 ```
 
 | Ticket | Pull request | Score after |
@@ -30,6 +30,8 @@ xychart-beta
 | [#24](https://github.com/bettersandeep/lekha/issues/24) CASE | [#30](https://github.com/bettersandeep/lekha/pull/30) | 9,644 |
 | [#13](https://github.com/bettersandeep/lekha/issues/13) SQLite's limits | [#33](https://github.com/bettersandeep/lekha/pull/33) | 9,644 |
 | [#45](https://github.com/bettersandeep/lekha/issues/45) real numbers, CAST to REAL, AVG | [#56](https://github.com/bettersandeep/lekha/pull/56) | 9,986 |
+| [#69](https://github.com/bettersandeep/lekha/issues/69) BETWEEN and IN | [branch `between-and-in-with-69`](https://github.com/bettersandeep/lekha/pulls?q=is%3Apr+head%3Abetween-and-in-with-69) | 10,000 |
+| [#74](https://github.com/bettersandeep/lekha/issues/74) tables: CREATE TABLE, INSERT, SELECT with FROM | [#78](https://github.com/bettersandeep/lekha/pull/78) | 10,012 |
 
 ## The factory
 
@@ -95,6 +97,7 @@ The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 ## Status
 
 The engine runs three statements: `CREATE TABLE`, `INSERT` and `SELECT`.
+It runs one statement, or a script of statements with a `;` between them.
 
 ### Tables
 
@@ -149,9 +152,44 @@ SQLite gives a value in the items. The engine does not compute an aggregate over
 The engine has no limit on the number of tables, of columns of a table or of rows.
 The engine reads the tokens of each expression one time for each row, so a large table is slow.
 
-In a database with no table, each `SELECT` with `FROM` gives the error text `unsupported syntax at Word("FROM")`, as before the engine had tables.
-With a table in the database, a table that does not exist gives `no such table`.
-The server and the page make a new database for each request, so a visitor cannot use a table there yet.
+A table that does not exist gives `no such table`, as in SQLite, also in a database with no table: `SELECT 1 FROM t` in a new database gives `no such table: t`.
+
+### Scripts
+
+`Database::execute` runs one statement, and a `;` is an error there.
+`Database::execute_script` runs a script: the statements of a text in order, with a `;` between them.
+It gives the rows of the last statement.
+One `;` after the last statement is allowed.
+A text with no statement is an error, and so is an empty statement between two `;`. These two are decisions of this project: SQLite 3.46.1 gives no rows and no error for the text `;`.
+The script stops at the first statement that is an error, and the statements before it are done.
+The error text then starts with the number of that statement, from 1: `statement 3: no such column: b`.
+A script with one statement gives the error text of `execute`, with no such start.
+A byte number in an error text is the place in the whole script.
+The engine has no string literal and no comment, so each `;` of the text is between two statements.
+
+### The two limits
+
+A `Database` can have two limits on its `SELECT`s. A new `Database` has none.
+They are limits of this engine for a caller that runs the SQL of a stranger. SQLite has no such limit.
+
+`Database::set_row_combination_limit` sets the highest number of row combinations that the `SELECT`s of the database read.
+A `SELECT` with `FROM` reads one row combination for each combination of one row of each table of its `FROM`, also when its `WHERE` keeps few of them. Three tables of 400 rows each are 64 million.
+The database counts them from the time when it is new: the count adds up over the statements of each `execute_script` call and over each `execute` call, and nothing sets it back.
+A `SELECT` that takes the count above the limit is an error that names the limit, before it reads the first row: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`.
+That `SELECT` adds nothing to the count.
+A `SELECT` without `FROM`, a `CREATE TABLE` and an `INSERT` read no row combination.
+A `SELECT` with a table that has no row reads none too, so it is never this error.
+A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
+
+`Database::set_result_row_limit` sets the highest number of rows in the result of one `SELECT`.
+A `SELECT` with more rows is an error that names the limit, `the result has more than 1000 rows`, and it stops at the first row above the limit.
+The limit holds for each `SELECT` of a script, not only for the last one.
+
+### The page and the server
+
+The live page and the server run each request as one script on a new database: `execute_script`, with a limit of 100,000 row combinations for the whole request and of 1,000 rows for an answer.
+The SQL of a request has 2,000 bytes at most.
+There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
 
 ### SELECT without FROM
 
@@ -258,17 +296,21 @@ A person merges.
 
 ## The server
 
-`server/` holds `lekha-server`, a small HTTP server that runs one SQL statement per request on the engine.
-`GET /` of the server is a home page where a visitor types a statement and sees the answer of that server.
-`server/README.md` has the routes, the page, the limits and how to run it.
+`server/` holds `lekha-server`, a small HTTP server that runs one SQL script per request on the engine, on a new database.
+A script is one statement, or more with a `;` between them, and the answer is the rows of the last statement.
+The server keeps nothing after a request.
+`GET /` of the server is a home page where a visitor types a script and sees the answer of that server.
+`server/README.md` has the routes, the page, the two limits on the `SELECT`s of a script, the other limits and how to run it.
 
 ## The live page
 
 `site/` holds the live page.
 The section "How the score grew" shows the score after each merged pull request, and the pull requests of each day of the hackathon.
 `site/README.md` has the two files that it reads, and the script that makes one of them.
-The button "Run" runs the statement in the engine in the browser.
-The button "Ask the Pi" sends the statement with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
+The box holds a script: one statement, or more with a `;` between them. Two of its examples make a table and read it.
+The button "Run" runs the script in the engine in the browser, on a new database.
+The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
+The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.
 The result then says that the answer came from the Raspberry Pi, and how many milliseconds the request took.
 When the Pi gives no answer in 5 seconds, a status that is not 200, or text that is not the JSON of `server/README.md`, the page says that the Pi did not answer.
 A link with `?q=<sql>` runs in the browser only.

@@ -11,6 +11,12 @@ use lekha::{Database, Value};
 
 /// The longest SQL that `run` accepts, in bytes. `site.js` has the same limit.
 const MAX_SQL: usize = 2000;
+/// The row combinations that all `SELECT`s of one run read together, at most.
+/// `server/src/lib.rs` has the same limit, so the page and the server give the same answer.
+const MAX_COMBINATIONS: u64 = 100_000;
+/// The rows of the result of one `SELECT`, at most. So an answer has no more rows.
+/// `server/src/lib.rs` has the same limit.
+const MAX_ROWS: usize = 1000;
 
 /// Gives the page `len` bytes of memory, for the SQL.
 #[unsafe(no_mangle)]
@@ -42,7 +48,9 @@ pub unsafe extern "C" fn run(ptr: *const u8, len: usize) -> u64 {
     ((Box::into_raw(json).cast::<u8>() as u64) << 32) | len
 }
 
-/// The answer to one SQL statement: `{"ok":true,"rows":[[...]]}` or `{"ok":false,"error":"..."}`.
+/// The answer to one SQL script: `{"ok":true,"rows":[[...]]}` or `{"ok":false,"error":"..."}`.
+/// The script runs on a new database, and the rows are those of its last statement.
+/// Nothing is kept after the run.
 /// A value is a JSON string, so a large integer keeps each digit, and NULL is `null`.
 fn answer(sql: &[u8]) -> String {
     if sql.len() > MAX_SQL {
@@ -51,7 +59,10 @@ fn answer(sql: &[u8]) -> String {
     let Ok(sql) = std::str::from_utf8(sql) else {
         return error("The SQL is not UTF-8.");
     };
-    let rows = match Database::new().execute(sql) {
+    let mut database = Database::new();
+    database.set_row_combination_limit(MAX_COMBINATIONS);
+    database.set_result_row_limit(MAX_ROWS);
+    let rows = match database.execute_script(sql) {
         Ok(rows) => rows,
         Err(e) => return error(&e.to_string()),
     };
@@ -112,12 +123,159 @@ mod tests {
         );
         assert_eq!(
             answer(b"SELECT 1 FROM t"),
-            r#"{"ok":false,"error":"unsupported syntax at Word(\"FROM\")"}"#
+            r#"{"ok":false,"error":"no such table: t"}"#
         );
         assert_eq!(
             answer(b"\xff"),
             r#"{"ok":false,"error":"The SQL is not UTF-8."}"#
         );
+    }
+
+    /// `CREATE TABLE <name>(a INTEGER); INSERT INTO <name> VALUES ...; ` with `rows` rows.
+    fn table(name: &str, rows: usize) -> String {
+        let values: Vec<String> = (0..rows).map(|row| format!("({row})")).collect();
+        format!(
+            "CREATE TABLE {name}(a INTEGER); INSERT INTO {name} VALUES{}; ",
+            values.join(",")
+        )
+    }
+
+    // The rows are the answer of SQLite 3.46.1 for the same statements.
+    #[test]
+    fn answer_of_a_script_with_a_table() {
+        let script = b"CREATE TABLE t(a INTEGER, b INTEGER);\n\
+                       INSERT INTO t VALUES(1, 10), (2, 20), (3, 30);\n\
+                       SELECT a, b FROM t WHERE b > 10;";
+        assert_eq!(
+            answer(script),
+            r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
+        );
+        assert_eq!(
+            answer(b"SELECT 1; CREATE TABLE t(a INTEGER)"),
+            r#"{"ok":true,"rows":[]}"#
+        );
+        // Nothing is kept after a run: the table of the script above is gone.
+        assert_eq!(
+            answer(b"SELECT a FROM t"),
+            r#"{"ok":false,"error":"no such table: t"}"#
+        );
+        // The error names the statement when the script has more than one.
+        assert_eq!(
+            answer(b"CREATE TABLE t(a INTEGER); SELECT b FROM t; SELECT 1"),
+            r#"{"ok":false,"error":"statement 2: no such column: b"}"#
+        );
+        assert_eq!(
+            answer(b";"),
+            r#"{"ok":false,"error":"the script has no statement"}"#
+        );
+    }
+
+    /// One run has one budget of row combinations for all its `SELECT`s.
+    #[test]
+    fn two_selects_of_60000_row_combinations_in_one_run_are_an_error() {
+        // 10 * 10 * 10 * 10 * 6 row combinations, and no row in the result.
+        let select = "SELECT 1 FROM d, d, d, d, s WHERE 0";
+        let tables = format!("{}{}", table("d", 10), table("s", 6));
+        assert_eq!(
+            answer(format!("{tables}{select}; SELECT 5").as_bytes()),
+            r#"{"ok":true,"rows":[["5"]]}"#
+        );
+        assert_eq!(
+            answer(format!("{tables}{select}; {select}; SELECT 5").as_bytes()),
+            concat!(
+                r#"{"ok":false,"error":"statement 6: too many row combinations: "#,
+                r#"this SELECT reads 60000, the statements before it read 60000, "#,
+                r#"and the limit is 100000"}"#
+            )
+        );
+        // 100,000 row combinations in one SELECT work.
+        let most = format!("{}SELECT 1 FROM d, d, d, d, d WHERE 0", table("d", 10));
+        assert_eq!(answer(most.as_bytes()), r#"{"ok":true,"rows":[]}"#);
+    }
+
+    #[test]
+    fn answer_with_more_than_1000_rows_is_an_error() {
+        // 10 * 10 * 10 rows are an answer.
+        let most = format!("{}SELECT 1 FROM d, d, d", table("d", 10));
+        assert_eq!(
+            answer(most.as_bytes()),
+            format!(
+                r#"{{"ok":true,"rows":[{}]}}"#,
+                vec![r#"["1"]"#; 1000].join(",")
+            )
+        );
+        // 7 * 11 * 13 rows are 1,001 rows.
+        let tables = format!("{}{}{}", table("p", 7), table("q", 11), table("r", 13));
+        assert_eq!(
+            answer(format!("{tables}SELECT 1 FROM p, q, r").as_bytes()),
+            r#"{"ok":false,"error":"statement 7: the result has more than 1000 rows"}"#
+        );
+    }
+
+    /// The parts of `text` that are between `start` and the next `end`.
+    fn between<'a>(text: &'a str, start: &str, end: &str) -> Vec<&'a str> {
+        text.split(start)
+            .skip(1)
+            .map(|rest| rest.split(end).next().unwrap_or(rest))
+            .collect()
+    }
+
+    /// Each example that the page says works gives rows, and each other one an error.
+    /// No JavaScript runs in this test: it reads the text of the page.
+    #[test]
+    fn examples_of_the_page() {
+        let page = include_str!("../../index.html");
+        // The box holds a script, and has room for 6 lines.
+        assert!(page.contains("<textarea id=\"sql\" rows=\"6\" "));
+        let (_, lists) = page.split_once("<h3>Examples that work</h3>").unwrap();
+        let (works, not_built) = lists
+            .split_once("<h3>Examples that are not built yet</h3>")
+            .unwrap();
+        let examples = |html: &str| -> Vec<String> {
+            between(html, "<li><button type=\"button\">", "</button>")
+                .into_iter()
+                .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
+                .collect()
+        };
+        assert_eq!(examples(works).len(), 12);
+        for sql in examples(works) {
+            assert!(answer(sql.as_bytes()).starts_with(r#"{"ok":true"#), "{sql}");
+        }
+        // The two examples with a table. The rows are the answer of SQLite 3.46.1.
+        assert_eq!(
+            examples(works)[10..],
+            [
+                "CREATE TABLE t(a INTEGER, b INTEGER); \
+                 INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
+                 SELECT a, b FROM t WHERE b > 10",
+                "CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); \
+                 INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); \
+                 SELECT a, b FROM t CROSS JOIN u"
+            ]
+        );
+        assert_eq!(
+            answer(examples(works)[10].as_bytes()),
+            r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
+        );
+        assert_eq!(
+            answer(examples(works)[11].as_bytes()),
+            r#"{"ok":true,"rows":[["1","10"],["1","20"],["2","10"],["2","20"]]}"#
+        );
+        // SQLite 3.46.1 gives 5 for the first one and 3 for the second one.
+        assert_eq!(
+            examples(not_built),
+            [
+                "SELECT abs(-5)",
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1), (2), (3); \
+                 SELECT COUNT(*) FROM t"
+            ]
+        );
+        for sql in examples(not_built) {
+            assert!(
+                answer(sql.as_bytes()).starts_with(r#"{"ok":false"#),
+                "{sql}"
+            );
+        }
     }
 
     // Each text is the answer of SQLite 3.46.1 for `SELECT CAST(<expr> AS TEXT)`.

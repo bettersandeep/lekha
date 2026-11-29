@@ -12,7 +12,7 @@
 //! SQLite 3.46.1 does not compute the parts after the first match:
 //! `SELECT CASE WHEN 1 THEN 2 ELSE abs(-9223372036854775807 - 1) END` gives 2 there and an error here.
 
-use crate::lexer::{Token, lex};
+use crate::lexer::{Token, is_blank, lex, lex_from};
 use crate::{Error, Value};
 
 mod tables;
@@ -1211,12 +1211,155 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The two limits of a database on its `SELECT`s, and the count for the first one.
+/// They are limits of this engine, for a caller that runs the SQL of a stranger. They are not
+/// limits of SQLite. A new database has no limit.
+#[derive(Default)]
+pub struct Limits {
+    /// The highest number of row combinations that the `SELECT`s of the database read.
+    pub combination_limit: Option<u64>,
+    /// The row combinations that the `SELECT`s of the database read so far. No statement
+    /// and no script sets it back, so it adds up over each call on one database.
+    combinations: u64,
+    /// The highest number of rows in the result of one `SELECT`.
+    pub result_row_limit: Option<usize>,
+}
+
+impl Limits {
+    /// Counts the row combinations of one `SELECT` with `FROM`, before it reads them.
+    /// A `SELECT` that takes the count above the limit is an error, and it reads none.
+    /// The count then stays as it is.
+    ///
+    /// `combinations` is `None` for a number that does not fit 64 bits. Such a number is
+    /// above each limit, also above the largest one, and so is a count that does not fit
+    /// after the addition. A `SELECT` that reads no row combination is never an error.
+    /// With no limit, the count stops at the largest number of 64 bits.
+    fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
+        if combinations == Some(0) {
+            return Ok(());
+        }
+        let total = combinations.and_then(|reads| self.combinations.checked_add(reads));
+        let Some(limit) = self.combination_limit else {
+            self.combinations = total.unwrap_or(u64::MAX);
+            return Ok(());
+        };
+        match total {
+            Some(total) if total <= limit => {
+                self.combinations = total;
+                Ok(())
+            }
+            _ => {
+                let reads = match combinations {
+                    Some(reads) => reads.to_string(),
+                    None => format!("more than {}", u64::MAX),
+                };
+                Err(Error(format!(
+                    "too many row combinations: this SELECT reads {reads}, the statements \
+                     before it read {}, and the limit is {limit}",
+                    self.combinations
+                )))
+            }
+        }
+    }
+
+    /// The error for a result that has `rows` rows, when that is above the limit.
+    /// A `SELECT` with `FROM` calls this before it adds a row, so its result never has more
+    /// rows than the limit.
+    fn result_rows(&self, rows: usize) -> Result<(), Error> {
+        match self.result_row_limit {
+            Some(limit) if rows > limit => {
+                Err(Error(format!("the result has more than {limit} rows")))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Runs one statement on the tables of a database, with no limit, and returns its rows.
+#[cfg(test)]
+pub fn execute(tables: &mut Vec<Table>, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
+    execute_one(tables, &mut Limits::default(), sql)
+}
+
 /// Runs one statement on the tables of a database and returns its result rows.
+pub fn execute_one(
+    tables: &mut Vec<Table>,
+    limits: &mut Limits,
+    sql: &str,
+) -> Result<Vec<Vec<Value>>, Error> {
+    run(tables, limits, lex(sql)?)
+}
+
+/// Runs the statements of a script in order and returns the rows of the last one.
+///
+/// The rules of a script are decisions of ticket #79. They are not copied from a document
+/// of SQLite. Measured on SQLite 3.46.1 with one text for each call: `SELECT 3;` gives the
+/// row 3, and the text `;` gives no rows and no error, so the error for a text with no
+/// statement differs from SQLite. The interface of that measurement runs one statement
+/// for each call, so it does not show what SQLite does with `SELECT 1;; SELECT 2`.
+///
+/// The text is cut at each `;`. This engine has no string literal and no comment, and a
+/// statement with one of them is an error. So a script with a `;` inside one of them is
+/// an error too, with another text.
+///
+/// - One `;` after the last statement is allowed. A text with no statement is an error.
+/// - An empty statement between two `;` is an error.
+/// - The script stops at the first statement that is an error, and the tables keep the
+///   changes of the statements before it. The error text starts with `statement <n>: `,
+///   where `<n>` counts from 1. A script with one statement gives the error of `execute`
+///   with no such start, so one statement has one answer with and without the script.
+///
+/// A byte number in an error text is the place in the whole script.
+pub fn execute_script(
+    tables: &mut Vec<Table>,
+    limits: &mut Limits,
+    sql: &str,
+) -> Result<Vec<Vec<Value>>, Error> {
+    // The first byte of each statement, and the byte after its last one.
+    let mut statements = Vec::new();
+    let mut start = 0;
+    for (at, _) in sql.match_indices(';') {
+        statements.push((start, at));
+        start = at + 1;
+    }
+    // The text after the last `;` is a statement when it has a token.
+    if !is_blank(&sql[start..]) {
+        statements.push((start, sql.len()));
+    }
+    if statements
+        .iter()
+        .all(|(from, to)| is_blank(&sql[*from..*to]))
+    {
+        return Err(Error("the script has no statement".to_string()));
+    }
+    let numbered = statements.len() > 1;
+    let mut rows = Vec::new();
+    for (index, (start, end)) in statements.into_iter().enumerate() {
+        let result = if is_blank(&sql[start..end]) {
+            Err(Error("the statement is empty".to_string()))
+        } else {
+            lex_from(&sql[..end], start).and_then(|tokens| run(tables, limits, tokens))
+        };
+        rows = match result {
+            Ok(rows) => rows,
+            Err(error) if numbered => {
+                return Err(Error(format!("statement {}: {error}", index + 1)));
+            }
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(rows)
+}
+
+/// Runs the tokens of one statement and returns its result rows.
 /// `CREATE TABLE` and `INSERT` give no rows.
 /// A statement with the keyword `FROM` outside of parentheses is a `SELECT` with `FROM`.
 /// No expression of this engine has that keyword, and there is no subquery.
-pub fn execute(tables: &mut Vec<Table>, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
-    let tokens = lex(sql)?;
+fn run(
+    tables: &mut Vec<Table>,
+    limits: &mut Limits,
+    tokens: Vec<Token<'_>>,
+) -> Result<Vec<Vec<Value>>, Error> {
     let first = match tokens.first() {
         Some(Token::Word(word)) => word.to_ascii_uppercase(),
         _ => String::new(),
@@ -1231,8 +1374,14 @@ pub fn execute(tables: &mut Vec<Table>, sql: &str) -> Result<Vec<Vec<Value>>, Er
             Ok(Vec::new())
         }
         _ => match tables::from_at(&tokens) {
-            Some(from_at) => tables::select_from(tables, tokens, from_at),
-            None => Ok(vec![select_row(tokens)?]),
+            Some(from_at) => tables::select_from(tables, limits, tokens, from_at),
+            None => {
+                let row = select_row(tokens)?;
+                // A `SELECT` without `FROM` reads no table, so it adds nothing to the count
+                // of row combinations. Its result has one row.
+                limits.result_rows(1)?;
+                Ok(vec![row])
+            }
         },
     }
 }
@@ -1289,6 +1438,39 @@ fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two findings of the review of ticket #79. This test reads no table, so it fails and
+    // does not hang when `count` takes a number above the largest limit.
+    #[test]
+    fn count_of_row_combinations_has_no_number_above_the_largest_limit() {
+        let mut limits = Limits {
+            combination_limit: Some(u64::MAX),
+            ..Limits::default()
+        };
+        // A number that does not fit 64 bits is above the largest limit.
+        assert!(limits.count(None).is_err());
+        assert_eq!(limits.combinations, 0);
+        assert!(limits.count(Some(u64::MAX - 1)).is_ok());
+        // The count after the addition does not fit: 2 more are above the limit, 1 is not.
+        let error = limits.count(Some(2)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "too many row combinations: this SELECT reads 2, the statements before it read \
+             18446744073709551614, and the limit is 18446744073709551615"
+        );
+        assert!(limits.count(Some(1)).is_ok());
+        assert_eq!(limits.combinations, u64::MAX);
+        assert!(limits.count(Some(1)).is_err());
+        // A SELECT that reads no row combination is never above a limit.
+        assert!(limits.count(Some(0)).is_ok());
+        limits.combination_limit = Some(5);
+        assert!(limits.count(Some(0)).is_ok());
+        // With no limit, the count stops at the largest number.
+        let mut limits = Limits::default();
+        assert!(limits.count(None).is_ok());
+        assert!(limits.count(Some(7)).is_ok());
+        assert_eq!(limits.combinations, u64::MAX);
+    }
 
     fn run(sql: &str) -> Vec<Value> {
         select(sql).unwrap_or_else(|error| panic!("{sql}: {error}"))

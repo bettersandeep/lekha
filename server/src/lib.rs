@@ -20,6 +20,12 @@ use lekha::Value;
 pub const MAX_HEAD: usize = 8 * 1024;
 /// The SQL text.
 pub const MAX_BODY: usize = 2000;
+/// The row combinations that all `SELECT`s of one request read together, at most.
+/// `site/wasm/src/lib.rs` has the same limit.
+pub const MAX_COMBINATIONS: u64 = 100_000;
+/// The rows of the result of one `SELECT`, at most. So an answer has no more rows.
+/// `site/wasm/src/lib.rs` has the same limit.
+pub const MAX_ROWS: usize = 1000;
 const WORKERS: usize = 4;
 const QUEUE: usize = 16;
 
@@ -158,11 +164,18 @@ fn error_json(message: &str) -> String {
 
 type Rows = Vec<Vec<Value>>;
 
-/// Runs one statement and returns the JSON body of the answer.
+/// Runs the SQL as a script on a new database and returns the JSON body of the answer.
+/// The answer has the rows of the last statement. Nothing is kept after the request.
 pub fn query_json(sql: &str) -> String {
-    // The engine limits the nesting and the size of an expression, so a
-    // statement of MAX_BODY bytes cannot run long. There is no time limit.
-    result_json(catch_unwind(|| lekha::Database::new().execute(sql)))
+    // There is no time limit. The engine limits the nesting and the size of an expression,
+    // and the two limits below bound the work and the memory of the `SELECT`s of a script
+    // of MAX_BODY bytes. The first one is one budget for the whole script.
+    result_json(catch_unwind(|| {
+        let mut database = lekha::Database::new();
+        database.set_row_combination_limit(MAX_COMBINATIONS);
+        database.set_result_row_limit(MAX_ROWS);
+        database.execute_script(sql)
+    }))
 }
 
 /// The JSON body for a result of the engine. The outer error is a panic.
@@ -564,7 +577,7 @@ mod tests {
         );
         assert_eq!(
             query_json("SELECT 1 FROM t"),
-            r#"{"ok":false,"error":"unsupported syntax at Word(\"FROM\")"}"#
+            r#"{"ok":false,"error":"no such table: t"}"#
         );
         let rows = vec![
             vec![Value::Text("a\"b".to_string()), Value::Null],
@@ -577,6 +590,128 @@ mod tests {
         assert_eq!(
             result_json(Ok(Ok(vec![vec![Value::Integer(1), Value::Real(1.5)]]))),
             r#"{"ok":true,"rows":[["1","1.5"]]}"#
+        );
+    }
+
+    /// `CREATE TABLE <name>(a INTEGER); INSERT INTO <name> VALUES ...; ` with `rows` rows.
+    fn table(name: &str, rows: usize) -> String {
+        let values: Vec<String> = (0..rows).map(|row| format!("({row})")).collect();
+        format!(
+            "CREATE TABLE {name}(a INTEGER); INSERT INTO {name} VALUES{}; ",
+            values.join(",")
+        )
+    }
+
+    // The rows are the answer of SQLite 3.46.1 for the same statements.
+    #[test]
+    fn script_with_a_table() {
+        let script = "CREATE TABLE t(a INTEGER, b INTEGER);\n\
+                      INSERT INTO t VALUES(1, 10), (2, 20), (3, 30);\n\
+                      SELECT a, b FROM t WHERE b > 10;";
+        assert_eq!(
+            query_json(script),
+            r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
+        );
+        // A statement with no rows as the last one.
+        assert_eq!(
+            query_json("SELECT 1; CREATE TABLE t(a INTEGER)"),
+            r#"{"ok":true,"rows":[]}"#
+        );
+        // Nothing is kept after a request: the table of the script above is gone.
+        assert_eq!(
+            query_json("SELECT a FROM t"),
+            r#"{"ok":false,"error":"no such table: t"}"#
+        );
+        // The error names the statement when the script has more than one.
+        assert_eq!(
+            query_json("CREATE TABLE t(a INTEGER); SELECT b FROM t; SELECT 1"),
+            r#"{"ok":false,"error":"statement 2: no such column: b"}"#
+        );
+        assert_eq!(
+            query_json(";"),
+            r#"{"ok":false,"error":"the script has no statement"}"#
+        );
+        assert_eq!(
+            query_json("SELECT 1;; SELECT 2"),
+            r#"{"ok":false,"error":"statement 2: the statement is empty"}"#
+        );
+    }
+
+    /// One request has one budget of row combinations for all its `SELECT`s.
+    #[test]
+    fn two_selects_of_60000_row_combinations_in_one_request_are_an_error() {
+        // 10 * 10 * 10 * 10 * 6 row combinations, and no row in the result.
+        let select = "SELECT 1 FROM d, d, d, d, s WHERE 0";
+        let tables = format!("{}{}", table("d", 10), table("s", 6));
+        assert_eq!(
+            query_json(&format!("{tables}{select}; SELECT 5")),
+            r#"{"ok":true,"rows":[["5"]]}"#
+        );
+        assert_eq!(
+            query_json(&format!("{tables}{select}; {select}; SELECT 5")),
+            concat!(
+                r#"{"ok":false,"error":"statement 6: too many row combinations: "#,
+                r#"this SELECT reads 60000, the statements before it read 60000, "#,
+                r#"and the limit is 100000"}"#
+            )
+        );
+        // The limit is 100,000: that many work in one SELECT and in two, and one more
+        // row combination is an error.
+        let half = "SELECT 1 FROM d, d, d, d, e WHERE 0";
+        let tables = format!("{}{}", table("d", 10), table("e", 5));
+        for selects in [
+            "SELECT 1 FROM d, d, d, d, d WHERE 0".to_string(),
+            format!("{half}; {half}"),
+        ] {
+            assert_eq!(
+                query_json(&format!("{tables}{selects}")),
+                r#"{"ok":true,"rows":[]}"#,
+                "{selects}"
+            );
+        }
+        let answer = query_json(&format!(
+            "{tables}{half}; {half}; SELECT a FROM e WHERE a = 0"
+        ));
+        assert_eq!(
+            answer,
+            concat!(
+                r#"{"ok":false,"error":"statement 7: too many row combinations: "#,
+                r#"this SELECT reads 5, the statements before it read 100000, "#,
+                r#"and the limit is 100000"}"#
+            )
+        );
+        // A request that is too large for the budget ends at once: 10 to the power 30.
+        let from = vec!["d"; 30].join(", ");
+        let answer = query_json(&format!("{}SELECT 1 FROM {from}", table("d", 10)));
+        assert!(answer.ends_with(r#"and the limit is 100000"}"#), "{answer}");
+    }
+
+    #[test]
+    fn answer_with_more_than_1000_rows_is_an_error() {
+        // 10 * 10 * 10 rows are an answer.
+        let answer = query_json(&format!("{}SELECT 1 FROM d, d, d", table("d", 10)));
+        assert_eq!(
+            answer,
+            format!(
+                r#"{{"ok":true,"rows":[{}]}}"#,
+                vec![r#"["1"]"#; 1000].join(",")
+            )
+        );
+        // 7 * 11 * 13 rows are 1,001 rows.
+        let tables = format!("{}{}{}", table("p", 7), table("q", 11), table("r", 13));
+        assert_eq!(
+            query_json(&format!("{tables}SELECT 1 FROM p, q, r")),
+            r#"{"ok":false,"error":"statement 7: the result has more than 1000 rows"}"#
+        );
+        // A WHERE that removes one of them gives an answer again.
+        let answer = query_json(&format!(
+            "{tables}SELECT 1 FROM p, q, r WHERE p.a + q.a + r.a > 0"
+        ));
+        assert_eq!(answer.matches(r#"["1"]"#).count(), 1000, "{answer}");
+        // The limit holds for a SELECT that is not the last statement too.
+        assert_eq!(
+            query_json(&format!("{tables}SELECT 1 FROM p, q, r; SELECT 1")),
+            r#"{"ok":false,"error":"statement 7: the result has more than 1000 rows"}"#
         );
     }
 
@@ -736,9 +871,12 @@ mod tests {
         // The box, its label, the button and the result area.
         for part in [
             "<label for=\"sql\">",
-            "<textarea id=\"sql\"",
+            // The box holds a script, and has room for 6 lines.
+            "<textarea id=\"sql\" rows=\"6\" ",
             ">SELECT 7 / 2, -7 / 2, 7 % -2</textarea>",
-            "<button id=\"run\" type=\"button\">Run</button>",
+            // The hint is on its own line below the button, as on the project page.
+            "<p><button id=\"run\" type=\"button\">Run</button></p>\n\
+             <p class=\"hint\">Run also starts with Ctrl + Enter, or Cmd + Enter on a Mac.</p>\n",
             "<div id=\"result\"",
             "<pre id=\"curl\">curl --data-binary ",
         ] {
@@ -785,13 +923,63 @@ mod tests {
                 .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
                 .collect()
         };
-        assert_eq!(examples(works).len(), 10);
+        assert_eq!(examples(works).len(), 12);
         for sql in examples(works) {
             assert!(query_json(&sql).starts_with(r#"{"ok":true"#), "{sql}");
         }
-        assert_eq!(examples(not_built), ["SELECT 1 FROM t"]);
+        // The two examples with a table. The rows are the answer of SQLite 3.46.1.
+        assert_eq!(
+            examples(works)[10..],
+            [
+                "CREATE TABLE t(a INTEGER, b INTEGER); \
+                 INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
+                 SELECT a, b FROM t WHERE b > 10",
+                "CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); \
+                 INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); \
+                 SELECT a, b FROM t CROSS JOIN u"
+            ]
+        );
+        assert_eq!(
+            query_json(&examples(works)[10]),
+            r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
+        );
+        assert_eq!(
+            query_json(&examples(works)[11]),
+            r#"{"ok":true,"rows":[["1","10"],["1","20"],["2","10"],["2","20"]]}"#
+        );
+        // SQLite 3.46.1 gives 5 for the first one and 3 for the second one.
+        assert_eq!(
+            examples(not_built),
+            [
+                "SELECT abs(-5)",
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1), (2), (3); \
+                 SELECT COUNT(*) FROM t"
+            ]
+        );
         for sql in examples(not_built) {
             assert!(query_json(&sql).starts_with(r#"{"ok":false"#), "{sql}");
         }
+        assert_eq!(
+            query_json(&examples(not_built)[1]),
+            concat!(
+                r#"{"ok":false,"error":"statement 3: the aggregate function COUNT is not "#,
+                r#"supported in a statement with a table"}"#
+            )
+        );
+    }
+
+    /// The examples of the project page are the examples of this page.
+    #[test]
+    fn page_examples_are_those_of_the_project_page() {
+        let site = include_str!("../../site/index.html");
+        let list = |html: &str| -> Vec<String> {
+            let (_, examples) = html.split_once("<h3>Examples that work</h3>").unwrap();
+            between(examples, "<li><button type=\"button\">", "</button>")
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(list(PAGE_HTML), list(site));
+        assert_eq!(list(site).len(), 14);
     }
 }

@@ -147,10 +147,11 @@ impl std::error::Error for Error {}
 #[derive(Default)]
 pub struct Database {
     tables: Vec<select::Table>,
+    limits: select::Limits,
 }
 
 impl Database {
-    /// A database with no tables.
+    /// A database with no tables and no limit.
     pub fn new() -> Self {
         Self::default()
     }
@@ -159,9 +160,57 @@ impl Database {
     /// Returns an error for each statement that it does not support.
     /// The supported statements are `CREATE TABLE`, `INSERT` and `SELECT`.
     /// `CREATE TABLE` and `INSERT` give an empty list of rows.
+    /// A `;` is an error. `execute_script` runs more than one statement.
     /// `README.md` lists the supported forms and expressions.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
-        select::execute(&mut self.tables, sql)
+        select::execute_one(&mut self.tables, &mut self.limits, sql)
+    }
+
+    /// Runs the statements of a script in order, with `;` between them, and returns the
+    /// result rows of the last statement. One `;` after the last statement is allowed.
+    ///
+    /// A text with no statement is an error, and so is an empty statement between two `;`.
+    /// The script stops at the first statement that is an error. The statements before it
+    /// are done: their tables and rows stay in the database.
+    /// The error text then starts with `statement <n>: `, and `<n>` counts from 1.
+    /// When the script has one statement, the error is the error of `execute`, with no such
+    /// start.
+    pub fn execute_script(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
+        select::execute_script(&mut self.tables, &mut self.limits, sql)
+    }
+
+    /// Sets the highest number of row combinations that the `SELECT`s of this database
+    /// read. A new database has no limit.
+    ///
+    /// A `SELECT` with `FROM` reads one row combination for each combination of one row of
+    /// each table of its `FROM`, also when a `WHERE` keeps few of them. A statement without
+    /// `FROM` reads none.
+    /// The database counts them from the time when it is new. The count adds up over the
+    /// statements of each `execute_script` call and over each `execute` call, and nothing
+    /// sets it back. A `SELECT` that takes the count above the limit is an error that names
+    /// the limit. It is an error before it reads the first row, and it adds nothing to the
+    /// count. A number of row combinations that does not fit 64 bits is above each limit.
+    /// A `SELECT` with a table that has no row reads no row combination, so it is never
+    /// this error.
+    ///
+    /// This is a limit of the engine for a caller that runs the SQL of a stranger. SQLite has
+    /// no such limit.
+    pub fn set_row_combination_limit(&mut self, limit: u64) {
+        self.limits.combination_limit = Some(limit);
+    }
+
+    /// Sets the highest number of rows in the result of one `SELECT` of this database.
+    /// A new database has no limit.
+    ///
+    /// A `SELECT` whose result has more rows is an error that names the limit. It stops at
+    /// the first row above the limit, so its memory does not grow with the row combinations
+    /// that it reads. The limit holds for each `SELECT` of a script, not only for the last
+    /// one.
+    ///
+    /// This is a limit of the engine for a caller that runs the SQL of a stranger. SQLite has
+    /// no such limit.
+    pub fn set_result_row_limit(&mut self, limit: usize) {
+        self.limits.result_row_limit = Some(limit);
     }
 }
 
@@ -179,10 +228,301 @@ mod tests {
         let mut db = Database::new();
         let rows = db.execute("SELECT 1 + 2 AS a, 4 / 0").unwrap();
         assert_eq!(rows, [[Value::Integer(3), Value::Null]]);
+        // Measured on SQLite 3.46.1: a new database gives "no such table: t".
         let error = db.execute("SELECT 1 FROM t").unwrap_err();
-        assert_eq!(error.to_string(), "unsupported syntax at Word(\"FROM\")");
+        assert_eq!(error.to_string(), "no such table: t");
         let rows = db.execute("SELECT CAST(7 AS REAL) / 2, AVG(1)").unwrap();
         assert_eq!(rows, [[Value::Real(3.5), Value::Real(1.0)]]);
+    }
+
+    /// The rows of a script as text, or `error: <text>`.
+    fn script(db: &mut Database, sql: &str) -> String {
+        match db.execute_script(sql) {
+            Ok(rows) => format!("{rows:?}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+
+    #[test]
+    fn script_runs_its_statements_in_order_and_gives_the_rows_of_the_last() {
+        let mut db = Database::new();
+        let rows = db
+            .execute_script(
+                "CREATE TABLE t(a INTEGER, b INTEGER);\n\
+                 INSERT INTO t VALUES(1, 10), (2, 20);\n\
+                 INSERT INTO t VALUES(3, 30);\n\
+                 SELECT a, b FROM t WHERE b > 10",
+            )
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                [Value::Integer(2), Value::Integer(20)],
+                [Value::Integer(3), Value::Integer(30)]
+            ]
+        );
+        // The rows of a statement that is not the last one are not in the answer.
+        assert_eq!(
+            script(&mut db, "SELECT a FROM t; SELECT 7"),
+            "[[Integer(7)]]"
+        );
+        // The last statement gives no rows.
+        assert_eq!(
+            script(&mut db, "SELECT 7; INSERT INTO t VALUES(4, 40)"),
+            "[]"
+        );
+        // One statement is a script too, and the tables stay in the database after a script.
+        assert_eq!(
+            script(&mut db, "SELECT b FROM t WHERE a = 4"),
+            "[[Integer(40)]]"
+        );
+    }
+
+    #[test]
+    fn script_allows_one_semicolon_after_the_last_statement() {
+        let mut db = Database::new();
+        for sql in [
+            "SELECT 1;",
+            "SELECT 1 ;\n",
+            " SELECT 2;SELECT 1; \t\r\n",
+            "SELECT 2\n;\nSELECT 1\n;",
+        ] {
+            assert_eq!(script(&mut db, sql), "[[Integer(1)]]", "{sql:?}");
+        }
+        // Two are an empty statement between two `;`.
+        assert_eq!(
+            script(&mut db, "SELECT 1;;"),
+            "error: statement 2: the statement is empty"
+        );
+    }
+
+    #[test]
+    fn script_with_no_statement_is_an_error() {
+        let mut db = Database::new();
+        for sql in ["", " ", "\n\t", ";", " ; ", ";;", " ;\n; "] {
+            assert_eq!(
+                script(&mut db, sql),
+                "error: the script has no statement",
+                "{sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_statement_between_two_semicolons_is_an_error() {
+        let mut db = Database::new();
+        for (sql, number) in [
+            ("SELECT 1;; SELECT 2", 2),
+            ("SELECT 1; ; SELECT 2;", 2),
+            ("SELECT 1;\n\n;SELECT 2", 2),
+            ("SELECT 1; SELECT 2;;", 3),
+            ("; SELECT 1", 1),
+            (";; SELECT 1", 1),
+        ] {
+            assert_eq!(
+                script(&mut db, sql),
+                format!("error: statement {number}: the statement is empty"),
+                "{sql:?}"
+            );
+        }
+        // The statements before the empty one ran.
+        assert_eq!(
+            script(&mut db, "CREATE TABLE e(a INTEGER);; SELECT 1"),
+            "error: statement 2: the statement is empty"
+        );
+        assert_eq!(script(&mut db, "SELECT a FROM e"), "[]");
+    }
+
+    #[test]
+    fn script_stops_at_the_first_error_and_names_the_statement() {
+        let mut db = Database::new();
+        assert_eq!(
+            script(
+                &mut db,
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); SELECT b FROM t; \
+                 INSERT INTO t VALUES(2); SELECT nosuch FROM t"
+            ),
+            "error: statement 3: no such column: b"
+        );
+        // The statements 1 and 2 ran, and the statement 4 did not.
+        assert_eq!(script(&mut db, "SELECT a FROM t"), "[[Integer(1)]]");
+        assert_eq!(
+            script(&mut db, "SELECT 1 FROM u; SELECT 2"),
+            "error: statement 1: no such table: u"
+        );
+        assert_eq!(
+            script(&mut db, "SELECT 1; SELECT 2 FROM u;"),
+            "error: statement 2: no such table: u"
+        );
+        // A byte number is the place in the whole script: the `?` is byte 12.
+        assert_eq!(
+            script(&mut db, "SELECT 1; S ?; SELECT 2"),
+            "error: statement 2: unsupported character at byte 12"
+        );
+        // An error of a later statement does not come before its turn.
+        assert_eq!(
+            script(&mut db, "SELECT x; SELECT 'a'; ;"),
+            "error: statement 1: unsupported syntax at Word(\"x\")"
+        );
+        // A script with one statement has the error of `execute`.
+        for sql in ["SELECT 1 FROM u", "SELECT 1 FROM u;", "SELECT 1 +", "1"] {
+            let one = sql.trim_end_matches(';');
+            assert_eq!(
+                script(&mut db, sql),
+                format!("error: {}", db.execute(one).unwrap_err()),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            script(&mut db, "SELECT 1 FROM u;"),
+            "error: no such table: u"
+        );
+    }
+
+    #[test]
+    fn execute_runs_one_statement_and_a_semicolon_is_an_error() {
+        let mut db = Database::new();
+        // The texts of before `execute_script`: `execute` does not change.
+        for sql in ["SELECT 1;", "SELECT 1; SELECT 2", ";"] {
+            let at = sql.find(';').unwrap();
+            assert_eq!(
+                db.execute(sql).unwrap_err().to_string(),
+                format!("unsupported character at byte {at}"),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            db.execute("").unwrap_err().to_string(),
+            db.execute(" ").unwrap_err().to_string()
+        );
+        assert_eq!(db.execute("SELECT 1").unwrap(), [[Value::Integer(1)]]);
+    }
+
+    /// A database with a table `d` of 10 rows.
+    fn ten_rows() -> Database {
+        let mut db = Database::new();
+        db.execute_script(
+            "CREATE TABLE d(a INTEGER); \
+             INSERT INTO d VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn new_database_has_no_limit() {
+        // 100,000 row combinations, and a result of 10,000 rows.
+        let mut db = ten_rows();
+        let rows = db.execute("SELECT 1 FROM d, d, d, d, d WHERE 0").unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(
+            db.execute("SELECT 1 FROM d, d, d, d").unwrap().len(),
+            10_000
+        );
+    }
+
+    #[test]
+    fn row_combination_limit_adds_up_over_the_statements_of_a_script() {
+        let too_many = |reads: u32, before: u32| {
+            format!(
+                "too many row combinations: this SELECT reads {reads}, the statements before \
+                 it read {before}, and the limit is 1500"
+            )
+        };
+        let mut db = ten_rows();
+        db.set_row_combination_limit(1500);
+        // Each SELECT reads 1,000 row combinations. One is below the limit, and two in one
+        // script are above it.
+        let select = "SELECT 1 FROM d, d, d WHERE 0";
+        assert_eq!(
+            script(&mut db, &format!("{select}; SELECT 5")),
+            "[[Integer(5)]]"
+        );
+        let mut db = ten_rows();
+        db.set_row_combination_limit(1500);
+        assert_eq!(
+            script(&mut db, &format!("{select}; {select}; SELECT 5")),
+            format!("error: statement 2: {}", too_many(1000, 1000))
+        );
+        // The count adds up over the calls of `execute_script` too: nothing sets it back.
+        assert_eq!(
+            script(&mut db, "SELECT 1 FROM d, d; SELECT 1 FROM d, d, d"),
+            format!("error: statement 2: {}", too_many(1000, 1100))
+        );
+        // A SELECT that fits the rest still runs: 1,100 and 4 times 100 are exactly the limit.
+        let hundred = "SELECT 1 FROM d, d WHERE 0";
+        assert_eq!(
+            script(
+                &mut db,
+                &format!("{hundred}; {hundred}; {hundred}; {hundred}; SELECT 9")
+            ),
+            "[[Integer(9)]]"
+        );
+        assert_eq!(
+            script(&mut db, "SELECT a FROM d"),
+            format!("error: {}", too_many(10, 1500))
+        );
+    }
+
+    #[test]
+    fn row_combination_limit_adds_up_over_the_calls_of_execute() {
+        let mut db = ten_rows();
+        db.set_row_combination_limit(250);
+        // 100 and 100, and the third 100 is above 250.
+        for _ in 0..2 {
+            assert_eq!(db.execute("SELECT 1 FROM d, d").unwrap().len(), 100);
+        }
+        assert_eq!(
+            db.execute("SELECT 1 FROM d, d").unwrap_err().to_string(),
+            "too many row combinations: this SELECT reads 100, the statements before it read \
+             200, and the limit is 250"
+        );
+        // The SELECT that is an error read nothing, so 50 more still fit.
+        for _ in 0..5 {
+            assert_eq!(db.execute("SELECT a FROM d").unwrap().len(), 10);
+        }
+        assert_eq!(
+            db.execute("SELECT a FROM d").unwrap_err().to_string(),
+            "too many row combinations: this SELECT reads 10, the statements before it read \
+             250, and the limit is 250"
+        );
+        // A statement that reads no table still works, and so does a new database.
+        assert_eq!(db.execute("SELECT 1").unwrap(), [[Value::Integer(1)]]);
+        assert_eq!(db.execute("INSERT INTO d VALUES(10)").unwrap().len(), 0);
+        assert_eq!(ten_rows().execute("SELECT a FROM d").unwrap().len(), 10);
+    }
+
+    #[test]
+    fn select_above_the_row_combination_limit_stops_before_it_reads() {
+        let mut db = ten_rows();
+        db.set_row_combination_limit(100_000);
+        // 10 to the power 30 row combinations. A SELECT that reads them does not end.
+        let from = vec!["d"; 30].join(", ");
+        let error = db.execute(&format!("SELECT 1 FROM {from}")).unwrap_err();
+        assert!(
+            error.to_string().starts_with("too many row combinations: "),
+            "{error}"
+        );
+        assert!(
+            error.to_string().ends_with("the limit is 100000"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn result_row_limit_is_an_error_that_names_the_limit() {
+        let mut db = ten_rows();
+        db.set_result_row_limit(10);
+        assert_eq!(db.execute("SELECT a FROM d").unwrap().len(), 10);
+        assert_eq!(
+            db.execute("SELECT 1 FROM d, d").unwrap_err().to_string(),
+            "the result has more than 10 rows"
+        );
+        // The limit holds for each SELECT of a script.
+        assert_eq!(
+            script(&mut db, "SELECT 1 FROM d, d; SELECT 1"),
+            "error: statement 1: the result has more than 10 rows"
+        );
     }
 
     #[test]

@@ -1,0 +1,276 @@
+//! Computes the value of an expression tree for one row.
+//!
+//! `None` is the SQL NULL.
+//! Each function argument and each part of a `CASE` is computed, so an error in one of them
+//! is an error for the statement. SQLite does not compute each of them.
+//! The module `rules` checks a tree before its first value is computed.
+//! The comment of each parse function of `Parser` names the section of
+//! `docs/sqlite-measurements.md` with the measurements of the values of its expression.
+
+use super::tree::{After, Expr, Function, Id, Start, Tree};
+use super::value::{Deferred, Num, apply, compare, equal, overflow};
+use crate::Error;
+use crate::lexer::Token;
+
+/// The state of the computation of the expressions of one statement.
+pub(super) struct Compute<'t, 'a> {
+    tree: &'t Tree<'a>,
+    /// The row that the columns have their values from: the rows of the tables of the
+    /// `FROM`, one after the other. It is empty when the statement has no `FROM`.
+    pub(super) row: Vec<Option<i64>>,
+    /// The errors of arithmetic that no result needed so far.
+    pub(super) deferred: Deferred,
+    /// The operators above the left operands that are in work, for each `value` that runs.
+    chain: Vec<&'t After<'a>>,
+}
+
+impl<'t, 'a> Compute<'t, 'a> {
+    pub(super) fn new(tree: &'t Tree<'a>) -> Self {
+        Compute {
+            tree,
+            row: Vec::new(),
+            deferred: Deferred::default(),
+            chain: Vec::new(),
+        }
+    }
+
+    /// The value of the expression `id` for the row, when a result needs it.
+    /// A value that the engine does not compute is an error. `Deferred::computed` has the rule.
+    pub(super) fn needed(&mut self, id: Id) -> Result<Option<Num>, Error> {
+        self.deferred.forget(0);
+        let value = self.value(id);
+        match self.deferred.first() {
+            Some(error) => Err(error),
+            None => Ok(value),
+        }
+    }
+
+    /// The value of the expression `id` for the row. An error of arithmetic is kept in
+    /// `deferred`, and the value is then NULL.
+    /// The left operands of a chain of operators are computed in a loop, from the first one.
+    pub(super) fn value(&mut self, id: Id) -> Option<Num> {
+        // Each error of this expression is after this mark.
+        let start = self.deferred.mark();
+        let base = self.chain.len();
+        let tree = self.tree;
+        let mut expr = tree.get(id);
+        let mut value = loop {
+            match expr {
+                Expr::After { left, rest } => {
+                    self.chain.push(rest);
+                    expr = tree.get(*left);
+                }
+                Expr::Start(first) => break self.start(first),
+            }
+        };
+        while self.chain.len() > base {
+            let Some(rest) = self.chain.pop() else {
+                break;
+            };
+            value = self.after(rest, value, start);
+        }
+        value
+    }
+
+    /// The value of an expression that does not start with an operand.
+    fn start(&mut self, start: &Start<'_>) -> Option<Num> {
+        match start {
+            Start::Integer(integer) => Some(Num::Int(*integer)),
+            Start::Null => None,
+            Start::Column { index, .. } => match self.row.get(*index) {
+                Some(value) => value.map(Num::Int),
+                None => {
+                    let error = Error(format!("the row has no column {index}"));
+                    self.deferred.computed(Err(error))
+                }
+            },
+            Start::Plus(operand) => self.value(*operand),
+            // A real value stays real.
+            // Measurements: `docs/sqlite-measurements.md`, section `Parser::unary`.
+            Start::Minus(operand) => match self.value(*operand) {
+                Some(Num::Int(v)) => {
+                    let negated = v.checked_neg().map(|v| Some(Num::Int(v)));
+                    self.deferred.computed(negated.ok_or_else(overflow))
+                }
+                Some(Num::Real(v)) => Some(Num::Real(-v)),
+                None => None,
+            },
+            Start::Not(operand) => not(self.value(*operand)),
+            // The number of rows. Without FROM, an aggregate function sees one row.
+            Start::CountStar { .. } => Some(Num::Int(1)),
+            Start::Call {
+                name,
+                function,
+                args,
+            } => {
+                let args: Vec<_> = args.iter().map(|arg| self.value(*arg)).collect();
+                self.deferred.computed(call(name, *function, &args))
+            }
+            // `Num::integer` has the rule for a cast of a real number to INTEGER.
+            Start::Cast { operand, to_real } => self.value(*operand).map(|value| {
+                if *to_real {
+                    Num::Real(value.real())
+                } else {
+                    Num::Int(value.integer())
+                }
+            }),
+            Start::Case {
+                base,
+                whens,
+                otherwise,
+            } => {
+                let base = (*base).map(|base| self.value(base));
+                // The THEN of the first WHEN that matched.
+                let mut found = None;
+                for (when, then) in whens {
+                    let when = self.value(*when);
+                    let then = self.value(*then);
+                    let matched = match (base, when) {
+                        (None, when) => when.is_some_and(Num::truth),
+                        (Some(Some(base)), Some(when)) => equal(base, when),
+                        (Some(_), _) => false,
+                    };
+                    if matched && found.is_none() {
+                        found = Some(then);
+                    }
+                }
+                let otherwise = (*otherwise).and_then(|otherwise| self.value(otherwise));
+                found.unwrap_or(otherwise)
+            }
+            // `rules::check` gives this error before a value is computed.
+            Start::Broken { error, .. } => self.deferred.computed(Err(Error(error.clone()))),
+        }
+    }
+
+    /// The value of an operator after its left operand, which has the value `left`.
+    /// `start` is the mark of `deferred` before the left operand.
+    fn after(&mut self, rest: &After<'_>, left: Option<Num>, start: usize) -> Option<Num> {
+        match rest {
+            After::Arithmetic(op, right) => {
+                let right = self.value(*right);
+                self.deferred.computed(apply(*op, left, right))
+            }
+            After::Comparison(op, right) => {
+                let right = self.value(*right);
+                self.deferred.computed(compare(*op, left, right))
+            }
+            // The three-valued logic. The right operand is computed in each case.
+            After::And(right) => {
+                let right = self.value(*right);
+                truth_value(and(left.map(Num::truth), right.map(Num::truth)))
+            }
+            After::Or(right) => {
+                let right = self.value(*right);
+                match (left.map(Num::truth), right.map(Num::truth)) {
+                    (Some(true), _) | (_, Some(true)) => Some(Num::Int(1)),
+                    (Some(false), Some(false)) => Some(Num::Int(0)),
+                    _ => None,
+                }
+            }
+            // `IS NULL` and `IS NOT NULL` give 1 or 0, and never NULL.
+            After::IsNull { not } => Some(Num::Int(i64::from(left.is_none() != *not))),
+            // `x >= low AND x <= high`, with the three-valued `AND`.
+            After::Between { low, high } => {
+                let low = self.value(*low);
+                let high = self.value(*high);
+                let above_low = compare(Token::GreaterEqual, left, low);
+                let above_low = self.deferred.computed(above_low);
+                let below_high = compare(Token::LessEqual, left, high);
+                let below_high = self.deferred.computed(below_high);
+                truth_value(and(above_low.map(Num::truth), below_high.map(Num::truth)))
+            }
+            After::In { list } => self.in_list(left, list),
+            // An empty list does not need its left operand, so the errors of it are removed.
+            After::EmptyIn { not } => {
+                self.deferred.forget(start);
+                Some(Num::Int(i64::from(*not)))
+            }
+            After::Not => not(left),
+        }
+    }
+
+    /// The value of `x IN ( list )` for a list with one element or more: the matrix of
+    /// section 8 of https://www.sqlite.org/lang_expr.html.
+    /// An element that is equal removes the errors of the elements.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::in_list`.
+    fn in_list(&mut self, x: Option<Num>, list: &[Id]) -> Option<Num> {
+        // The mark of `deferred` before the list.
+        let before_list = self.deferred.mark();
+        let mut found = false;
+        let mut has_null = false;
+        for element in list {
+            let before = self.deferred.mark();
+            let element = self.value(*element);
+            // An element with an error has no value: it is not equal and it is not a NULL.
+            if self.deferred.mark() == before {
+                match (x, element) {
+                    (Some(left), Some(right)) => found |= equal(left, right),
+                    (_, None) => has_null = true,
+                    (None, Some(_)) => {}
+                }
+            }
+        }
+        if found {
+            self.deferred.forget(before_list);
+        }
+        let inside = if x.is_none() {
+            None
+        } else if found {
+            Some(true)
+        } else if has_null {
+            None
+        } else {
+            Some(false)
+        };
+        truth_value(inside)
+    }
+}
+
+/// The three-valued `AND` of two truth values. `None` is NULL.
+fn and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// A truth value as the integer 1 or 0, or NULL.
+fn truth_value(truth: Option<bool>) -> Option<Num> {
+    truth.map(|truth| Num::Int(i64::from(truth)))
+}
+
+/// `NOT NULL` is NULL, `NOT 0` is 1, and `NOT` of each other value is 0.
+fn not(value: Option<Num>) -> Option<Num> {
+    value.map(|value| Num::Int(i64::from(!value.truth())))
+}
+
+/// The value of a function call. `name` is the name as written.
+/// An aggregate function sees one value: the rule of a `SELECT` without `FROM`.
+/// `rules::check` gives the error for each other number of arguments before this runs.
+/// Measurements: `docs/sqlite-measurements.md`, section `Parser::call`.
+fn call(name: &str, function: Function, args: &[Option<Num>]) -> Result<Option<Num>, Error> {
+    Ok(match (function, args) {
+        // The first argument that is not NULL, or NULL.
+        (Function::Coalesce, [_, _, ..]) => args.iter().find_map(|arg| *arg),
+        // NULL if the arguments are the same, else the first argument.
+        // If `a` is NULL, the two branches give the same result.
+        // If only `b` is NULL, the arguments are different.
+        (Function::Nullif, [a, b]) => match (a, b) {
+            (Some(x), Some(y)) if equal(*x, *y) => None,
+            _ => *a,
+        },
+        // The number of values that are not NULL.
+        (Function::Count, [arg]) => Some(Num::Int(i64::from(arg.is_some()))),
+        // The minimum, the maximum and the sum of one value are that value.
+        // Each one is NULL when there is no value that is not NULL.
+        (Function::Min | Function::Max | Function::Sum, [arg]) => *arg,
+        // The average of one value is that value as a real number.
+        (Function::Avg, [arg]) => arg.map(|value| Num::Real(value.real())),
+        _ => {
+            return Err(Error(format!(
+                "wrong number of arguments to function {name}"
+            )));
+        }
+    })
+}

@@ -5,13 +5,13 @@
 //! `docs/sqlite-measurements.md` has the measured behaviour of SQLite 3.46.1, and its section
 //! `mod tables` has the tables of the measurements.
 //!
-//! The parser of the parent module computes a value while it reads the tokens, and it builds
-//! no tree. So a `SELECT` with `FROM` reads the tokens of an expression one time for each row.
-//! ponytail: the cost is rows times tokens. A tree that is built one time is faster.
+//! The parser of the parent module reads the tokens of a statement one time and gives a tree
+//! for each expression. A `SELECT` with `FROM` computes the trees of its items and of its
+//! `WHERE` for each row combination, with the module `compute`.
 
 use std::collections::HashSet;
 
-use super::{Limits, MAX_COLUMNS, Node, Num, Parser, is_keyword};
+use super::{Compute, Id, Limits, MAX_COLUMNS, Num, Parser, Start, is_keyword};
 use crate::lexer::Token;
 use crate::{Error, Value};
 
@@ -30,16 +30,16 @@ pub(super) struct Source<'a> {
     /// there is no alias.
     name: &'a str,
     columns: &'a [String],
-    /// The index of the first column of this table in the row of the parser.
+    /// The index of the first column of this table in the row of all tables.
     first: usize,
 }
 
 /// One item of the result columns of a `SELECT` with `FROM`.
 enum Item {
-    /// `*` or `<table>.*`: the indexes of the columns in the row of the parser.
+    /// `*` or `<table>.*`: the indexes of the columns in the row of all tables.
     Columns(Vec<usize>),
-    /// An expression, and the index of its first token.
-    Expr(usize),
+    /// An expression: its place in the tree of the parser.
+    Expr(Id),
 }
 
 /// The index of the `FROM` of a `SELECT`: the first one that is not inside parentheses.
@@ -158,26 +158,26 @@ impl<'a> Parser<'a> {
     /// and `false` give a value in SQLite. Here they are names that match no column.
     /// In SQLite's expression tree a column has height 1, and height 2 with its table in front.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::column`.
-    pub(super) fn column(&mut self, name: &'a str) -> Result<Node, Error> {
+    pub(super) fn column(&mut self, name: &'a str) -> Id {
         if is_keyword(name) {
-            return Err(self.unexpected());
+            return self.stop_unexpected(Vec::new());
         }
         self.pos += 1;
         let (table, column) = if self.peek() == Some(Token::Dot) {
             self.pos += 1;
-            (Some(name), self.name()?)
+            match self.name() {
+                Ok(column) => (Some(name), column),
+                Err(error) => return self.stop(Vec::new(), error),
+            }
         } else {
             (None, name)
         };
-        self.names += 1;
-        let index = resolve(&self.sources, table, column)?;
-        let Some(value) = self.row.get(index) else {
-            return Err(Error(format!("the row has no column {index}")));
-        };
-        let value = value.map(Num::Int);
-        match table {
-            None => Ok(Node::leaf(value)),
-            Some(_) => Node::above(value, 1),
+        match resolve(&self.sources, table, column) {
+            Ok(index) => self.start(Start::Column {
+                index,
+                with_table: table.is_some(),
+            }),
+            Err(error) => self.stop(Vec::new(), error),
         }
     }
 
@@ -223,7 +223,7 @@ impl<'a> Parser<'a> {
 
     /// `<item> {, <item>}`, where an item is `*`, `<table> . *` or `<expr> [[AS] <alias>]`.
     /// The items end at the token with the index `end`, which is the `FROM`.
-    /// This reads each expression one time, with a row of NULLs. It finds each error that
+    /// This reads each expression one time and checks its tree. It finds each error that
     /// does not depend on the values of a row: the syntax, the names and the heights.
     /// A `*` has no alias and is no operand. `MAX_COLUMNS` counts the columns of a `*`.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::items`.
@@ -246,9 +246,8 @@ impl<'a> Parser<'a> {
                 width += columns.len();
                 items.push(Item::Columns(columns));
             } else {
-                items.push(Item::Expr(self.pos));
+                items.push(Item::Expr(self.checked(true)?));
                 width += 1;
-                self.expr()?;
                 // The alias has no effect on the result.
                 let has_as = self.keyword("AS");
                 match self.peek() {
@@ -269,19 +268,6 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         }
         Ok(items)
-    }
-
-    /// The value of the expression that starts at the token `at`, for the row of the parser.
-    /// A value that the engine does not compute is an error. `Parser::computed` has the rule.
-    fn value_at(&mut self, at: usize) -> Result<Option<Num>, Error> {
-        self.pos = at;
-        self.deferred.clear();
-        let node = self.expr()?;
-        if self.deferred.is_empty() {
-            Ok(node.value)
-        } else {
-            Err(self.deferred.remove(0))
-        }
     }
 }
 
@@ -352,11 +338,12 @@ pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<
 /// Each other form of https://www.sqlite.org/lang_insert.html is an error here, also where
 /// SQLite adds a row. A value is an integer or NULL, and a real value is an error.
 /// Each list has one value for each column. When one row is an error, no row is added.
-/// `Parser::call` has the rule for an aggregate function in a value.
+/// An aggregate function in a value is an error: `Rules::aggregate` has the rule.
 /// Measurements: `docs/sqlite-measurements.md`, section `insert`.
 pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
-    parser.no_aggregates = true;
+    // The first error of arithmetic of the statement. `Deferred::computed` has the rule.
+    let mut deferred = None;
     if !(parser.keyword("INSERT") && parser.keyword("INTO")) {
         return Err(parser.unexpected());
     }
@@ -378,7 +365,13 @@ pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(),
         parser.pos += 1;
         let mut row = Vec::new();
         loop {
-            row.push(match parser.expr()?.value {
+            // A value has no column in it, so it is computed with no row, before the parser
+            // reads the next value. So a real value is an error before each later error.
+            let id = parser.checked(true)?;
+            let mut compute = Compute::new(&parser.tree);
+            let value = compute.value(id);
+            deferred = deferred.or(compute.deferred.first());
+            row.push(match value {
                 None => None,
                 Some(Num::Int(integer)) => Some(integer),
                 Some(Num::Real(_)) => {
@@ -411,8 +404,8 @@ pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(),
     if parser.pos < parser.tokens.len() {
         return Err(parser.unexpected());
     }
-    // A value that the engine did not compute. `Parser::computed` has the rule.
-    if let Some(error) = parser.deferred.into_iter().next() {
+    // A value that the engine did not compute.
+    if let Some(error) = deferred {
         return Err(error);
     }
     // Each row of the statement is right, so the statement adds all of them.
@@ -434,7 +427,6 @@ pub(super) fn select_from<'a>(
 ) -> Result<Vec<Vec<Value>>, Error> {
     let end = tokens.len();
     let mut parser = Parser::new(tokens);
-    parser.no_aggregates = true;
     if !parser.keyword("SELECT") {
         return Err(parser.unexpected());
     }
@@ -450,18 +442,21 @@ pub(super) fn select_from<'a>(
         None
     };
 
-    // The errors that do not depend on a row, so that a table with no row has them too.
-    let width: usize = picked.iter().map(|table| table.columns.len()).sum();
-    parser.row = vec![None; width];
+    // The trees of the items and of the `WHERE`. Each error that does not depend on a row
+    // is an error here, so a table with no row has them too.
     parser.pos = items_at;
     let items = parser.items(from_at)?;
-    if let Some(at) = where_at {
-        parser.pos = at;
-        parser.expr()?;
-        if parser.pos < end {
-            return Err(parser.unexpected());
+    let filter = match where_at {
+        Some(at) => {
+            parser.pos = at;
+            let filter = parser.checked(true)?;
+            if parser.pos < end {
+                return Err(parser.unexpected());
+            }
+            Some(filter)
         }
-    }
+        None => None,
+    };
 
     // A table with no row makes the product 0, also when the product of the other tables
     // does not fit the type. That SELECT reads no row combination, so no limit stops it.
@@ -477,13 +472,14 @@ pub(super) fn select_from<'a>(
     let mut seen = HashSet::new();
     // The index of the current row of each table. The last table changes fastest.
     let mut at = vec![0; picked.len()];
+    let mut compute = Compute::new(&parser.tree);
     loop {
-        parser.row.clear();
+        compute.row.clear();
         for (table, index) in picked.iter().zip(&at) {
-            parser.row.extend_from_slice(&table.rows[*index]);
+            compute.row.extend_from_slice(&table.rows[*index]);
         }
-        let keep = match where_at {
-            Some(where_at) => parser.value_at(where_at)?.is_some_and(Num::truth),
+        let keep = match filter {
+            Some(filter) => compute.needed(filter)?.is_some_and(Num::truth),
             None => true,
         };
         if keep {
@@ -491,9 +487,13 @@ pub(super) fn select_from<'a>(
             for item in &items {
                 match item {
                     Item::Columns(columns) => {
-                        row.extend(columns.iter().map(|index| parser.row[*index].map(Num::Int)));
+                        row.extend(
+                            columns
+                                .iter()
+                                .map(|index| compute.row[*index].map(Num::Int)),
+                        );
                     }
-                    Item::Expr(start) => row.push(parser.value_at(*start)?),
+                    Item::Expr(id) => row.push(compute.needed(*id)?),
                 }
             }
             if !distinct || seen.insert(row.iter().copied().map(key).collect::<Vec<_>>()) {

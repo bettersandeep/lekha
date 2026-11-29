@@ -883,6 +883,108 @@ fn result_row_limit_stops_a_select_at_the_first_row_above_it() {
     );
 }
 
+// Ticket #103. A statement with two errors gives the one that the engine of before the
+// expression tree gave. A name that is no column is an error before an error of arithmetic,
+// also when the name is after it, and so is an error of the syntax.
+#[test]
+fn statement_with_two_errors_gives_the_same_one() {
+    let overflow = "9223372036854775807 + 1";
+    let aggregate =
+        "error: the aggregate function MAX is not supported in a statement with a table";
+    let no_column = "error: no such column: nosuch";
+    let real = "error: a real value in an INSERT is not supported";
+    let mut tables = tables();
+    for (sql, want) in [
+        (
+            format!("SELECT {overflow} FROM t"),
+            "error: integer overflow",
+        ),
+        (format!("SELECT {overflow} FROM emp"), ""),
+        (format!("SELECT nosuch, {overflow} FROM t"), no_column),
+        (format!("SELECT {overflow}, nosuch FROM t"), no_column),
+        (format!("SELECT {overflow} + nosuch FROM t"), no_column),
+        (format!("SELECT {overflow} FROM t WHERE nosuch"), no_column),
+        (
+            format!("SELECT {overflow} FROM emp WHERE nosuch"),
+            no_column,
+        ),
+        (
+            format!("SELECT a FROM t WHERE {overflow} = nosuch"),
+            no_column,
+        ),
+        (
+            format!("SELECT {overflow} + FROM t"),
+            "error: unsupported syntax at Word(\"FROM\")",
+        ),
+        (
+            format!("SELECT {overflow} FROM t junk junk"),
+            "error: unsupported syntax at Word(\"junk\")",
+        ),
+        (
+            format!("SELECT {overflow} FROM t WHERE 1 2"),
+            "error: unsupported syntax at Integer(2)",
+        ),
+        (
+            format!("SELECT a FROM t WHERE {overflow} +"),
+            "error: unexpected end of the statement",
+        ),
+        (format!("SELECT {overflow}, MAX(a) FROM t"), aggregate),
+        // The tables of the `FROM` are read before the items, and the items before the `WHERE`.
+        (
+            "SELECT + FROM nosuch".to_string(),
+            "error: no such table: nosuch",
+        ),
+        ("SELECT nosuch FROM t WHERE MAX(a)".to_string(), no_column),
+        ("SELECT MAX(a) FROM t WHERE nosuch".to_string(), aggregate),
+        // An aggregate function is an error at its name, before its arguments.
+        ("SELECT MAX(+) FROM t".to_string(), aggregate),
+        ("SELECT MAX(nosuch) FROM t".to_string(), aggregate),
+        ("SELECT nosuch + MAX(a) FROM t".to_string(), no_column),
+        // An INSERT computes each value before it reads the next one.
+        (
+            format!("INSERT INTO t VALUES({overflow}, 1 2)"),
+            "error: unsupported syntax at Integer(2)",
+        ),
+        (
+            format!("INSERT INTO t VALUES({overflow}, a)"),
+            "error: unsupported syntax at Word(\"a\")",
+        ),
+        (
+            format!("INSERT INTO t VALUES({overflow}, 2), (1)"),
+            "error: table t has 2 columns but 1 values were supplied",
+        ),
+        (
+            format!("INSERT INTO t VALUES({overflow}, CAST(1 AS REAL))"),
+            real,
+        ),
+        (
+            format!("INSERT INTO t VALUES({overflow}, 2)"),
+            "error: integer overflow",
+        ),
+        ("INSERT INTO t VALUES(CAST(1 AS REAL), +)".to_string(), real),
+        (
+            "INSERT INTO t VALUES(CAST(1 AS REAL), MAX(1))".to_string(),
+            real,
+        ),
+        (
+            "INSERT INTO t VALUES(MAX(1), CAST(1 AS REAL))".to_string(),
+            aggregate,
+        ),
+        (
+            "INSERT INTO t VALUES(1, 2, 3), (+)".to_string(),
+            "error: table t has 2 columns but 3 values were supplied",
+        ),
+        (
+            "INSERT INTO nosuch VALUES(+)".to_string(),
+            "error: no such table: nosuch",
+        ),
+    ] {
+        assert_eq!(run(&mut tables, &sql), want, "{sql}");
+    }
+    // No statement of the list added a row.
+    assert_eq!(run(&mut tables, "SELECT * FROM t"), "1,2 | 3,NULL");
+}
+
 #[test]
 fn records_of_the_select_test_file() {
     // The tables of `tests/slt/random/select/slt_good_0.test` and its records at the

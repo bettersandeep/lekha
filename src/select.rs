@@ -1,8 +1,8 @@
-//! Parses and evaluates expressions, and `SELECT` without `FROM`.
+//! Parses expressions, and runs statements and `SELECT` without `FROM`.
 //! The module `tables` has `CREATE TABLE`, `INSERT` and `SELECT` with `FROM`.
 //!
-//! The parser computes each value while it reads the tokens.
-//! `None` is the SQL NULL.
+//! The parser reads the tokens of a statement one time and gives a tree: the module `tree`.
+//! It computes no value. The module `rules` checks a tree, and `compute` computes its value.
 //! Each function argument and each part of a `CASE` is computed, so an error in one of them
 //! is an error for the statement. SQLite does not compute each of them.
 //! A `CAST` is not a function call. Its supported target types are `INTEGER` and `REAL`.
@@ -12,15 +12,20 @@
 use crate::lexer::{Token, is_blank, lex, lex_from};
 use crate::{Error, Value};
 
+mod compute;
 mod keywords;
+mod rules;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod tree;
 mod value;
 
+use compute::Compute;
 use keywords::is_keyword;
 pub use tables::Table;
-use value::{Node, Num, apply, compare, equal, overflow};
+use tree::{After, Expr, Function, Id, Start, Tree};
+use value::Num;
 
 /// ponytail: a fixed limit on nested parentheses and unary operators.
 /// Deeper input is an error and not a stack overflow.
@@ -46,7 +51,7 @@ const MAX_FUNCTION_ARGS: usize = 1000;
 /// The highest height of an expression tree.
 /// https://www.sqlite.org/limits.html: "The SQLITE_MAX_EXPR_DEPTH parameter determines the
 /// maximum expression tree depth" and "The current implementation has a default value of 1000."
-/// `Node` has the rules for the height.
+/// `Shape` in the module `rules` has the rules for the height.
 const MAX_EXPR_HEIGHT: usize = 1000;
 
 struct Parser<'a> {
@@ -54,26 +59,11 @@ struct Parser<'a> {
     pos: usize,
     /// The number of `unary` calls that are in progress. A `NOT` is one of them.
     depth: usize,
-    /// True while the parser reads the argument of an aggregate function.
-    in_aggregate: bool,
-    /// The number of aggregate function calls that the parser read.
-    /// `in_list` reads it to know if a list element has an aggregate function in it.
-    aggregates: usize,
-    /// The errors of arithmetic that no result needed so far, in the order of the statement.
-    /// `computed` has the rule. `select` returns the first one that is left at the end.
-    deferred: Vec<Error>,
-    /// True when an aggregate function is an error: in the `VALUES` of an `INSERT`, and in
-    /// a `SELECT` with `FROM`. `call` has the reason.
-    no_aggregates: bool,
+    /// The expressions that the parser read.
+    tree: Tree<'a>,
     /// The tables of the `FROM`. It is empty when the statement has no `FROM`, and a name
     /// is then no column.
     sources: Vec<tables::Source<'a>>,
-    /// The row that the columns have their values from: the rows of the tables of
-    /// `sources`, one after the other.
-    row: Vec<Option<i64>>,
-    /// The number of column names that the parser read.
-    /// `in_list` reads it to know if a list element has a column in it.
-    names: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -82,27 +72,9 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             depth: 0,
-            in_aggregate: false,
-            aggregates: 0,
-            deferred: Vec::new(),
-            no_aggregates: false,
+            tree: Tree::default(),
             sources: Vec::new(),
-            row: Vec::new(),
-            names: 0,
         }
-    }
-
-    /// The value of arithmetic. An error is kept in `deferred`, and the value is then NULL.
-    /// Each such error is a value that this engine does not compute and SQLite does: a real
-    /// number after an integer overflow, or an infinity. The statement is an error when a
-    /// result needs that value. Only `in_list` removes such an error.
-    /// The NULL is a placeholder: a statement with an error that is left returns no value.
-    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::computed`.
-    fn computed(&mut self, result: Result<Option<Num>, Error>) -> Option<Num> {
-        result.unwrap_or_else(|error| {
-            self.deferred.push(error);
-            None
-        })
     }
 
     fn peek(&self) -> Option<Token<'a>> {
@@ -131,52 +103,71 @@ impl<'a> Parser<'a> {
         found
     }
 
+    /// Adds an expression that does not start with an operand to the tree.
+    fn start(&mut self, start: Start<'a>) -> Id {
+        self.tree.add(Expr::Start(start))
+    }
+
+    /// Adds an operator after its left operand `left` to the tree.
+    fn after(&mut self, left: Id, rest: After<'a>) -> Id {
+        self.tree.add(Expr::After { left, rest })
+    }
+
+    /// Stops the parser with the error `error`, and gives the place as an expression.
+    /// `parts` are the expressions that the parse function read and that are in no other
+    /// expression. The parser is then at the end of the tokens, so each parse function that
+    /// is in progress reads no token more and returns.
+    fn stop(&mut self, parts: Vec<Id>, error: Error) -> Id {
+        self.pos = self.tokens.len();
+        self.start(Start::Broken {
+            parts,
+            error: error.0,
+        })
+    }
+
+    /// Stops the parser at a token that the grammar does not permit here. `stop` has `parts`.
+    fn stop_unexpected(&mut self, parts: Vec<Id>) -> Id {
+        let error = self.unexpected();
+        self.stop(parts, error)
+    }
+
+    /// Reads one expression and checks the rules of the module `rules` on its tree.
+    /// The error is the first one of the expression in the order of the tokens.
+    /// `no_aggregates` is true when an aggregate function is an error: `rules::check` has it.
+    fn checked(&mut self, no_aggregates: bool) -> Result<Id, Error> {
+        let id = self.expr();
+        rules::check(&self.tree, id, no_aggregates)?;
+        Ok(id)
+    }
+
     /// `and {OR and}`
     /// The precedence of the operators is the table in section 2 of
     /// https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
     /// The three-valued logic is from https://www.sqlite.org/nulls.html. A value is true when
     /// it is not 0 and not NULL. The right operand is computed in each case.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::expr`.
-    fn expr(&mut self) -> Result<Node, Error> {
-        let mut left = self.and()?;
+    fn expr(&mut self) -> Id {
+        let mut left = self.and();
         while self.keyword("OR") {
-            let right = self.and()?;
-            let value = match (left.value.map(Num::truth), right.value.map(Num::truth)) {
-                (Some(true), _) | (_, Some(true)) => Some(Num::Int(1)),
-                (Some(false), Some(false)) => Some(Num::Int(0)),
-                _ => None,
-            };
-            left = Node::above(value, left.height.max(right.height))?;
+            let right = self.and();
+            left = self.after(left, After::Or(right));
         }
-        Ok(left)
+        left
     }
 
     /// `equality {AND equality}`
     /// There is no level for `NOT` between this one and `equality`.
     /// A `NOT` is read in `unary`, and the comment there says why.
     /// An `AND` with the integer literal 0 as an operand is the literal 0 for SQLite's parser,
-    /// with height 1.
-    /// Measurements: `docs/sqlite-measurements.md`, sections `Parser::and` and `Node`.
-    fn and(&mut self) -> Result<Node, Error> {
-        let mut left = self.equality()?;
+    /// with height 1. The module `rules` has that rule.
+    /// Measurements: `docs/sqlite-measurements.md`, sections `Parser::and` and `Shape`.
+    fn and(&mut self) -> Id {
+        let mut left = self.equality();
         while self.keyword("AND") {
-            let right = self.equality()?;
-            if left.zero || right.zero {
-                left = Node {
-                    value: Some(Num::Int(0)),
-                    height: 1,
-                    zero: true,
-                };
-                continue;
-            }
-            let value = match (left.value.map(Num::truth), right.value.map(Num::truth)) {
-                (Some(false), _) | (_, Some(false)) => Some(Num::Int(0)),
-                (Some(true), Some(true)) => Some(Num::Int(1)),
-                _ => None,
-            };
-            left = Node::above(value, left.height.max(right.height))?;
+            let right = self.equality();
+            left = self.after(left, After::And(right));
         }
-        Ok(left)
+        left
     }
 
     /// `comparison {(= | == | <> | !=) comparison | IS [NOT] NULL
@@ -185,44 +176,30 @@ impl<'a> Parser<'a> {
     /// `IS NULL` and `IS NOT NULL` give 1 or 0, and never NULL. Each other right side of `IS`
     /// is an error here, also a `NULL` with an operator of a higher row after it.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::equality`.
-    fn equality(&mut self) -> Result<Node, Error> {
-        // `left` is all that this call read, so each error of `left` is after this mark.
-        let start = self.deferred.len();
-        let mut left = self.comparison()?;
+    fn equality(&mut self) -> Id {
+        let mut left = self.comparison();
         loop {
             if let Some(op @ (Token::Equal | Token::NotEqual)) = self.peek() {
                 self.pos += 1;
-                let right = self.comparison()?;
-                left = Node::above(
-                    compare(op, left.value, right.value)?,
-                    left.height.max(right.height),
-                )?;
+                let right = self.comparison();
+                left = self.after(left, After::Comparison(op, right));
             } else if self.keyword("IS") {
                 let not = self.keyword("NOT");
-                if !self.keyword("NULL") {
-                    return Err(Error(
-                        "IS with a right side that is not NULL is not supported".to_string(),
-                    ));
+                if !self.keyword("NULL") || self.at_higher_row() {
+                    let error = "IS with a right side that is not NULL is not supported";
+                    return self.stop(vec![left], Error(error.to_string()));
                 }
-                if self.at_higher_row() {
-                    return Err(Error(
-                        "IS with a right side that is not NULL is not supported".to_string(),
-                    ));
-                }
-                left = Node::above(
-                    Some(Num::Int(i64::from(left.value.is_none() != not))),
-                    left.height,
-                )?;
+                left = self.after(left, After::IsNull { not });
             } else {
                 // `NOT BETWEEN` and `NOT IN`. Each other `NOT` after an operand is not read
                 // here, so `1 NOT NULL` stays an error.
                 let not = usize::from(self.at("NOT"));
                 if self.word_at(not, "BETWEEN") {
                     self.pos += not + 1;
-                    left = self.between(left, not == 1)?;
+                    left = self.between(left, not == 1);
                 } else if self.word_at(not, "IN") {
                     self.pos += not + 1;
-                    left = self.in_list(left, not == 1, start)?;
+                    left = self.in_list(left, not == 1);
                     // The IN with all that is on its left is the left operand of an operator
                     // of a higher row that comes after the list. Those operators then group
                     // by their own rows, and the next operator of the row of `=` has all of
@@ -242,11 +219,11 @@ impl<'a> Parser<'a> {
                     // and `F` of height 998, `1 IN (2, G) + 1`, `1 IN (2, F) + 1 < 5` and
                     // `1 IN (2) + H` are errors, and `1 IN (2, F) + 1`, `1 IN (2) + G` and
                     // `1 IN () + G` work.
-                    left = self.term_rest(left)?;
-                    left = self.sum_rest(left)?;
-                    left = self.comparison_rest(left)?;
+                    left = self.term_rest(left);
+                    left = self.sum_rest(left);
+                    left = self.comparison_rest(left);
                 } else {
-                    return Ok(left);
+                    return left;
                 }
             }
         }
@@ -284,168 +261,112 @@ impl<'a> Parser<'a> {
     /// `y` takes each operator above the logical `AND`, and `z` those above the row of `=`.
     /// The height is the height of `x` plus 1. A `BETWEEN` in `y` counts for `MAX_DEPTH`.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::between`.
-    fn between(&mut self, x: Node, not: bool) -> Result<Node, Error> {
+    fn between(&mut self, x: Id, not: bool) -> Id {
         if self.depth == MAX_DEPTH {
-            return Err(Error("the expression is nested too deep".to_string()));
+            return self.stop(vec![x], too_deep());
         }
         self.depth += 1;
-        let low = self.equality()?;
+        let low = self.equality();
         self.depth -= 1;
         if !self.keyword("AND") {
-            return Err(self.unexpected());
+            return self.stop_unexpected(vec![x, low]);
         }
-        let high = self.comparison()?;
-        let above_low = compare(Token::GreaterEqual, x.value, low.value)?;
-        let below_high = compare(Token::LessEqual, x.value, high.value)?;
-        let inside = match (above_low.map(Num::truth), below_high.map(Num::truth)) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), Some(true)) => Some(true),
-            _ => None,
-        };
-        let node = Node::above(inside.map(|v| Num::Int(i64::from(v))), x.height)?;
+        let high = self.comparison();
+        let between = self.after(x, After::Between { low, high });
         if not {
-            Node::above(inside.map(|v| Num::Int(i64::from(!v))), node.height)
+            self.after(between, After::Not)
         } else {
-            Ok(node)
+            between
         }
     }
 
     /// The rest of `x [NOT] IN ( [expr {, expr}] )`. The parser is after `IN`.
     /// The result is the matrix of section 8 of https://www.sqlite.org/lang_expr.html.
     /// Only a list in parentheses is supported.
-    /// `start` is the length of `deferred` before the left operand. An empty list removes the
-    /// errors of the left operand, and an element that is equal removes those of the elements.
+    /// An empty list does not need its left operand, and an element that is equal decides:
+    /// `Compute::in_list` removes the errors of arithmetic that the result does not need.
     /// Measurements and the heights: `docs/sqlite-measurements.md`, section `Parser::in_list`.
-    fn in_list(&mut self, x: Node, not: bool, start: usize) -> Result<Node, Error> {
+    fn in_list(&mut self, x: Id, not: bool) -> Id {
         if self.peek() != Some(Token::LeftParen) {
-            return Err(Error(
-                "IN with a right side that is not a list in parentheses is not supported"
-                    .to_string(),
-            ));
+            let error = "IN with a right side that is not a list in parentheses is not supported";
+            return self.stop(vec![x], Error(error.to_string()));
         }
         self.pos += 1;
         if self.peek() == Some(Token::RightParen) {
             self.pos += 1;
-            self.deferred.truncate(start);
-            return Ok(Node {
-                value: Some(Num::Int(i64::from(not))),
-                height: 1,
-                zero: !not,
-            });
+            return self.after(x, After::EmptyIn { not });
         }
-        let aggregates = self.aggregates;
-        let names = self.names;
-        // The length of `deferred` before the list.
-        let list = self.deferred.len();
-        let mut count = 0;
-        // The height of the highest element.
-        let mut below = 0;
-        let mut found = false;
-        let mut has_null = false;
+        let mut list = Vec::new();
         loop {
-            let before = self.deferred.len();
-            let element = self.expr()?;
-            count += 1;
-            below = below.max(element.height);
-            // An element with an error has no value: it is not equal and it is not a NULL.
-            if self.deferred.len() == before {
-                match (x.value, element.value) {
-                    (Some(left), Some(right)) => found |= equal(left, right),
-                    (_, None) => has_null = true,
-                    (None, Some(_)) => {}
-                }
-            }
+            list.push(self.expr());
             match self.peek() {
                 Some(Token::Comma) => self.pos += 1,
                 Some(Token::RightParen) => break,
-                _ => return Err(self.unexpected()),
+                _ => {
+                    list.insert(0, x);
+                    return self.stop_unexpected(list);
+                }
             }
         }
         self.pos += 1;
-        if found {
-            self.deferred.truncate(list);
-        }
-        // The unary `+` that SQLite's parser puts on one constant element.
-        // An element with a column in it is not constant. Measured on SQLite 3.46.1 with a
-        // table `t(a)` of one row, `~` as the operator of the chain and `1 IN (<chain> a)`:
-        // a chain of 998 works and a chain of 999 is an error, so the element of height 999
-        // counts with no level more. With a constant element and a column on the left,
-        // `a IN (<chain> 1)`, a chain of 997 works and a chain of 998 is an error.
-        if count == 1 && self.aggregates == aggregates && self.names == names {
-            below = Node::above(None, below)?.height;
-        }
-        let inside = if x.value.is_none() {
-            None
-        } else if found {
-            Some(true)
-        } else if has_null {
-            None
-        } else {
-            Some(false)
-        };
-        let node = Node::above(inside.map(|v| Num::Int(i64::from(v))), x.height.max(below))?;
+        let inside = self.after(x, After::In { list });
         if not {
-            Node::above(inside.map(|v| Num::Int(i64::from(!v))), node.height)
+            self.after(inside, After::Not)
         } else {
-            Ok(node)
+            inside
         }
     }
 
     /// `sum {(< | <= | > | >=) sum}`
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::comparison`.
-    fn comparison(&mut self) -> Result<Node, Error> {
-        let left = self.sum()?;
+    fn comparison(&mut self) -> Id {
+        let left = self.sum();
         self.comparison_rest(left)
     }
 
     /// The operators of `comparison` after the left operand `left`.
-    fn comparison_rest(&mut self, mut left: Node) -> Result<Node, Error> {
+    fn comparison_rest(&mut self, mut left: Id) -> Id {
         while let Some(
             op @ (Token::Less | Token::LessEqual | Token::Greater | Token::GreaterEqual),
         ) = self.peek()
         {
             self.pos += 1;
-            let right = self.sum()?;
-            left = Node::above(
-                compare(op, left.value, right.value)?,
-                left.height.max(right.height),
-            )?;
+            let right = self.sum();
+            left = self.after(left, After::Comparison(op, right));
         }
-        Ok(left)
+        left
     }
 
     /// `term {(+ | -) term}`
-    fn sum(&mut self) -> Result<Node, Error> {
-        let left = self.term()?;
+    fn sum(&mut self) -> Id {
+        let left = self.term();
         self.sum_rest(left)
     }
 
     /// The operators of `sum` after the left operand `left`.
-    fn sum_rest(&mut self, mut left: Node) -> Result<Node, Error> {
+    fn sum_rest(&mut self, mut left: Id) -> Id {
         while let Some(op @ (Token::Plus | Token::Minus)) = self.peek() {
             self.pos += 1;
-            let right = self.term()?;
-            let value = self.computed(apply(op, left.value, right.value));
-            left = Node::above(value, left.height.max(right.height))?;
+            let right = self.term();
+            left = self.after(left, After::Arithmetic(op, right));
         }
-        Ok(left)
+        left
     }
 
     /// `unary {(* | / | %) unary}`
-    fn term(&mut self) -> Result<Node, Error> {
-        let left = self.unary()?;
+    fn term(&mut self) -> Id {
+        let left = self.unary();
         self.term_rest(left)
     }
 
     /// The operators of `term` after the left operand `left`.
-    fn term_rest(&mut self, mut left: Node) -> Result<Node, Error> {
+    fn term_rest(&mut self, mut left: Id) -> Id {
         while let Some(op @ (Token::Star | Token::Slash | Token::Percent)) = self.peek() {
             self.pos += 1;
-            let right = self.unary()?;
-            let value = self.computed(apply(op, left.value, right.value));
-            left = Node::above(value, left.height.max(right.height))?;
+            let right = self.unary();
+            left = self.after(left, After::Arithmetic(op, right));
         }
-        Ok(left)
+        left
     }
 
     /// A function call. The parser is at the name, and the next token is `(`.
@@ -454,95 +375,47 @@ impl<'a> Parser<'a> {
     /// `COUNT ( * )` and `(COUNT | MIN | MAX | SUM | AVG) ( [ALL | DISTINCT] expr )` are from
     /// https://www.sqlite.org/lang_aggfunc.html. Without FROM, each aggregate sees one value.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::call`.
-    fn call(&mut self, name: &str) -> Result<Node, Error> {
-        let function = name.to_ascii_uppercase();
-        let aggregate = matches!(function.as_str(), "COUNT" | "MIN" | "MAX" | "SUM" | "AVG");
-        if !aggregate && function != "COALESCE" && function != "NULLIF" {
-            return Err(self.unexpected());
-        }
-        // "An aggregate sees one value" is the rule of a SELECT without FROM only. With the
-        // rows of a table an aggregate function needs all rows, and that is not built.
-        // In the VALUES of an INSERT, SQLite 3.46.1 gives "misuse of aggregate function
-        // COUNT()" for `INSERT INTO t VALUES(COUNT(*), 1)`, and the same for `MAX(1)`.
-        // In a WHERE it gives "misuse of aggregate function MAX()" for
-        // `SELECT a FROM t WHERE MAX(a) > 0`.
-        if aggregate && self.no_aggregates {
-            return Err(Error(format!(
-                "the aggregate function {name} is not supported in a statement with a table"
-            )));
-        }
+    fn call(&mut self, name: &'a str) -> Id {
+        let Some(function) = Function::named(name) else {
+            return self.stop_unexpected(Vec::new());
+        };
         self.pos += 2;
-        if aggregate {
-            self.aggregates += 1;
-            // SQLite 3.49.1 gives "misuse of aggregate function COUNT()" for `SELECT MAX(COUNT(*))`.
-            if self.in_aggregate {
-                return Err(Error(format!("misuse of aggregate function {name}")));
-            }
+        if function.is_aggregate() {
             // The number of rows.
-            if function == "COUNT"
+            if function == Function::Count
                 && self.tokens[self.pos..].starts_with(&[Token::Star, Token::RightParen])
             {
                 self.pos += 2;
-                return Ok(Node::leaf(Some(Num::Int(1))));
+                return self.start(Start::CountStar { name });
             }
             // One value has no duplicates, so DISTINCT changes nothing.
             if !self.keyword("ALL") {
                 self.keyword("DISTINCT");
             }
-            self.in_aggregate = true;
         }
+        // `rules` has the errors for the number of arguments, and for an aggregate function
+        // where it is an error.
         let mut args = Vec::new();
-        // The height of the highest argument.
-        let mut below = 0;
         loop {
-            let arg = self.expr()?;
-            below = below.max(arg.height);
-            args.push(arg.value);
-            // The source of the limit is at `MAX_FUNCTION_ARGS`.
-            if args.len() > MAX_FUNCTION_ARGS {
-                return Err(Error(format!("too many arguments on function {name}")));
-            }
+            args.push(self.expr());
             match self.peek() {
                 Some(Token::Comma) => self.pos += 1,
-                Some(Token::RightParen) => break,
-                _ => return Err(self.unexpected()),
+                Some(Token::RightParen) => {
+                    self.pos += 1;
+                    break;
+                }
+                // The place is an argument, so that the call is around it in the tree.
+                _ => {
+                    args.push(self.stop_unexpected(Vec::new()));
+                    break;
+                }
             }
         }
-        self.pos += 1;
-        if aggregate {
-            self.in_aggregate = false;
-        }
-        let value = match (function.as_str(), &args[..]) {
-            // The first argument that is not NULL, or NULL.
-            ("COALESCE", [_, _, ..]) => args.iter().find_map(|arg| *arg),
-            // NULL if the arguments are the same, else the first argument.
-            // If `a` is NULL, the two branches give the same result.
-            // If only `b` is NULL, the arguments are different.
-            ("NULLIF", [a, b]) => match (a, b) {
-                (Some(x), Some(y)) if equal(*x, *y) => None,
-                _ => *a,
-            },
-            // The number of values that are not NULL.
-            ("COUNT", [arg]) => Some(Num::Int(i64::from(arg.is_some()))),
-            // The minimum, the maximum and the sum of one value are that value.
-            // Each one is NULL when there is no value that is not NULL.
-            ("MIN" | "MAX" | "SUM", [arg]) => *arg,
-            // The average of one value is that value as a real number.
-            ("AVG", [arg]) => arg.map(|value| Num::Real(value.real())),
-            // With two or more arguments, these are scalar functions in SQLite.
-            // See `max(X,Y,...)` in https://www.sqlite.org/lang_corefunc.html.
-            ("MIN" | "MAX", [_, _, ..]) => {
-                return Err(Error(format!(
-                    "the function {name} with more than one argument is not supported"
-                )));
-            }
-            _ => {
-                return Err(Error(format!(
-                    "wrong number of arguments to function {name}"
-                )));
-            }
-        };
-        Node::above(value, below)
+        self.start(Start::Call {
+            name,
+            function,
+            args,
+        })
     }
 
     /// `CAST ( expr AS (INTEGER | REAL) )`. The parser is at `CAST`, and the next token is `(`.
@@ -551,33 +424,27 @@ impl<'a> Parser<'a> {
     /// `Num::integer` has the rule for a cast of a real number to INTEGER.
     /// Each other type name, and no type name, is an error here. SQLite accepts them.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::cast`.
-    fn cast(&mut self) -> Result<Node, Error> {
+    fn cast(&mut self) -> Id {
         self.pos += 2;
-        let operand = self.expr()?;
+        let operand = self.expr();
         if !self.keyword("AS") {
-            return Err(self.unexpected());
+            return self.stop_unexpected(vec![operand]);
         }
         let to_real = match self.peek() {
             Some(Token::Word(name)) if name.eq_ignore_ascii_case("INTEGER") => false,
             Some(Token::Word(name)) if name.eq_ignore_ascii_case("REAL") => true,
             Some(Token::Word(name)) => {
-                return Err(Error(format!("CAST to {name} is not supported")));
+                let error = Error(format!("CAST to {name} is not supported"));
+                return self.stop(vec![operand], error);
             }
-            _ => return Err(self.unexpected()),
+            _ => return self.stop_unexpected(vec![operand]),
         };
         self.pos += 1;
         if self.peek() != Some(Token::RightParen) {
-            return Err(self.unexpected());
+            return self.stop_unexpected(vec![operand]);
         }
         self.pos += 1;
-        let value = operand.value.map(|value| {
-            if to_real {
-                Num::Real(value.real())
-            } else {
-                Num::Int(value.integer())
-            }
-        });
-        Node::above(value, operand.height)
+        self.start(Start::Cast { operand, to_real })
     }
 
     /// `CASE [expr] WHEN expr THEN expr {WHEN expr THEN expr} [ELSE expr] END`.
@@ -586,91 +453,74 @@ impl<'a> Parser<'a> {
     /// is equal to the base, and the ELSE or NULL with no match. A NULL never matches.
     /// Each part is computed, so an error in a part that SQLite does not compute is an error here.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::case`.
-    fn case(&mut self) -> Result<Node, Error> {
+    fn case(&mut self) -> Id {
         self.pos += 1;
-        // The height of the highest part.
-        let mut below = 0;
+        // The parts that the parser read, in the order of the tokens, for `stop`.
+        let mut parts = Vec::new();
         let base = if self.at("WHEN") {
             None
         } else {
-            let base = self.expr()?;
-            below = base.height;
-            Some(base.value)
+            let base = self.expr();
+            parts.push(base);
+            Some(base)
         };
         if !self.at("WHEN") {
-            return Err(self.unexpected());
+            return self.stop_unexpected(parts);
         }
-        // The THEN of the first WHEN that matched.
-        let mut found = None;
+        let mut whens = Vec::new();
         while self.keyword("WHEN") {
-            let when = self.expr()?;
+            let when = self.expr();
+            parts.push(when);
             if !self.keyword("THEN") {
-                return Err(self.unexpected());
+                return self.stop_unexpected(parts);
             }
-            let then = self.expr()?;
-            below = below.max(when.height).max(then.height);
-            let matched = match (base, when.value) {
-                (None, when) => when.is_some_and(Num::truth),
-                (Some(Some(base)), Some(when)) => equal(base, when),
-                (Some(_), _) => false,
-            };
-            if matched && found.is_none() {
-                found = Some(then.value);
-            }
+            let then = self.expr();
+            parts.push(then);
+            whens.push((when, then));
         }
         let otherwise = if self.keyword("ELSE") {
-            let otherwise = self.expr()?;
-            below = below.max(otherwise.height);
-            otherwise.value
+            let otherwise = self.expr();
+            parts.push(otherwise);
+            Some(otherwise)
         } else {
             None
         };
         if !self.keyword("END") {
-            return Err(self.unexpected());
+            return self.stop_unexpected(parts);
         }
-        Node::above(found.unwrap_or(otherwise), below)
+        self.start(Start::Case {
+            base,
+            whens,
+            otherwise,
+        })
     }
 
     /// `+ unary`, `- unary`, `NOT equality`, an integer literal, `NULL`, `( expr )`, a `CASE`, a `CAST` or a function call.
     /// Each recursion of the parser goes through this function.
     /// There is no real literal: the lexer gives an error for `1.5`.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::unary`.
-    fn unary(&mut self) -> Result<Node, Error> {
+    fn unary(&mut self) -> Id {
         if self.depth == MAX_DEPTH {
-            return Err(Error("the expression is nested too deep".to_string()));
+            return self.stop(Vec::new(), too_deep());
         }
         self.depth += 1;
-        let node = match self.peek() {
+        let id = match self.peek() {
             Some(Token::Plus) => {
                 self.pos += 1;
-                let operand = self.unary()?;
-                Node::above(operand.value, operand.height)?
+                let operand = self.unary();
+                self.start(Start::Plus(operand))
             }
+            // A real value stays real: SQLite 3.46.1 gives `real` for
+            // `typeof(- CAST(1 AS REAL))` and `-3.5` for
+            // `CAST(- (CAST(7 AS REAL) / 2) AS TEXT)`.
             Some(Token::Minus) => {
                 self.pos += 1;
-                let operand = self.unary()?;
-                // A real value stays real: SQLite 3.46.1 gives `real` for
-                // `typeof(- CAST(1 AS REAL))` and `-3.5` for
-                // `CAST(- (CAST(7 AS REAL) / 2) AS TEXT)`.
-                let value = match operand.value {
-                    Some(Num::Int(v)) => {
-                        let negated = v.checked_neg().map(|v| Some(Num::Int(v)));
-                        self.computed(negated.ok_or_else(overflow))
-                    }
-                    Some(Num::Real(v)) => Some(Num::Real(-v)),
-                    None => None,
-                };
-                Node::above(value, operand.height)?
+                let operand = self.unary();
+                self.start(Start::Minus(operand))
             }
-            // Each spelling of zero is the literal 0 for SQLite's parser:
-            // the comment of `Node` has the queries with `0`, `00` and `(0)`.
             Some(Token::Integer(v)) => {
                 self.pos += 1;
-                Node {
-                    value: Some(Num::Int(v)),
-                    height: 1,
-                    zero: v == 0,
-                }
+                self.start(Start::Integer(v))
             }
             // `NOT` takes each operator of a higher row into its operand, and stops before
             // `AND` and `OR`. That is its row in the precedence table.
@@ -686,42 +536,45 @@ impl<'a> Parser<'a> {
             // `NOT NULL` is NULL, `NOT 0` is 1, and `NOT` of each other value is 0.
             Some(Token::Word(word)) if word.eq_ignore_ascii_case("NOT") => {
                 self.pos += 1;
-                let operand = self.equality()?;
-                Node::above(
-                    operand.value.map(|v| Num::Int(i64::from(!v.truth()))),
-                    operand.height,
-                )?
+                let operand = self.equality();
+                self.start(Start::Not(operand))
             }
             Some(Token::Word(word)) if word.eq_ignore_ascii_case("NULL") => {
                 self.pos += 1;
-                Node::leaf(None)
+                self.start(Start::Null)
             }
             // This arm is before the function call, because `CASE (1) WHEN ...` is not a call.
-            Some(Token::Word(word)) if word.eq_ignore_ascii_case("CASE") => self.case()?,
+            Some(Token::Word(word)) if word.eq_ignore_ascii_case("CASE") => self.case(),
             Some(Token::Word(name)) if self.tokens.get(self.pos + 1) == Some(&Token::LeftParen) => {
                 if name.eq_ignore_ascii_case("CAST") {
-                    self.cast()?
+                    self.cast()
                 } else {
-                    self.call(name)?
+                    self.call(name)
                 }
             }
             // A column of a table of the `FROM`. `column` in the module `tables` has the rules.
-            Some(Token::Word(name)) if !self.sources.is_empty() => self.column(name)?,
-            // Parentheses add no height, and `(0)` is still the literal 0.
+            Some(Token::Word(name)) if !self.sources.is_empty() => self.column(name),
+            // Parentheses are not in the tree: they add no height, and `(0)` is still the
+            // literal 0.
             Some(Token::LeftParen) => {
                 self.pos += 1;
-                let inner = self.expr()?;
+                let inner = self.expr();
                 if self.peek() != Some(Token::RightParen) {
-                    return Err(self.unexpected());
+                    return self.stop_unexpected(vec![inner]);
                 }
                 self.pos += 1;
                 inner
             }
-            _ => return Err(self.unexpected()),
+            _ => return self.stop_unexpected(Vec::new()),
         };
         self.depth -= 1;
-        Ok(node)
+        id
     }
+}
+
+/// The error for an expression that is nested deeper than `MAX_DEPTH`.
+fn too_deep() -> Error {
+    Error("the expression is nested too deep".to_string())
 }
 
 /// The two limits of a database on its `SELECT`s, and the count for the first one.
@@ -739,12 +592,12 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Counts the row combinations of one `SELECT` with `FROM`, before it reads them.
-    /// A `SELECT` that takes the count above the limit is an error, and it reads none.
-    /// The count then stays as it is.
-    /// `combinations` is `None` for a number that does not fit 64 bits. Such a number is
-    /// above each limit, also above the largest one, and so is a count that does not fit
-    /// after the addition. A `SELECT` that reads no row combination is never an error.
+    /// Counts the row combinations of one `SELECT` with `FROM`, before it reads them. A `SELECT`
+    /// that takes the count above the limit is an error, and it reads none. The count then stays
+    /// as it is. `combinations` is `None` for a number that does not fit 64 bits. Such a number
+    /// is above each limit, also above the largest one, and so is a count that does not fit after
+    /// the addition. A `SELECT` that reads no row combination is never an error.
+    /// With no limit, the count stops at the largest number of 64 bits.
     fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
         if combinations == Some(0) {
             return Ok(());
@@ -901,11 +754,11 @@ fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
     if !parser.keyword("ALL") {
         parser.keyword("DISTINCT");
     }
-    let mut row = Vec::new();
+    let mut items = Vec::new();
     loop {
-        row.push(parser.expr()?.value.map_or(Value::Null, Num::value));
+        items.push(parser.checked(false)?);
         // The source of the limit is at `MAX_COLUMNS`.
-        if row.len() > MAX_COLUMNS {
+        if items.len() > MAX_COLUMNS {
             return Err(Error("too many columns in result set".to_string()));
         }
         // The alias has no effect on the result.
@@ -925,8 +778,13 @@ fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
     if parser.pos < parser.tokens.len() {
         return Err(parser.unexpected());
     }
+    let mut compute = Compute::new(&parser.tree);
+    let row = items
+        .iter()
+        .map(|item| compute.value(*item).map_or(Value::Null, Num::value))
+        .collect();
     // A result needed a value that the engine did not compute.
-    if let Some(error) = parser.deferred.into_iter().next() {
+    if let Some(error) = compute.deferred.first() {
         return Err(error);
     }
     Ok(row)

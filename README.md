@@ -288,7 +288,7 @@ SQLite gives a value in the items. The engine does not compute an aggregate over
 #### Size and speed
 
 The engine has no limit on the number of tables, of columns of a table or of rows.
-The engine reads the tokens of each expression one time for each row, so a large table is slow.
+The engine reads the tokens of each expression one time and computes its value from a tree for each row combination, so a `SELECT` on large tables is slow.
 
 #### A table that does not exist
 

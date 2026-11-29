@@ -1,0 +1,11 @@
+$ qodo read pull-request similar --repo bettersandeep/lekha --query compare an integer with a real number by exact value, not by a cast to real
+#56 Real numbers: CAST to REAL and AVG in SELECT without FROM
+#88 Remove the error path for a value that is not a number, which nothing can reach
+#23 Comparison and boolean operators in SELECT without FROM
+#75 BETWEEN and IN with a list, and their NOT forms
+#4 Evaluate integer arithmetic in SELECT without FROM
+#19 CAST to INTEGER in SELECT without FROM
+#12 Add NULL, COALESCE and NULLIF
+#33 The engine returns a value where SQLite gives an error for its limits
+#14 Add COUNT, MIN, MAX and SUM
+#78 Tables: CREATE TABLE, INSERT, and SELECT with FROM and WHERE

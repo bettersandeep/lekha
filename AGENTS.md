@@ -121,6 +121,12 @@ The end states:
 - `ready-for-human`: each step passed, and CI is green on the head commit.
 - NOT DONE, `needs-human`: a finding at the threshold is still open after the rounds, a finding of the local review is disputed, a check could not run, the review does not cover the head, or a round changed nothing.
 
+The label `Qodo approved` on a pull request is not a step of this gate.
+A workflow in the Qodo portal sets it when a review ends with no finding at Medium or higher.
+An approval guard in the portal stops the label for each pull request that changes a file in `yantra/`.
+The label does not replace `ready-for-human`, CI or the person who merges.
+`yantra/README.md`, section "Labels", has the details.
+
 `python3 yantra/runner.py audit` lists the findings that Qodo recorded after a merge. Qodo files them as closed, but no pull request fixed them.
 
 ## Pull requests

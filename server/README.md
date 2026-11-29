@@ -1,10 +1,13 @@
 # lekha-server
 
 A small HTTP server for the lekha SQL engine.
-A client sends one SQL statement and gets the answer as JSON.
+A client sends a SQL script and gets the answer as JSON.
+A script is one statement, or more statements with a `;` between them.
 The engine has no files, and it keeps its tables in memory.
-The server makes a new database for each request, and a request is one statement.
-So a table that a request makes is gone after the answer, and a request cannot read or change the data of another request.
+The server makes a new database for each request and runs the whole script on it.
+The answer is the rows of the last statement.
+Nothing is kept after a request: a table that a request makes is gone after the answer, and a request cannot read or change the data of another request.
+So a script that reads a table makes that table first.
 
 The crate uses the engine and the Rust standard library, and nothing else.
 It forbids `unsafe` code.
@@ -68,7 +71,7 @@ Each other response has `Cache-Control: no-store` and no such policy.
 curl http://127.0.0.1:8080/health
 ```
 
-`POST /query` runs the body as one SQL statement.
+`POST /query` runs the body as a SQL script, on a new database.
 
 ```
 curl --data-binary 'SELECT 7 / 2, 1 / 0' http://127.0.0.1:8080/query
@@ -78,6 +81,21 @@ The answer is `{"ok":true,"rows":[["3",null]]}`.
 Each value is a JSON string or `null`.
 An integer is its decimal text.
 When the engine returns an error, the status is still 200 and the body is `{"ok":false,"error":"..."}`.
+
+```
+curl --data-binary 'CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b > 10' http://127.0.0.1:8080/query
+```
+
+The answer is `{"ok":true,"rows":[["2","20"],["3","30"]]}`: the rows of the last statement.
+The form of the JSON is the same for one statement and for more.
+
+- The statements run in order. One `;` after the last statement is allowed.
+- A body with no statement, and an empty statement between two `;`, are errors.
+- The script stops at the first statement that is an error. When the script has more than one statement, the error text starts with the number of that statement, from 1: `statement 2: no such column: b`. With one statement, the error text has no such start, as before the server ran scripts.
+- A statement that is not the last one runs, and its rows are not in the answer.
+- A `CREATE TABLE` or an `INSERT` as the last statement gives `{"ok":true,"rows":[]}`.
+- "Limits" below has the two limits on the `SELECT`s of a script.
+
 A real number is the text that SQLite gives for `CAST(<real> AS TEXT)`: `1.0`, `3.5`, `0.333333333333333`, `9.22337203685478e+18`.
 `SELECT CAST(7 AS REAL) / 2, AVG(1)` gives `{"ok":true,"rows":[["3.5","1.0"]]}`.
 The function `lekha::real_text` of the engine makes this text.
@@ -101,11 +119,12 @@ The binary holds them with `include_str!`, so there is no build step and the ser
 The page loads nothing from another host.
 The HTML has no inline script, no inline style and no `style` attribute.
 
-- A visitor types one SQL statement in the box. The button "Run" sends it with `POST` to `/query` of the same server. Ctrl + Enter and Cmd + Enter in the box do the same.
+- A visitor types a SQL script in the box, which has room for 6 lines. The button "Run" sends it with `POST` to `/query` of the same server. Ctrl + Enter and Cmd + Enter in the box do the same, and a line below the button says so.
+- Each run is one request, so each run starts with a new database. The page says that a table lives for one run.
 - On load, the box holds `SELECT 7 / 2, -7 / 2, 7 % -2` and the page runs it.
 - Rows show as a table. An error of the engine shows as text. The result says how many milliseconds the request took.
 - When the status is not 200, the body is not the JSON of `POST /query`, or no answer comes in 5 seconds, the page says that the server did not answer, with the status when there is one. For status 413 it also says that the SQL is longer than 2,000 bytes. The server refuses such a request from its headers and closes the connection, so the browser can see a failed request and no status. The page measures the SQL as UTF-8, and when it is longer than 2,000 bytes and no status came, it says so too. It still sends the request.
-- The page has a list of examples that work and a list of examples that are not built yet, the same statements as `site/index.html`. A click on an example puts it in the box and runs it.
+- The page has a list of examples that work and a list of examples that are not built yet, the same texts as `site/index.html`. A test compares the two pages. Two examples that work are scripts with a table, and one example that is not built yet is `COUNT(*)` on a table. A click on an example puts it in the box and runs it.
 - The page shows the `curl` command for `POST /query` with its own host, from `location.origin`.
 - Text from the server goes into the page with `textContent`, never as HTML.
 - The look is the look of the live page. `page/page.css` is a copy of the rules of `site/site.css` that the page needs, and one new rule for the `curl` command.
@@ -118,16 +137,20 @@ The page has no icon. The policy has `default-src 'none'`, so the browser loads 
 - 4 worker threads and a queue of 16 connections. When the queue is full, the answer is 503.
 - 5 seconds to send the full request, and 5 seconds for each write. A request that is not complete in time gets 408.
 - 8 KB for the request line and the headers. More gives 431.
-- 2,000 bytes for the body. More gives 413.
+- 2,000 bytes for the body, which is the whole script. More gives 413.
 - `Content-Length` is necessary on `POST`. A request without it, or with `Transfer-Encoding`, gets 411.
 - The body must be UTF-8. Other bytes give 400, and so does each malformed request.
-- No time limit for one statement. The engine limits the nesting and the size of an expression, so a statement of 2,000 bytes cannot run long.
+- 100,000 row combinations for one request. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables, also when its `WHERE` keeps few of them: 3 tables of 10 rows each are 1,000. The limit is one budget for all `SELECT`s of the script, not one for each `SELECT`. A `SELECT` that takes the count above it is an error before it reads a row, and the script stops there: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`. The status is 200.
+- 1,000 rows for an answer. A `SELECT` whose result has more rows is an error, `the result has more than 1000 rows`, and it stops at row 1,001. This holds for each `SELECT` of the script, also for one that is not the last statement, so the server never holds a larger result. The status is 200.
+- The two limits are settings of the engine (`Database::set_row_combination_limit` and `Database::set_result_row_limit`), and the constants `MAX_COMBINATIONS` and `MAX_ROWS` of `src/lib.rs` have the numbers. The page of `site/` has the same two numbers, so it gives the same answer for the same script.
+- No time limit for one request. The engine limits the nesting and the size of an expression, and the two limits above bound the work of the `SELECT`s. For each row combination the engine reads the tokens of the expressions of the `SELECT` again, so the slowest script is one with 100,000 row combinations and long expressions.
 - When the server refuses a request before it reads all of it, it closes the connection. A client that is still sending can see a reset connection and not the status.
 
 ## What it does not do
 
 - No TLS. A tunnel or a proxy in front of the server does that.
-- No authentication. Each client that can connect can run a statement.
+- No authentication. Each client that can connect can run a script.
+- No state between requests. No table and no row is kept after the answer.
 - No rate limit. The proxy in front must do it. Four slow clients can hold the four workers for 5 seconds each.
 - No keep-alive, no chunked body, no compression.
 

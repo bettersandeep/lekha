@@ -95,6 +95,51 @@ fn query() {
     );
 }
 
+/// A request is a script: its statements run on one new database, and the next request
+/// starts with no table. The rows are the answer of SQLite 3.46.1 for the same statements.
+#[test]
+fn query_with_a_script() {
+    let addr = start("", LONG);
+    let script = "CREATE TABLE t(a INTEGER, b INTEGER);\n\
+                  INSERT INTO t VALUES(1, 10), (2, 20), (3, 30);\n\
+                  SELECT a, b FROM t WHERE b > 10;";
+    let answer = post(addr, script);
+    assert_eq!(status(&answer), "HTTP/1.1 200");
+    assert_eq!(
+        body(&answer),
+        r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
+    );
+    assert_eq!(
+        body(&post(addr, "SELECT a FROM t")),
+        r#"{"ok":false,"error":"no such table: t"}"#
+    );
+    // Two SELECTs of 60,000 row combinations each are above the limit of one request.
+    let select = "SELECT 1 FROM d, d, d, d, s WHERE 0";
+    let tables = "CREATE TABLE d(a INTEGER); CREATE TABLE s(a INTEGER); \
+                  INSERT INTO d VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9); \
+                  INSERT INTO s VALUES(0),(1),(2),(3),(4),(5)";
+    assert_eq!(
+        body(&post(addr, &format!("{tables}; {select}"))),
+        r#"{"ok":true,"rows":[]}"#
+    );
+    let answer = post(addr, &format!("{tables}; {select}; {select}"));
+    assert_eq!(status(&answer), "HTTP/1.1 200");
+    assert_eq!(
+        body(&answer),
+        concat!(
+            r#"{"ok":false,"error":"statement 6: too many row combinations: "#,
+            r#"this SELECT reads 60000, the statements before it read 60000, "#,
+            r#"and the limit is 100000"}"#
+        )
+    );
+    // 10,000 rows are more than the 1,000 rows of an answer.
+    assert_eq!(
+        body(&post(addr, &format!("{tables}; SELECT 1 FROM d, d, d, d"))),
+        r#"{"ok":false,"error":"statement 5: the result has more than 1000 rows"}"#
+    );
+    assert_eq!(status(&send(addr, HEALTH)), "HTTP/1.1 200");
+}
+
 #[test]
 fn index_not_found_and_wrong_method() {
     let addr = start("", LONG);

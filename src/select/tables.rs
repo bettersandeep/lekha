@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use super::{MAX_COLUMNS, Node, Num, Parser, is_keyword};
+use super::{Limits, MAX_COLUMNS, Node, Num, Parser, is_keyword};
 use crate::lexer::Token;
 use crate::{Error, Value};
 
@@ -535,8 +535,15 @@ pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(),
 ///
 /// An aggregate function is an error. SQLite gives one row for `SELECT COUNT(*) FROM t`, and
 /// `Parser::call` has the reason for the error.
+///
+/// `limits` has the two limits of the database. They are limits of this engine and not of
+/// SQLite. The number of row combinations is the product of the row counts of the tables of
+/// the `FROM`, also when a `WHERE` keeps few of them: the engine reads each one. The
+/// statement is an error before it reads the first one when that number takes the count of
+/// the database above the limit. Each error of the syntax and of the names comes first.
 pub(super) fn select_from<'a>(
     tables: &'a [Table],
+    limits: &mut Limits,
     tokens: Vec<Token<'a>>,
     from_at: usize,
 ) -> Result<Vec<Vec<Value>>, Error> {
@@ -548,16 +555,6 @@ pub(super) fn select_from<'a>(
     }
     let distinct = !parser.keyword("ALL") && parser.keyword("DISTINCT");
     let items_at = parser.pos;
-
-    // In a database with no table, each `FROM` is an error, and the text of that error is
-    // the one from before the engine had tables. A test of `server/src/lib.rs` and a test of
-    // `site/wasm/src/lib.rs` compare the text for `SELECT 1 FROM t`, and the ticket of this
-    // code does not permit a change to those crates. With a table in the database, a table
-    // that does not exist gives "no such table", as in SQLite.
-    if tables.is_empty() {
-        parser.pos = from_at;
-        return Err(parser.unexpected());
-    }
     parser.pos = from_at + 1;
     let picked = parser.table_list(tables)?;
     let where_at = if parser.keyword("WHERE") {
@@ -580,6 +577,12 @@ pub(super) fn select_from<'a>(
             return Err(parser.unexpected());
         }
     }
+
+    // A product that does not fit the type is above each limit.
+    let combinations = picked.iter().try_fold(1u64, |product, table| {
+        product.checked_mul(u64::try_from(table.rows.len()).ok()?)
+    });
+    limits.count(combinations.unwrap_or(u64::MAX))?;
 
     let mut result = Vec::new();
     if picked.iter().any(|table| table.rows.is_empty()) {
@@ -608,6 +611,9 @@ pub(super) fn select_from<'a>(
                 }
             }
             if !distinct || seen.insert(row.iter().copied().map(key).collect::<Vec<_>>()) {
+                // The statement stops at the first row above the limit, so the result and
+                // the set of `DISTINCT` do not grow with the number of row combinations.
+                limits.result_rows(result.len() + 1)?;
                 result.push(
                     row.into_iter()
                         .map(|value| value.map_or(Value::Null, Num::value))
@@ -633,7 +639,7 @@ pub(super) fn select_from<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::execute;
+    use super::super::{execute, execute_one};
     use super::*;
 
     /// A database with the tables of the measurements: `t`, `u`, `v`, and `emp` with no row.
@@ -1285,22 +1291,182 @@ mod tests {
     }
 
     #[test]
-    fn from_in_a_database_with_no_table_has_the_error_text_of_before() {
-        // SQLite gives "no such table: t". `select_from` says why the text differs.
+    fn from_in_a_database_with_no_table_is_no_such_table() {
+        // Measured on SQLite 3.46.1: `SELECT 1 FROM t` in a new database gives
+        // "no such table: t". The special text of ticket #74 for this case is gone.
         let mut none = Vec::new();
-        for (sql, token) in [
-            ("SELECT 1 FROM t", "FROM"),
-            ("SELECT * from t WHERE a = 1", "from"),
-            ("SELECT t.a FROM t, u", "FROM"),
+        for sql in [
+            "SELECT 1 FROM t",
+            "SELECT * from t WHERE a = 1",
+            "SELECT t.a FROM t, u",
         ] {
-            assert_eq!(
-                run(&mut none, sql),
-                format!("error: unsupported syntax at Word(\"{token}\")"),
-                "{sql}"
-            );
+            assert_eq!(run(&mut none, sql), "error: no such table: t", "{sql}");
         }
         assert_eq!(run(&mut none, "CREATE TABLE u(a INTEGER)"), "");
         assert_eq!(run(&mut none, "SELECT 1 FROM t"), "error: no such table: t");
+    }
+
+    /// A database with a table `d` of 10 rows and a table `s` of 6 rows.
+    fn ten_and_six() -> Vec<Table> {
+        let mut tables = Vec::new();
+        for sql in [
+            "CREATE TABLE d(a INTEGER)",
+            "CREATE TABLE s(b INTEGER)",
+            "INSERT INTO d VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+            "INSERT INTO s VALUES(0),(1),(2),(3),(4),(5)",
+        ] {
+            assert_eq!(run(&mut tables, sql), "", "{sql}");
+        }
+        tables
+    }
+
+    /// The number of rows of a statement, or its error text.
+    fn count(tables: &mut Vec<Table>, limits: &mut Limits, sql: &str) -> Result<usize, String> {
+        match execute_one(tables, limits, sql) {
+            Ok(rows) => Ok(rows.len()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[test]
+    fn row_combinations_are_the_product_of_the_row_counts() {
+        let mut tables = ten_and_six();
+        let mut limits = Limits {
+            combination_limit: Some(1000),
+            ..Limits::default()
+        };
+        // Each statement that works adds its product to the count: 10, 60, 600 and 100.
+        for (sql, rows) in [
+            ("SELECT a FROM d", 10),
+            ("SELECT a, b FROM d, s", 60),
+            // A WHERE keeps few rows, and the SELECT still reads each combination.
+            ("SELECT 1 FROM d, d AS e, s WHERE 0", 0),
+            ("SELECT 1 FROM d x CROSS JOIN d y WHERE x.a = y.a", 10),
+            // No table, no INSERT and no CREATE TABLE adds to the count.
+            ("SELECT 1, 2", 1),
+            ("INSERT INTO s VALUES(6)", 0),
+            ("CREATE TABLE emp(z INTEGER)", 0),
+            // A table with no row makes the product 0.
+            ("SELECT 1 FROM d, d, d, d, d, d, emp", 0),
+        ] {
+            assert_eq!(count(&mut tables, &mut limits, sql), Ok(rows), "{sql}");
+        }
+        // The count is 770. `s` has 7 rows now: 70 more is 840, and 10 * 7 * 7 is too many.
+        assert_eq!(
+            count(&mut tables, &mut limits, "SELECT 1 FROM d, s, s"),
+            Err(
+                "too many row combinations: this SELECT reads 490, the statements before it \
+                 read 770, and the limit is 1000"
+                    .to_string()
+            )
+        );
+        // The SELECT that is an error adds nothing, so a smaller one still works. The count
+        // is then 840, and 16 times 10 more make it 1000.
+        assert_eq!(
+            count(&mut tables, &mut limits, "SELECT 1 FROM d, s"),
+            Ok(70)
+        );
+        for _ in 0..16 {
+            assert_eq!(count(&mut tables, &mut limits, "SELECT 1 FROM d"), Ok(10));
+        }
+        // The count is exactly the limit. One row more is above it.
+        assert_eq!(count(&mut tables, &mut limits, "SELECT 1 FROM emp"), Ok(0));
+        assert_eq!(
+            count(&mut tables, &mut limits, "INSERT INTO emp VALUES(1)"),
+            Ok(0)
+        );
+        assert_eq!(
+            count(&mut tables, &mut limits, "SELECT 1 FROM emp"),
+            Err(
+                "too many row combinations: this SELECT reads 1, the statements before it \
+                 read 1000, and the limit is 1000"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn select_above_the_combination_limit_reads_no_row() {
+        let mut tables = ten_and_six();
+        // 10 to the power 24 does not fit 64 bits. The SELECT ends at once with an error:
+        // a SELECT that reads its rows first does not end.
+        let from = vec!["d"; 24].join(", ");
+        let mut limits = Limits {
+            combination_limit: Some(u64::MAX - 1),
+            ..Limits::default()
+        };
+        let error = count(&mut tables, &mut limits, &format!("SELECT 1 FROM {from}"));
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|text| text.starts_with("too many row combinations: ")),
+            "{error:?}"
+        );
+        // The first combination has an integer overflow. The limit is the error, so the
+        // SELECT did not compute that row.
+        let mut limits = Limits {
+            combination_limit: Some(59),
+            ..Limits::default()
+        };
+        let sql = "SELECT 9223372036854775807 + 1 FROM d, s";
+        assert_eq!(
+            count(&mut tables, &mut limits, sql),
+            Err(
+                "too many row combinations: this SELECT reads 60, the statements before it \
+                 read 0, and the limit is 59"
+                    .to_string()
+            )
+        );
+        // An error of the names comes before the limit, and with no limit the SELECT runs.
+        assert_eq!(
+            count(&mut tables, &mut limits, "SELECT nosuch FROM d, s"),
+            Err("no such column: nosuch".to_string())
+        );
+        assert_eq!(
+            count(&mut tables, &mut Limits::default(), sql),
+            Err("integer overflow".to_string())
+        );
+    }
+
+    #[test]
+    fn result_row_limit_stops_a_select_at_the_first_row_above_it() {
+        let mut tables = ten_and_six();
+        let mut limits = Limits {
+            result_row_limit: Some(10),
+            ..Limits::default()
+        };
+        let too_many = Err("the result has more than 10 rows".to_string());
+        for (sql, want) in [
+            ("SELECT a FROM d", Ok(10)),
+            ("SELECT a, b FROM d, s", too_many.clone()),
+            ("SELECT a, b FROM d, s WHERE a = b", Ok(6)),
+            ("SELECT a, b FROM d, s WHERE b < 2", too_many.clone()),
+            // DISTINCT counts the rows of the result, not the rows that it reads.
+            ("SELECT DISTINCT a FROM d, s", Ok(10)),
+            ("SELECT DISTINCT a + b FROM d, s", too_many.clone()),
+            ("SELECT 1", Ok(1)),
+        ] {
+            assert_eq!(count(&mut tables, &mut limits, sql), want, "{sql}");
+        }
+        // The row 11 is the error, so the SELECT did not compute the rows after it: the
+        // row 12 has `a = 1` and `b = 5`, and its sum is an integer overflow.
+        let sql = "SELECT 9223372036854775797 + (a * 6 + b) FROM d, s";
+        assert_eq!(count(&mut tables, &mut limits, sql), too_many);
+        assert_eq!(
+            count(&mut tables, &mut Limits::default(), sql),
+            Err("integer overflow".to_string())
+        );
+        let mut none = Limits {
+            result_row_limit: Some(0),
+            ..Limits::default()
+        };
+        let no_rows = Err("the result has more than 0 rows".to_string());
+        assert_eq!(count(&mut tables, &mut none, "SELECT 1"), no_rows);
+        assert_eq!(count(&mut tables, &mut none, "SELECT a FROM d"), no_rows);
+        assert_eq!(
+            count(&mut tables, &mut none, "SELECT a FROM d WHERE 0"),
+            Ok(0)
+        );
     }
 
     #[test]

@@ -21,17 +21,10 @@ pub enum Value {
 
 /// The text of a real value, as `CAST ( <real> AS TEXT )` of SQLite gives it.
 /// Returns `None` for a value that is not a finite number. The engine returns no such value.
-///
 /// The server and the page print a real value with this function.
-/// The rules are measured on SQLite 3.46.1. The tests of this function have the measured texts.
-/// - The text has the first 15 digits of the number. A 16th digit of 5 or more rounds the
-///   15th digit up, also when the rest is exactly a half:
-///   `CAST(CAST(1000000000000025 AS REAL) AS TEXT)` is `1.00000000000003e+15`.
-/// - Zeros at the end are removed, and one digit stays after the point: `1.0`, `3.5`.
-/// - With `E` as the power of ten of the first digit, the text has an exponent when `E` is
-///   below -4 or above 14: `0.0001` and `1.0e-05`, `999999999999999.0` and `1.0e+15`.
-///   The exponent has a sign and two digits or more: `1.0e+100`.
-/// - Each zero is `0.0`, also the negative zero: `CAST(0 * - CAST(1 AS REAL) AS TEXT)`.
+/// The text has the first 15 digits of the number, rounded, with one digit or more after
+/// the point, and an exponent when the power of ten of the first digit is below -4 or above 14.
+/// Measurements: `docs/sqlite-measurements.md`, section `real_text`.
 pub fn real_text(real: f64) -> Option<String> {
     if !real.is_finite() {
         return None;
@@ -45,7 +38,6 @@ pub fn real_text(real: f64) -> Option<String> {
 
 /// The digits of a positive finite number that `real_text` rounds to 15 digits, and the power
 /// of ten of the first digit. It gives 18 digits, or all 767 digits in the one case below.
-///
 /// The 18 digits of Rust are the exact number, rounded to the nearest 18 digits. The
 /// rounding to 15 digits gives the same text for them as for the exact number, with one
 /// exception: the 18 digits are a half of the 15th digit (`500` at the end) and the exact
@@ -168,45 +160,28 @@ impl Database {
 
     /// Runs the statements of a script in order, with `;` between them, and returns the
     /// result rows of the last statement. One `;` after the last statement is allowed.
-    ///
     /// A text with no statement is an error, and so is an empty statement between two `;`.
-    /// The script stops at the first statement that is an error. The statements before it
-    /// are done: their tables and rows stay in the database.
-    /// The error text then starts with `statement <n>: `, and `<n>` counts from 1.
-    /// When the script has one statement, the error is the error of `execute`, with no such
-    /// start.
+    /// The script stops at the first statement that is an error, and the statements before it
+    /// are done. The error text then starts with `statement <n>: `, and `<n>` counts from 1.
+    /// A script with one statement gives the error of `execute`, with no such start.
     pub fn execute_script(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
         select::execute_script(&mut self.tables, &mut self.limits, sql)
     }
 
     /// Sets the highest number of row combinations that the `SELECT`s of this database
-    /// read. A new database has no limit.
-    ///
-    /// A `SELECT` with `FROM` reads one row combination for each combination of one row of
-    /// each table of its `FROM`, also when a `WHERE` keeps few of them. A statement without
-    /// `FROM` reads none.
-    /// The database counts them from the time when it is new. The count adds up over the
-    /// statements of each `execute_script` call and over each `execute` call, and nothing
-    /// sets it back. A `SELECT` that takes the count above the limit is an error that names
-    /// the limit. It is an error before it reads the first row, and it adds nothing to the
-    /// count. A number of row combinations that does not fit 64 bits is above each limit.
-    /// A `SELECT` with a table that has no row reads no row combination, so it is never
-    /// this error.
-    ///
+    /// read. A new database has no limit. A `SELECT` reads one for each combination of one
+    /// row of each table of its `FROM`. The count adds up over each call, and nothing sets it
+    /// back. A `SELECT` that takes it above the limit is an error before it reads a row.
     /// This is a limit of the engine for a caller that runs the SQL of a stranger. SQLite has
-    /// no such limit.
+    /// no such limit. `README.md`, section "The two limits", has each rule.
     pub fn set_row_combination_limit(&mut self, limit: u64) {
         self.limits.combination_limit = Some(limit);
     }
 
     /// Sets the highest number of rows in the result of one `SELECT` of this database.
     /// A new database has no limit.
-    ///
     /// A `SELECT` whose result has more rows is an error that names the limit. It stops at
-    /// the first row above the limit, so its memory does not grow with the row combinations
-    /// that it reads. The limit holds for each `SELECT` of a script, not only for the last
-    /// one.
-    ///
+    /// the first row above the limit. The limit holds for each `SELECT` of a script.
     /// This is a limit of the engine for a caller that runs the SQL of a stranger. SQLite has
     /// no such limit.
     pub fn set_result_row_limit(&mut self, limit: usize) {

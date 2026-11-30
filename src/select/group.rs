@@ -14,7 +14,7 @@ use super::aggregate::find;
 use super::tables::{Item, Key, emit, key};
 use super::tree::{Expr, Id, Start, Tree};
 use super::value::{Cell, Num, text_in_expression};
-use super::{Compute, Error, Limits, Parser};
+use super::{Compute, Error, Parser};
 use crate::lexer::Token;
 
 /// The `GROUP BY` and the `HAVING` of one `SELECT`, as the parser read them.
@@ -47,7 +47,13 @@ impl<'a> Parser<'a> {
             };
             let id = self.column(name);
             match self.tree.get(id) {
-                Expr::Start(Start::Column { index, .. }) => terms.push(*index),
+                Expr::Start(Start::Column { index, with_table }) => {
+                    terms.push(*index);
+                    // A term counts for the heights of a subquery: 1, or 2 with its table.
+                    let height = 1 + usize::from(*with_table);
+                    self.height = self.height.max(height);
+                    self.load = self.load.max(height);
+                }
                 Expr::Start(Start::Broken { error, .. }) => return Err(Error(error.clone())),
                 _ => return Err(not_a_column()),
             }
@@ -92,8 +98,9 @@ impl Grouping {
 
     /// The empty groups of a `SELECT` with these items. `width` is the number of columns of
     /// the row of all tables. Each item and the `HAVING` are checked here, before a row is read.
+    /// `Plan::prepare` calls it for these errors, and `Plan::run` for the groups of one run.
     pub(super) fn groups(
-        self,
+        &self,
         tree: &Tree<'_>,
         items: &[Item],
         width: usize,
@@ -108,7 +115,7 @@ impl Grouping {
             self.check(tree, having)?;
         }
         Ok(Groups {
-            terms: self.terms,
+            terms: self.terms.clone(),
             having: self.having,
             width,
             keys: HashSet::new(),
@@ -157,7 +164,6 @@ impl Groups {
         compute: &mut Compute<'_, '_>,
         items: &[Item],
         mut seen: Option<HashSet<Vec<Key>>>,
-        limits: &Limits,
     ) -> Result<Vec<Vec<Cell>>, Error> {
         let mut result = Vec::new();
         for cells in self.rows {
@@ -173,7 +179,7 @@ impl Groups {
                 None => true,
             };
             if keep {
-                emit(compute, items, seen.as_mut(), limits, &mut result)?;
+                emit(compute, items, seen.as_mut(), &mut result)?;
             }
         }
         Ok(result)

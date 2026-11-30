@@ -94,6 +94,11 @@ async function askPi(text) {
   }
 }
 
+// The line above the rows of a result: "1 row", or "<n> rows" for each other count, also "0 rows".
+function rowCount(n) {
+  return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;
+}
+
 // Shows the answer. Each text goes in as text, never as HTML.
 // The note is an optional line of text below the answer.
 function show(answer, note) {
@@ -104,16 +109,23 @@ function show(answer, note) {
     error.textContent = `Error: ${answer.error}`;
     parts.push(error);
   } else {
-    const table = document.createElement("table");
-    for (const row of answer.rows) {
-      const tr = table.insertRow();
-      for (const value of row) {
-        const td = tr.insertCell();
-        td.textContent = value ?? "NULL";
-        if (value === null) td.className = "null";
+    const rows = document.createElement("p");
+    rows.className = "count";
+    rows.textContent = rowCount(answer.rows.length);
+    parts.push(rows);
+    // A result with no row has no table, so the line "0 rows" is the whole answer.
+    if (answer.rows.length > 0) {
+      const table = document.createElement("table");
+      for (const row of answer.rows) {
+        const tr = table.insertRow();
+        for (const value of row) {
+          const td = tr.insertCell();
+          td.textContent = value ?? "NULL";
+          if (value === null) td.className = "null";
+        }
       }
+      parts.push(table);
     }
-    parts.push(table);
   }
   if (note !== undefined) {
     const source = document.createElement("p");
@@ -177,19 +189,19 @@ fetch("score.json")
   .then((score) => {
     const count = (n) => n.toLocaleString("en-US");
     const percent = ((100 * score.passed) / score.applicable).toFixed(1);
-    // score.file has the names of the test files, with ", " between two names.
-    // One name goes into the sentence. More names would fill the first screen, so the sentence has their number.
-    const files = score.file.split(", ");
-    const what = files.length === 1 ? `SQLite's test file ${score.file}` : `${count(files.length)} of SQLite's test files`;
+    // A record of the harness is one statement or query of SQLite's test files, with the answer of SQLite.
+    // The sentence calls it a test query, and the commit of the measurement follows in smaller text.
     const commit = document.createElement("a");
     commit.href = `https://github.com/bettersandeep/lekha/commit/${encodeURIComponent(score.generated_from_commit)}`;
     commit.textContent = score.generated_from_commit.slice(0, 7);
+    const measured = document.createElement("small");
+    measured.className = "commit";
+    measured.append("Measured at commit ", commit, ".");
     document
       .getElementById("score")
       .append(
-        `Score: ${count(score.passed)} of ${count(score.applicable)} records of ${what} pass (${percent}%). Measured at commit `,
-        commit,
-        ".",
+        `${count(score.passed)} of ${count(score.applicable)} of SQLite's own test queries in this repo give SQLite's answer: ${percent}%. `,
+        measured,
       );
   })
   .catch((error) => {

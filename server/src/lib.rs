@@ -851,11 +851,13 @@ mod tests {
         for word in html.split_whitespace() {
             assert!(!(word.starts_with("on") && word.contains('=')), "{word}");
         }
-        // The only addresses of another host are the two links.
+        // The only addresses of another host are the three links: the factory, the project
+        // page and the source.
         assert_eq!(
             between(&html, "href=\"", "\""),
             [
                 "/page.css",
+                "https://github.com/bettersandeep/lekha/blob/main/docs/factory.png",
                 "https://bettersandeep.github.io/lekha/",
                 "https://github.com/bettersandeep/lekha"
             ]
@@ -873,12 +875,17 @@ mod tests {
             "<label for=\"sql\">",
             // The box holds a script, and has room for 6 lines.
             "<textarea id=\"sql\" rows=\"6\" ",
-            // On load, the box holds the example that makes a table and reads it with WHERE.
-            ">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), \
-             (3, 30); SELECT a, b FROM t WHERE b &gt; 10</textarea>",
-            // The hint is on its own line below the button, as on the project page.
+            // On load, the box holds the example with a table, `GROUP BY`, `ORDER BY` and `LIMIT`.
+            ">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), \
+             (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10\
+             </textarea>",
+            // The hint is one line below the button, as on the project page.
             "<p><button id=\"run\" type=\"button\">Run</button></p>\n\
-             <p class=\"hint\">Run also starts with Ctrl + Enter, or Cmd + Enter on a Mac.</p>\n",
+             <p class=\"hint\">Ctrl or Cmd + Enter also runs. \"Run\" sends the script to this \
+             server, which runs the engine.</p>\n<h3 id=\"result-title\">",
+            // Each run is one request, so the page says that each run starts with a new database.
+            "<p class=\"hint\">Each run starts with an empty database, so each example makes its \
+             own tables.</p>",
             "<div id=\"result\"",
             "<pre id=\"curl\">curl --data-binary ",
         ] {
@@ -913,106 +920,216 @@ mod tests {
         assert_eq!(PAGE_JS.matches("is longer than").count(), 1);
     }
 
-    /// Each example that the page says works gives rows, and each other one an error.
+    /// The heading of the list of examples that are not built yet.
+    const NOT_BUILT: &str = "<h3>Not built yet: these give a clear error, never a guess</h3>";
+
+    /// The two lists of examples of a page: the list "Examples that work" and the list that
+    /// is not built yet. Each one runs to the end of its `<ul>`.
+    fn lists(html: &str) -> (&str, &str) {
+        let (_, after) = html.split_once("<h3>Examples that work</h3>").unwrap();
+        let (works, after) = after.split_once(NOT_BUILT).unwrap();
+        let (not_built, _) = after.split_once("</ul>").unwrap();
+        (works, not_built)
+    }
+
+    /// The examples of one list: the name and the SQL of each one, with `&lt;` and `&gt;`
+    /// as `<` and `>`. Each item of the list must have this form.
+    fn examples(list: &str) -> Vec<(String, String)> {
+        let unescape = |text: &str| text.replace("&lt;", "<").replace("&gt;", ">");
+        let items: Vec<(String, String)> =
+            between(list, "<li><span class=\"name\">", "</button></li>")
+                .into_iter()
+                .map(|item| {
+                    let (name, sql) = item.split_once("</span><button type=\"button\">").unwrap();
+                    (unescape(name), unescape(sql))
+                })
+                .collect();
+        assert_eq!(items.len(), list.matches("<li>").count());
+        items
+    }
+
+    /// The examples that work, each with its name and the answer of SQLite 3.46.1 for its
+    /// statements, one by one in a new database (`yt sqlite`, 1 Dec 2026).
+    const PAGE_EXAMPLES: [(&str, &str, &str); 10] = [
+        (
+            "Group, count and sort",
+            "CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); \
+             SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10",
+            r#"[["2","1","5"],["1","2","30"]]"#,
+        ),
+        (
+            "Make a table and filter it with WHERE",
+            "CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
+             SELECT a, b FROM t WHERE b > 10",
+            r#"[["2","20"],["3","30"]]"#,
+        ),
+        (
+            "Sort and keep the first rows",
+            "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(3), (1), (4), (2); \
+             SELECT a FROM t ORDER BY a DESC LIMIT 2",
+            r#"[["4"],["3"]]"#,
+        ),
+        (
+            "Join two tables",
+            "CREATE TABLE t(a INTEGER); CREATE TABLE u(a INTEGER, b INTEGER); \
+             INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(1, 10), (2, 20), (2, 30); \
+             SELECT t.a, u.b FROM t CROSS JOIN u WHERE t.a = u.a ORDER BY u.b",
+            r#"[["1","10"],["2","20"],["2","30"]]"#,
+        ),
+        (
+            "Find rows with a subquery",
+            "CREATE TABLE t(a INTEGER); CREATE TABLE u(a INTEGER); \
+             INSERT INTO t VALUES(1), (2), (3); INSERT INTO u VALUES(2), (3), (4); \
+             SELECT a FROM t WHERE a IN (SELECT a FROM u) ORDER BY a",
+            r#"[["2"],["3"]]"#,
+        ),
+        (
+            "Choose a value with CASE",
+            "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(5), (50), (500); \
+             SELECT a, CASE WHEN a < 10 THEN 1 WHEN a < 100 THEN 2 ELSE 3 END FROM t",
+            r#"[["5","1"],["50","2"],["500","3"]]"#,
+        ),
+        (
+            "Division by zero gives NULL, as in SQLite",
+            "SELECT 1 / 0, 5 % 0",
+            "[[null,null]]",
+        ),
+        (
+            "Integer division drops the fraction, as in SQLite",
+            "SELECT 7 / 2, -7 / 2, 7 % -2",
+            r#"[["3","-3","1"]]"#,
+        ),
+        (
+            "A comparison with NULL gives NULL",
+            "SELECT 1 = NULL, NULL IS NULL, 2 <> 3",
+            r#"[[null,"1","1"]]"#,
+        ),
+        (
+            "Undo with ROLLBACK",
+            "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; \
+             INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t",
+            r#"[["1"]]"#,
+        ),
+    ];
+
+    /// Each example that the page says works gives the rows of SQLite, and each other one an
+    /// error.
     #[test]
     fn page_examples() {
-        let (works, not_built) = PAGE_HTML
-            .split_once("Examples that are not built yet")
-            .unwrap();
-        let examples = |html: &str| -> Vec<String> {
-            between(html, "<li><button type=\"button\">", "</button>")
-                .into_iter()
-                .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
-                .collect()
-        };
-        assert_eq!(examples(works).len(), 16);
-        for sql in examples(works) {
-            assert!(query_json(&sql).starts_with(r#"{"ok":true"#), "{sql}");
+        let (works, not_built) = lists(PAGE_HTML);
+        let expected: Vec<(String, String)> = PAGE_EXAMPLES
+            .iter()
+            .map(|(name, sql, _)| (name.to_string(), sql.to_string()))
+            .collect();
+        assert_eq!(examples(works), expected);
+        for (_, sql, rows) in PAGE_EXAMPLES {
+            assert_eq!(
+                query_json(sql),
+                format!(r#"{{"ok":true,"rows":{rows}}}"#),
+                "{sql}"
+            );
         }
-        // The four examples with a table: the first one, the one with `ORDER BY 1`, the one
-        // with `CROSS JOIN` and the last one, with groups. The rows are the answer of SQLite
-        // 3.46.1, and so is the 5 of `abs`.
-        assert_eq!(
-            [
-                &examples(works)[0],
-                &examples(works)[11],
-                &examples(works)[12],
-                &examples(works)[13],
-                &examples(works)[14]
-            ],
-            [
-                "CREATE TABLE t(a INTEGER, b INTEGER); \
-                 INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
-                 SELECT a, b FROM t WHERE b > 10",
-                "SELECT abs(-5)",
-                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); \
-                 SELECT a FROM t ORDER BY 1",
-                "CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); \
-                 INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); \
-                 SELECT a, b FROM t CROSS JOIN u",
-                "CREATE TABLE t(a INTEGER, b INTEGER); \
-                 INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); \
-                 SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10"
-            ]
-        );
-        assert_eq!(
-            query_json(&examples(works)[14]),
-            r#"{"ok":true,"rows":[["2","1","5"],["1","2","30"]]}"#
-        );
-        assert_eq!(
-            query_json(&examples(works)[0]),
-            r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
-        );
-        assert_eq!(
-            query_json(&examples(works)[11]),
-            r#"{"ok":true,"rows":[["5"]]}"#
-        );
-        assert_eq!(
-            query_json(&examples(works)[12]),
-            r#"{"ok":true,"rows":[["1"],["2"]]}"#
-        );
-        assert_eq!(
-            query_json(&examples(works)[13]),
-            r#"{"ok":true,"rows":[["1","10"],["1","20"],["2","10"],["2","20"]]}"#
-        );
         // On load, the box holds the first example that works.
         assert_eq!(
             between(PAGE_HTML, "autocomplete=\"off\">", "</textarea>"),
-            between(works, "<li><button type=\"button\">", "</button>")[..1]
+            [between(works, "<button type=\"button\">", "</button>")[0]]
         );
         // SQLite 3.46.1 gives 4 for the first one, the row 2 for the second one, and no row
         // and no error for the third one.
         assert_eq!(
             examples(not_built),
             [
-                "SELECT 1 << 2",
-                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
-                 UPDATE t SET a = 2; SELECT a FROM t",
-                "SAVEPOINT s"
+                ("The operator <<", "SELECT 1 << 2"),
+                (
+                    "Change a row with UPDATE",
+                    "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
+                     UPDATE t SET a = 2; SELECT a FROM t"
+                ),
+                ("A savepoint", "SAVEPOINT s")
             ]
+            .map(|(name, sql)| (name.to_string(), sql.to_string()))
         );
-        for sql in examples(not_built) {
+        for (_, sql) in examples(not_built) {
             assert!(query_json(&sql).starts_with(r#"{"ok":false"#), "{sql}");
         }
         assert_eq!(
-            query_json(&examples(not_built)[1]),
+            query_json(&examples(not_built)[1].1),
             r#"{"ok":false,"error":"statement 3: unsupported syntax at Word(\"UPDATE\")"}"#
         );
     }
 
-    /// The examples of the project page are the examples of this page.
+    /// The examples that left the page when the list became 10 examples. Each one keeps a
+    /// test here, with the answer of SQLite 3.46.1 (`yt sqlite`, 1 Dec 2026).
+    #[test]
+    fn examples_that_left_the_page_keep_their_answers() {
+        for (sql, rows) in [
+            ("SELECT NOT 0, NULL AND 0, NULL OR 1", r#"[["1","0","1"]]"#),
+            (
+                "SELECT 5 BETWEEN 1 AND 10, 3 IN (1, 2, 3), 4 NOT IN (1, NULL)",
+                r#"[["1","1",null]]"#,
+            ),
+            ("SELECT CASE WHEN 1 < 2 THEN 10 ELSE 20 END", r#"[["10"]]"#),
+            ("SELECT COALESCE(NULL, 5), NULLIF(3, 3)", r#"[["5",null]]"#),
+            (
+                "SELECT COUNT(*), COUNT(NULL), MAX(42)",
+                r#"[["1","0","42"]]"#,
+            ),
+            ("SELECT CAST(2 + 3 * 4 AS INTEGER) AS answer", r#"[["14"]]"#),
+            (
+                "SELECT AVG(7), CAST(7 AS REAL) / 2, CAST(1 AS REAL) / 3",
+                r#"[["7.0","3.5","0.333333333333333"]]"#,
+            ),
+            ("SELECT abs(-5)", r#"[["5"]]"#),
+            (
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); \
+                 SELECT a FROM t ORDER BY 1",
+                r#"[["1"],["2"]]"#,
+            ),
+            (
+                "CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); \
+                 INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); \
+                 SELECT a, b FROM t CROSS JOIN u",
+                r#"[["1","10"],["1","20"],["2","10"],["2","20"]]"#,
+            ),
+        ] {
+            assert_eq!(
+                query_json(sql),
+                format!(r#"{{"ok":true,"rows":{rows}}}"#),
+                "{sql}"
+            );
+            assert!(!PAGE_HTML.contains(&sql.replace('<', "&lt;")), "{sql}");
+        }
+    }
+
+    /// The project page and this page have the same lead, the same line about the factory and
+    /// the same two lists of examples.
     #[test]
     fn page_examples_are_those_of_the_project_page() {
         let site = include_str!("../../site/index.html");
-        let list = |html: &str| -> Vec<String> {
-            let (_, examples) = html.split_once("<h3>Examples that work</h3>").unwrap();
-            between(examples, "<li><button type=\"button\">", "</button>")
-                .into_iter()
-                .map(str::to_string)
-                .collect()
-        };
-        assert_eq!(list(PAGE_HTML), list(site));
-        assert_eq!(list(site).len(), 19);
+        let (works, not_built) = lists(site);
+        assert_eq!(lists(PAGE_HTML), (works, not_built));
+        assert!(examples(works).len() <= 10);
+        assert!(examples(not_built).len() >= 2);
+        for start in ["<p class=\"lead\">", "<p class=\"made\">"] {
+            let line = |html: &str| between(html, start, "</p>")[0].to_string();
+            assert_eq!(line(PAGE_HTML), line(site), "{start}");
+        }
+        // The lead is two sentences: what a person can do, and the rule.
+        assert_eq!(
+            between(site, "<p class=\"lead\">", "</p>")[0],
+            "Type SQL in your browser and get an answer, with no install. lekha gives the same \
+             answer as SQLite, and when it cannot answer, it says so and never guesses."
+        );
+        // Each name is there one time.
+        let mut names: Vec<String> = examples(works)
+            .into_iter()
+            .chain(examples(not_built))
+            .map(|(name, _)| name)
+            .collect();
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count);
     }
 
     /// The example of the page with a transaction. SQLite 3.46.1 gives the count 1: the
@@ -1020,13 +1137,14 @@ mod tests {
     /// `docs/sqlite-measurements.md` has the measurement.
     #[test]
     fn page_example_with_a_transaction() {
-        let (works, _) = PAGE_HTML
-            .split_once("Examples that are not built yet")
-            .unwrap();
+        let (works, _) = lists(PAGE_HTML);
         let sql = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; \
                    INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t";
-        let examples = between(works, "<li><button type=\"button\">", "</button>");
-        assert_eq!(examples.last(), Some(&sql));
+        let examples = examples(works);
+        assert_eq!(
+            examples.last(),
+            Some(&("Undo with ROLLBACK".to_string(), sql.to_string()))
+        );
         assert_eq!(query_json(sql), r#"{"ok":true,"rows":[["1"]]}"#);
         assert_eq!(
             query_json("SAVEPOINT s"),

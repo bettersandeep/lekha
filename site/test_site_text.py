@@ -66,32 +66,80 @@ class PageOrderTest(unittest.TestCase):
         self.assertIn('<img src="score-map.svg" alt="The score map: ', figure)
         self.assertIn("<figcaption>One square for each record of SQLite's test file", figure)
 
-    def test_the_header_says_how_lekha_is_built_after_the_lead(self):
-        lead = INDEX_HTML.index('<p class="lead">')
-        after_lead = INDEX_HTML.index("</p>\n", lead) + len("</p>\n")
-        paragraph = (
-            '<p>Built by a <a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">'
-            "software factory</a> named yantra: a label on a ticket starts one coding agent, "
-            "Qodo reviews the work before the commit, a runner checks the score and "
-            '<a href="https://github.com/bettersandeep/lekha/pulls?q=is%3Apr">opens the pull request</a>, '
-            "and a person merges.</p>\n"
-        )
-        self.assertTrue(INDEX_HTML.startswith(paragraph, after_lead))
-        self.assertLess(after_lead, INDEX_HTML.index("</header>"))
+    def test_the_score_map_is_in_a_box_of_360_pixels_at_most_that_scrolls(self):
+        figure = INDEX_HTML[INDEX_HTML.index("<figure>") : INDEX_HTML.index("</figure>")]
+        # The box holds the map, and the keyboard can reach it to scroll.
+        self.assertIn('<div class="map" tabindex="0" role="region" aria-label="', figure)
+        self.assertLess(figure.index('<div class="map"'), figure.index('<img src="score-map.svg"'))
+        self.assertLess(figure.index('<img src="score-map.svg"'), figure.index("</div>"))
+        # One rule for each width: it is not inside a media query.
+        rule = ".map {\n  max-height: 360px;\n  overflow-y: auto;\n"
+        self.assertIn(rule, SITE_CSS)
+        before = SITE_CSS[: SITE_CSS.index(rule)]
+        self.assertEqual(before.count("{"), before.count("}"))
+        # No other rule limits the height of the map.
+        self.assertEqual(SITE_CSS.count("max-height"), 1)
 
-    def test_below_1100_pixels_the_score_map_is_240_pixels_high_at_most(self):
-        # The rule is in the query that is the opposite of the query for two columns.
-        self.assertIn("@media (min-width: 1100px) {\n  main {\n    grid-template-columns: minmax(0, 1fr) auto;", SITE_CSS)
+    def test_the_lead_is_two_sentences_and_a_line_names_the_factory(self):
         self.assertIn(
-            "@media not all and (min-width: 1100px) {\n"
-            "  main > figure img {\n"
-            "    width: auto;\n"
-            "    max-width: 100%;\n"
-            "    max-height: 240px;\n"
-            "  }\n"
-            "}\n",
-            SITE_CSS,
+            '<p class="lead">Type SQL in your browser and get an answer, with no install. '
+            "lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>\n"
+            '<p class="made">AI coding agents wrote the code, in a '
+            '<a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> '
+            "named yantra.</p>\n",
+            INDEX_HTML,
         )
+        self.assertLess(INDEX_HTML.index('<p class="made">'), INDEX_HTML.index("</header>"))
+
+
+def between(text, start, end):
+    """The parts of text that are between start and the next end."""
+    return [part.split(end, 1)[0] for part in text.split(start)[1:]]
+
+
+class FirstScreenTest(unittest.TestCase):
+    def test_the_score_line_uses_plain_words_and_keeps_the_commit_in_smaller_text(self):
+        self.assertIn("of SQLite's own test queries in this repo give SQLite's answer: ${percent}%. ", SITE_JS)
+        self.assertIn('measured.className = "commit";', SITE_JS)
+        self.assertIn('measured.append("Measured at commit ", commit, ".");', SITE_JS)
+        self.assertIn('document.createElement("small")', SITE_JS)
+        self.assertNotIn("Score: ", SITE_JS)
+        self.assertNotIn("records of ${what}", SITE_JS)
+
+    def test_a_result_says_how_many_rows_it_has(self):
+        self.assertIn('return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;', SITE_JS)
+        self.assertIn("rows.textContent = rowCount(answer.rows.length);", SITE_JS)
+
+    def test_an_error_has_a_style_of_its_own(self):
+        rule = SITE_CSS[SITE_CSS.index(".error {") :]
+        rule = rule[: rule.index("}")]
+        self.assertIn("border-left-width: 4px;", rule)
+        self.assertIn("color: var(--error);", rule)
+
+    def test_the_hint_under_the_buttons_is_one_paragraph_and_names_the_pi(self):
+        buttons = '<p><button id="run" type="button">Run</button> <button id="pi" type="button">Ask the Pi</button></p>\n'
+        after = INDEX_HTML[INDEX_HTML.index(buttons) + len(buttons) :]
+        self.assertTrue(
+            after.startswith(
+                '<p class="hint">Ctrl or Cmd + Enter also runs. "Ask the Pi" runs it on a Raspberry Pi.</p>\n'
+                '<h3 id="result-title">Result</h3>\n'
+            )
+        )
+
+    def test_each_example_has_a_name_and_the_list_that_works_has_10_at_most(self):
+        works = INDEX_HTML[INDEX_HTML.index("<h3>Examples that work</h3>") :]
+        works, not_built = works.split("<h3>Not built yet: these give a clear error, never a guess</h3>", 1)
+        not_built = not_built[: not_built.index("</ul>")]
+        for part, least, most in [(works, 1, 10), (not_built, 2, None)]:
+            items = between(part, "<li>", "</li>")
+            self.assertGreaterEqual(len(items), least)
+            if most is not None:
+                self.assertLessEqual(len(items), most)
+            for item in items:
+                self.assertRegex(item, r'^<span class="name">[^<>]+</span><button type="button">[^<>]+</button>$')
+
+    def test_the_page_runs_the_sql_of_the_box_on_load(self):
+        self.assertIn("for (const query of queries.length ? queries : [sql.value]) {", SITE_JS)
 
 
 if __name__ == "__main__":

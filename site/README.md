@@ -4,10 +4,13 @@ The demo site of lekha.
 It has three parts: the playground page, the score map and the history of the score.
 That is their order in `index.html`, after the header: the section "Try it", the score map, and "How the score grew".
 The order in the file is the order for a screen reader and for the keyboard.
-The header says what lekha is, and one paragraph after the lead says how the factory named yantra builds it.
+The header has a lead of two sentences: a person can type SQL in the browser and get an answer with no install, and the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
+A line after the lead says that AI coding agents wrote the code, and links to the picture of the factory named yantra.
+Then the score in plain words: how many of SQLite's own test queries in this repo give SQLite's answer, as a number and a percent, with the commit of the measurement in smaller text.
 
 - At a width of 1100 pixels or more, the page has two columns: "Try it" on the left, the score map and the history on the right.
-- Below 1100 pixels the page is one column in the order of the file. There the score map is 240 pixels high at most, and its width follows its height, so the whole map is visible.
+- Below 1100 pixels the page is one column in the order of the file.
+- At each width the score map is in a box that is 360 pixels high at most, with its border, and the box scrolls. The keyboard can reach the box. The map keeps its text alternative and its caption.
 
 The workflow `.github/workflows/pages.yml` builds the site and publishes it with GitHub Pages on each push to `main`.
 
@@ -156,10 +159,28 @@ One run has two limits. The server of `server/` has the same two numbers, so "Ru
 
 The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other `SELECT` does.
 
-The list "Examples that work" has five scripts with a table: the first one makes a table, adds three rows and reads them with `WHERE`, one sorts the rows of a table with `ORDER BY 1`, one reads two tables with `CROSS JOIN`, one counts and sums the rows of each group with `GROUP BY`, `ORDER BY a DESC` and `LIMIT 10`, and the last one adds two rows in a transaction, undoes them with `ROLLBACK` and gives the count 1.
-On load, the box holds the first example, and the page runs it.
-The list "Examples that are not built yet" has `SELECT 1 << 2`, an `UPDATE` of a table and `SAVEPOINT s`.
-A test of `wasm/` runs each example of the two lists.
+A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
+An error is a box with a thick left border in the colour of an error, so it does not look like a result.
+One line below the buttons says that Ctrl or Cmd + Enter also runs, and that "Ask the Pi" runs the script on a Raspberry Pi.
+
+Each example has a short name above its SQL. A click on the SQL puts it in the box and runs it.
+The list "Examples that work" has 10 examples:
+
+- "Group, count and sort": a table, `count(*)` and `sum(b)` with `GROUP BY`, `ORDER BY a DESC` and `LIMIT 10`.
+- "Make a table and filter it with WHERE".
+- "Sort and keep the first rows": `ORDER BY a DESC LIMIT 2`.
+- "Join two tables": `CROSS JOIN` with a `WHERE` on the two tables.
+- "Find rows with a subquery": `IN (SELECT ...)`.
+- "Choose a value with CASE".
+- "Division by zero gives NULL, as in SQLite".
+- "Integer division drops the fraction, as in SQLite".
+- "A comparison with NULL gives NULL".
+- "Undo with ROLLBACK": two rows in a transaction, undone, and the count 1.
+
+On load, the box holds the first example, and the page runs it, so the first screen shows a result.
+The list "Not built yet: these give a clear error, never a guess" has `SELECT 1 << 2`, an `UPDATE` of a table and `SAVEPOINT s`.
+A test of `wasm/` runs each example of the two lists, and checks the rows of each example that works against the answer of SQLite.
+The examples that left the page when the list became 10 keep a test in `server/src/lib.rs`: `examples_that_left_the_page_keep_their_answers`.
 
 The engine crate forbids `unsafe` and has no dependency.
 So `wasm/` is a separate crate with its own `Cargo.lock`.

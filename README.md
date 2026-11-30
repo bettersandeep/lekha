@@ -981,7 +981,9 @@ The server keeps nothing after a request.
 `site/` holds the live page.
 The section "How the score grew" shows the score after each merged pull request, and the pull requests of each day of the hackathon.
 `site/README.md` has the two files that it reads, and the script that makes one of them.
-The box holds a script: one statement, or more with a `;` between them. Five of its examples make a table and read it, and one of them undoes two rows with `ROLLBACK`.
+The box holds a script: one statement, or more with a `;` between them. On load, it holds a script with a table, `GROUP BY`, `ORDER BY` and `LIMIT`, and the page runs it.
+The list "Examples that work" has 10 examples, each with a short name: tables, `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`, `CROSS JOIN`, a subquery, `CASE`, the rules of NULL and of division, and `ROLLBACK`.
+The list "Not built yet" has three scripts that give an error today. A result says how many rows it has.
 The button "Run" runs the script in the engine in the browser, on a new database.
 The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
 The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.

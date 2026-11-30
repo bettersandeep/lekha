@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="A small SQL engine written by AI coding agents, checked against SQLite's own tests. It runs in your browser.">
+<meta name="description" content="Type SQL in your browser and get an answer, with no install. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.">
 <title>lekha: a SQL engine written by AI coding agents</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="site.css">
@@ -13,50 +13,45 @@
 <main>
 <header>
 <h1>lekha</h1>
-<p class="lead">A small SQL engine written by AI coding agents, checked against SQLite's own tests. It runs in your browser.</p>
-<p>Built by a <a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> named yantra: a label on a ticket starts one coding agent, Qodo reviews the work before the commit, a runner checks the score and <a href="https://github.com/bettersandeep/lekha/pulls?q=is%3Apr">opens the pull request</a>, and a person merges.</p>
+<p class="lead">Type SQL in your browser and get an answer, with no install. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>
+<p class="made">AI coding agents wrote the code, in a <a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> named yantra.</p>
 <p id="score"></p>
-<p class="links"><a href="https://github.com/bettersandeep/lekha">Source on GitHub</a> <a href="https://github.com/bettersandeep/lekha/blob/main/AGENTS.md">The rules for the agents: AGENTS.md</a></p>
+<p class="links"><a href="https://github.com/bettersandeep/lekha">Source on GitHub</a> <a href="https://github.com/bettersandeep/lekha/blob/main/AGENTS.md">Rules for the agents</a></p>
 </header>
 <section class="play" aria-labelledby="try">
 <h2 id="try">Try it</h2>
 <label for="sql">SQL script: one statement, or more with a ; between them</label>
-<textarea id="sql" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b &gt; 10</textarea>
+<textarea id="sql" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10</textarea>
 <p><button id="run" type="button">Run</button> <button id="pi" type="button">Ask the Pi</button></p>
-<p class="hint">Run also starts with Ctrl + Enter, or Cmd + Enter on a Mac.</p>
-<p class="hint">"Run" uses the engine in your browser. "Ask the Pi" sends the script to the same engine on a Raspberry Pi. Each run starts with a new database and shows the rows of the last statement. Nothing is kept after a run, so a table lives for one run.</p>
+<p class="hint">Ctrl or Cmd + Enter also runs. "Ask the Pi" runs it on a Raspberry Pi.</p>
 <h3 id="result-title">Result</h3>
 <div id="result" role="status" aria-labelledby="result-title"></div>
 <h3>Examples that work</h3>
+<p class="hint">Each run starts with an empty database, so each example makes its own tables.</p>
 <ul class="examples">
-<li><button type="button">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b &gt; 10</button></li>
-<li><button type="button">SELECT 7 / 2, -7 / 2, 7 % -2</button></li>
-<li><button type="button">SELECT 1 / 0, 5 % 0</button></li>
-<li><button type="button">SELECT 1 = NULL, NULL IS NULL, 2 &lt;&gt; 3</button></li>
-<li><button type="button">SELECT NOT 0, NULL AND 0, NULL OR 1</button></li>
-<li><button type="button">SELECT 5 BETWEEN 1 AND 10, 3 IN (1, 2, 3), 4 NOT IN (1, NULL)</button></li>
-<li><button type="button">SELECT CASE WHEN 1 &lt; 2 THEN 10 ELSE 20 END</button></li>
-<li><button type="button">SELECT COALESCE(NULL, 5), NULLIF(3, 3)</button></li>
-<li><button type="button">SELECT COUNT(*), COUNT(NULL), MAX(42)</button></li>
-<li><button type="button">SELECT CAST(2 + 3 * 4 AS INTEGER) AS answer</button></li>
-<li><button type="button">SELECT AVG(7), CAST(7 AS REAL) / 2, CAST(1 AS REAL) / 3</button></li>
-<li><button type="button">SELECT abs(-5)</button></li>
-<li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); SELECT a FROM t ORDER BY 1</button></li>
-<li><button type="button">CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); SELECT a, b FROM t CROSS JOIN u</button></li>
-<li><button type="button">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10</button></li>
-<li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t</button></li>
+<li><span class="name">Group, count and sort</span><button type="button">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10</button></li>
+<li><span class="name">Make a table and filter it with WHERE</span><button type="button">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b &gt; 10</button></li>
+<li><span class="name">Sort and keep the first rows</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(3), (1), (4), (2); SELECT a FROM t ORDER BY a DESC LIMIT 2</button></li>
+<li><span class="name">Join two tables</span><button type="button">CREATE TABLE t(a INTEGER); CREATE TABLE u(a INTEGER, b INTEGER); INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(1, 10), (2, 20), (2, 30); SELECT t.a, u.b FROM t CROSS JOIN u WHERE t.a = u.a ORDER BY u.b</button></li>
+<li><span class="name">Find rows with a subquery</span><button type="button">CREATE TABLE t(a INTEGER); CREATE TABLE u(a INTEGER); INSERT INTO t VALUES(1), (2), (3); INSERT INTO u VALUES(2), (3), (4); SELECT a FROM t WHERE a IN (SELECT a FROM u) ORDER BY a</button></li>
+<li><span class="name">Choose a value with CASE</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(5), (50), (500); SELECT a, CASE WHEN a &lt; 10 THEN 1 WHEN a &lt; 100 THEN 2 ELSE 3 END FROM t</button></li>
+<li><span class="name">Division by zero gives NULL, as in SQLite</span><button type="button">SELECT 1 / 0, 5 % 0</button></li>
+<li><span class="name">Integer division drops the fraction, as in SQLite</span><button type="button">SELECT 7 / 2, -7 / 2, 7 % -2</button></li>
+<li><span class="name">A comparison with NULL gives NULL</span><button type="button">SELECT 1 = NULL, NULL IS NULL, 2 &lt;&gt; 3</button></li>
+<li><span class="name">Undo with ROLLBACK</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t</button></li>
 </ul>
-<h3>Examples that are not built yet</h3>
-<p class="hint">The engine gives an error for each input that it does not support. It never gives a guess.</p>
+<h3>Not built yet: these give a clear error, never a guess</h3>
 <ul class="examples">
-<li><button type="button">SELECT 1 &lt;&lt; 2</button></li>
-<li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); UPDATE t SET a = 2; SELECT a FROM t</button></li>
-<li><button type="button">SAVEPOINT s</button></li>
+<li><span class="name">The operator &lt;&lt;</span><button type="button">SELECT 1 &lt;&lt; 2</button></li>
+<li><span class="name">Change a row with UPDATE</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); UPDATE t SET a = 2; SELECT a FROM t</button></li>
+<li><span class="name">A savepoint</span><button type="button">SAVEPOINT s</button></li>
 </ul>
 </section>
 <figure>
+<div class="map" tabindex="0" role="region" aria-label="The score map. The box scrolls.">
 <img src="score-map.svg" alt="The score map: one square for each test record, green when lekha gives the same answer as SQLite.">
-<figcaption>One square for each record of SQLite's test file, in file order. A green square passes. An amber square fails.</figcaption>
+</div>
+<figcaption>One square for each record of SQLite's test file, in file order. A green square passes. An amber square fails. Scroll the box to see all of them.</figcaption>
 </figure>
 <section class="journey" aria-labelledby="journey">
 <h2 id="journey">How the score grew</h2>

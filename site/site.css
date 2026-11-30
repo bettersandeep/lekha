@@ -91,25 +91,29 @@ figure {
   width: 652px;
   max-width: 100%;
 }
-img {
-  display: block;
-  width: 100%;
+/* The map is far taller than a screen. At each width its box is 360px high at most, with its border, and scrolls. */
+.map {
+  max-height: 360px;
+  overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-/* Below 1100px the map is 240px high at most, with its border. This query is the opposite of the one for a wide screen. */
-/* The width follows the height, so the whole map is visible and keeps its shape. */
-@media not all and (min-width: 1100px) {
-  main > figure img {
-    width: auto;
-    max-width: 100%;
-    max-height: 240px;
-  }
+img {
+  display: block;
+  width: 100%;
 }
 figcaption,
-.hint {
+.hint,
+.commit,
+.count {
   color: var(--dim);
   font-size: 0.875rem;
+}
+.commit {
+  font-size: 0.8125rem;
+}
+.count {
+  margin-bottom: 4px;
 }
 figcaption {
   margin-top: 8px;
@@ -185,8 +189,12 @@ td {
   color: var(--dim);
   font-style: italic;
 }
+/* An error is a box with a thick left border in the colour of an error. A result is a line with the count and a table. */
 .error {
-  padding-top: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--error);
+  border-left-width: 4px;
+  border-radius: 6px;
   color: var(--error);
   overflow-wrap: anywhere;
 }
@@ -288,8 +296,30 @@ details > .scroll {
   padding: 0;
   list-style: none;
 }
+/* Each example is its name, then its SQL on a button. */
+.examples li {
+  display: grid;
+  gap: 2px;
+}
+.examples .name {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
 .examples button {
   width: 100%;
   text-align: left;
   overflow-wrap: anywhere;
+}
+/* On a small screen the first screen holds the box, the buttons and the result of the SQL that runs on load. */
+@media (max-width: 599px) {
+  main {
+    gap: 16px;
+    padding-top: 16px;
+  }
+  .lead {
+    font-size: 1rem;
+  }
+  #result-title {
+    margin-top: 12px;
+  }
 }

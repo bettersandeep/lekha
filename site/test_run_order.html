@@ -23,7 +23,9 @@ frame.addEventListener("load", async () => {
   // The run that the page starts on load is older too. Wait until the engine is there and that run ends.
   await real("SELECT 1");
   await new Promise((resolve) => setTimeout(resolve, 100));
-  const shown = frame.contentDocument.getElementById("result").textContent;
+  // The result is the line "1 row" and the table. The table has the value of the run.
+  const table = frame.contentDocument.querySelector("#result table");
+  const shown = table === null ? frame.contentDocument.getElementById("result").textContent : table.textContent;
   document.getElementById("verdict").textContent =
     shown === "newer" ? "PASS" : `FAIL: the page shows "${shown}", not "newer"`;
 });

@@ -181,6 +181,9 @@ It is not in `CHECKS`, because it needs two containers and more mounts than the 
   `yt check` and `yt compare <n>` check only the exit code of `compare.py`: `yt` does not have the baseline of `origin/main`.
 - A failure gives a fix round like each other check.
   The file of the round has the reason and the report of `compare.py` with `--show 20`.
+- One failure gives no fix round: exit code 3 of `compare.py`, which says that the SQLite of the image is not its oracle.
+  The agent cannot fix that, so the run ends `needs-human`.
+  It happens when `ci/compare/compare.py` moves to a new SQLite and `COMPARE_IMAGE` of the runner does not.
 - The pull request body and the comment on the issue get one line: `Comparison with SQLite: agree <a> (main <a0>), wrong <w> (main <w0>), crash <c>`.
   The numbers are the sums of the groups.
 - Each container has the time limit of 30 minutes.

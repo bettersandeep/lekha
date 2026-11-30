@@ -2401,6 +2401,17 @@ class ChecksTest(unittest.TestCase):
         with self.assertRaises(runner.NeedsHuman) as stop:
             self.checks(fail="/compare/compare.py", code=125)
         self.assertIn("Docker could not start the check `compare with SQLite`", str(stop.exception))
+        # Exit code 3 of compare.py is the wrong SQLite in the image. It is not a fix round for the agent.
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            self.checks(fail="/compare/compare.py", code=3)
+        self.assertIn("does not have the SQLite of compare.py: the error", str(stop.exception))
+
+    def test_a_failed_round_does_not_keep_the_comparison_of_an_earlier_round(self):
+        failed, calls, run = self.checks()
+        self.assertEqual((failed, run.comparison is None), (None, False))
+        # The next round fails at the scope, before the comparison.
+        run.git = lambda *args: (0, "LICENSE\n", "")
+        self.assertEqual((run.checks(["src/"])[0], run.comparison), ("scope", None))
 
 
 class CompareTest(unittest.TestCase):

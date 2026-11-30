@@ -664,16 +664,19 @@ pub struct Limits {
     /// The highest number of row combinations that the `SELECT`s of the database read.
     pub combination_limit: Option<u64>,
     /// The row combinations that the `SELECT`s of the database read so far. No statement
-    /// and no script sets it back, so it adds up over each call on one database.
+    /// that works and no script sets it back, so it adds up over each call on one database.
+    /// A statement that is an error adds nothing: `run` has the rule.
     combinations: u64,
-    /// The highest number of rows in the result of one `SELECT`.
+    /// The highest number of rows in the result of one `SELECT`. The rows of a subquery are
+    /// not counted.
     pub result_row_limit: Option<usize>,
 }
 
 impl Limits {
-    /// Counts the row combinations of one `SELECT` with `FROM`, before it reads them. A `SELECT`
-    /// that takes the count above the limit is an error, and it reads none. The count then stays
-    /// as it is. `combinations` is `None` for a number that does not fit 64 bits. Such a number
+    /// Counts the row combinations of one run of a `SELECT` with `FROM`, before it reads them:
+    /// the statement, or one run of a subquery. A run that takes the count above the limit is
+    /// an error, and it reads none. `run` then sets the count back to the number of before the
+    /// statement. `combinations` is `None` for a number that does not fit 64 bits. Such a number
     /// is above each limit, also above the largest one, and so is a count that does not fit after
     /// the addition. A `SELECT` that reads no row combination is never an error.
     /// With no limit, the count stops at the largest number of 64 bits.
@@ -707,7 +710,7 @@ impl Limits {
 
     /// The error for a result that has `rows` rows, when that is above the limit.
     /// A `SELECT` with `FROM` calls this before it adds a row, so its result never has more
-    /// rows than the limit.
+    /// rows than the limit. A subquery does not call it: `Compute::result_rows` has the rule.
     fn result_rows(&self, rows: usize) -> Result<(), Error> {
         match self.result_row_limit {
             Some(limit) if rows > limit => {
@@ -782,10 +785,26 @@ pub fn execute_script(
 }
 
 /// Runs the tokens of one statement and returns its result rows.
-/// Only a `SELECT` gives rows. The first word says which statement it is.
+/// A statement that is an error adds nothing to the count of row combinations: the count
+/// goes back to the number of before the statement, also when a subquery or the `SELECT`
+/// of an `INSERT` counted before the error. This is a rule of this engine, not of SQLite.
+fn run(
+    tables: &mut Vec<Table>,
+    limits: &mut Limits,
+    tokens: Vec<Token<'_>>,
+) -> Result<Vec<Vec<Value>>, Error> {
+    let before = limits.combinations;
+    let result = statement(tables, limits, tokens);
+    if result.is_err() {
+        limits.combinations = before;
+    }
+    result
+}
+
+/// The work of `run`. Only a `SELECT` gives rows. The first word says which statement it is.
 /// A `SELECT` with the keyword `FROM` outside of parentheses is a `SELECT` with `FROM`.
 /// No expression of this engine has that keyword outside of the parentheses of a subquery.
-fn run(
+fn statement(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
     tokens: Vec<Token<'_>>,
@@ -821,8 +840,8 @@ fn run(
             remove::delete(tables, tokens)?;
             Ok(Vec::new())
         }
-        // A `SELECT` without `FROM` reads no table, so it adds nothing to the count of row
-        // combinations. Its result has one row.
+        // A `SELECT` without `FROM` reads no table, so it adds only the row combinations of
+        // its subqueries to the count. Its result has one row.
         _ => tables::select_from(tables, limits, tokens),
     }
 }

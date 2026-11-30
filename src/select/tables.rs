@@ -808,7 +808,20 @@ pub(super) fn select_cells<'a>(
 ) -> Result<Vec<Vec<Cell>>, Error> {
     let mut parser = Parser::new(tokens);
     parser.database = Some(tables);
-    Plan::prepare(parser, tables, columns)?.run(limits, &[], usize::MAX, false)
+    Plan::prepare(parser, tables, columns)?.run(limits, &[], Need::Result)
+}
+
+/// What the caller of `Plan::run` needs of the rows of the `SELECT`.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Need {
+    /// Each row, as the result of a statement. Only here the limit of result rows counts.
+    Result,
+    /// Each row, for the subquery of an `IN`.
+    Each,
+    /// The first row, for a subquery that is an operand: `first` has the rule.
+    First,
+    /// A row with no value for a row that is there, for the subquery of an `EXISTS`.
+    Presence,
 }
 
 /// A `SELECT` that is read to its end and checked, and that read no row yet. `run` gives its
@@ -912,34 +925,43 @@ impl<'a> Plan<'a> {
     /// The rows of the `SELECT`: one for each combination of one row of each table, with the
     /// first table of the `FROM` as the outer loop. The `WHERE` keeps a row when it is true
     /// (section 2.2 of https://www.sqlite.org/lang_select.html), and the items are computed
-    /// only then. `outer` is the row of the query around a subquery. With no aggregate
-    /// function, `GROUP BY` or `ORDER BY`, it stops after `enough` rows, for a subquery.
-    /// `presence` is for an `EXISTS`: with no `GROUP BY`, a row is then a row with no value,
-    /// and no item and no `ORDER BY` is computed, as in SQLite.
+    /// only then. `outer` is the row of the query around a subquery, and `need` says what
+    /// the caller needs. For `Need::Presence` a row is a row with no value: no item and no
+    /// `ORDER BY` is computed, as in SQLite, and the `WHERE`, the arguments of the aggregate
+    /// functions and the `HAVING` are. For `Need::First` the result is one row at most.
     /// Measurements: `docs/sqlite-measurements.md`, sections `select_from` and `Plan::run`.
     pub(super) fn run(
         &self,
         limits: &mut Limits,
         outer: &[Cell],
-        enough: usize,
-        presence: bool,
+        need: Need,
     ) -> Result<Vec<Vec<Cell>>, Error> {
         let tree = &self.parser.tree;
         let items = &self.items;
+        let presence = need == Need::Presence;
         let mut compute = Compute::new(tree);
         compute.limits = Some(limits);
+        compute.result_limit = need == Need::Result;
         compute.subqueries = &self.parser.subqueries;
         compute.outer = outer;
         let mut result = Vec::new();
         let Some(picked) = &self.picked else {
             // A `SELECT` without `FROM` has one row, and an aggregate function sees one value.
-            // An `EXISTS` computes an aggregate function, so its items are computed then.
-            let plain = items.iter().all(|item| match item {
-                Item::Columns(_) => true,
-                Item::Expr(id) => aggregate::find(tree, *id).aggregates.is_empty(),
-            });
-            if presence && plain {
-                present(&compute, &mut result)?;
+            // An `EXISTS` computes the arguments of the aggregate functions and no item.
+            if presence {
+                for item in items {
+                    let Item::Expr(id) = item else {
+                        continue;
+                    };
+                    for aggregate in aggregate::find(tree, *id).aggregates {
+                        if let Expr::Start(Start::Call { args, .. }) = tree.get(aggregate) {
+                            for arg in args {
+                                compute.needed(*arg)?;
+                            }
+                        }
+                    }
+                }
+                result.push(Vec::new());
             } else {
                 emit(&mut compute, items, None, &mut result)?;
             }
@@ -957,13 +979,17 @@ impl<'a> Plan<'a> {
             }
             None => None,
         };
-        // The rows of an `EXISTS` with no `GROUP BY` have no value, so no `ORDER BY` sorts them.
-        let presence = presence && groups.is_none();
+        // The rows of an `EXISTS` have no value, so no `ORDER BY` sorts them.
         let sorted = !presence && !self.order.is_empty();
-        let enough = if aggregates.is_none() && groups.is_none() && !sorted {
-            enough
-        } else {
-            usize::MAX
+        // The number of rows after which the loop stops. An aggregate function, a `GROUP BY`
+        // and an `ORDER BY` need each row combination. An operand needs one row when the
+        // order of the rows is sure, and if not, two rows show that the first is not sure.
+        let enough = match need {
+            _ if aggregates.is_some() || groups.is_some() || sorted => usize::MAX,
+            Need::Result | Need::Each => usize::MAX,
+            Need::Presence => 1,
+            Need::First if insert_order(picked) => 1,
+            Need::First => 2,
         };
         let mut seen = self.distinct.then(HashSet::new);
         compute.aggregates = Some(Vec::new());
@@ -995,7 +1021,7 @@ impl<'a> Plan<'a> {
                 } else if let Some(groups) = &mut groups {
                     groups.add(&compute.row)?;
                 } else if presence {
-                    present(&compute, &mut result)?;
+                    result.push(Vec::new());
                 } else {
                     emit(&mut compute, items, seen.as_mut(), &mut result)?;
                 }
@@ -1021,34 +1047,67 @@ impl<'a> Plan<'a> {
             compute.row.clear();
             compute.aggregates = Some(aggregates.values()?);
             if presence {
-                present(&compute, &mut result)?;
+                result.push(Vec::new());
             } else {
                 emit(&mut compute, items, None, &mut result)?;
             }
         }
         if let Some(groups) = groups {
-            result = groups.rows(&mut compute, items, seen)?;
+            result = groups.rows(&mut compute, items, seen, presence)?;
         }
         // The sort is after `DISTINCT`, `GROUP BY` and `HAVING`.
         if sorted {
             order::sort(&mut result, &self.order)?;
         }
+        if need == Need::First {
+            first(&mut result, sorted)?;
+        }
         Ok(result)
     }
 }
 
-/// Adds a row with no value to `result`, for an `EXISTS`: SQLite computes no item there.
-/// Measurements: `docs/sqlite-measurements.md`, section `Plan::run`.
-fn present(compute: &Compute<'_, '_>, result: &mut Vec<Vec<Cell>>) -> Result<(), Error> {
-    compute.result_rows(result.len() + 1)?;
-    result.push(Vec::new());
+/// True when the rows of a `SELECT` on these tables, with no `GROUP BY` and no `ORDER BY`,
+/// come in the same order here and in SQLite 3.46.1: one table with no primary key and no
+/// index, whose rows both read in the order of their inserts. SQLite reads a table with an
+/// `INTEGER PRIMARY KEY` in the order of the key, and can read an index in place of a table.
+/// Measurements: `docs/sqlite-measurements.md`, section `first`.
+fn insert_order(picked: &[&Table]) -> bool {
+    matches!(picked, [table] if table.primary_key.is_none() && table.indexes.is_empty())
+}
+
+/// Keeps the first row of the rows of a subquery that is an operand: SQLite gives the value
+/// of the first row. `sorted` is true after an `ORDER BY`: the first row is then sure when
+/// each row that is equal to it in the order is the same value. With no `ORDER BY`, the
+/// caller stopped at one row when `insert_order` is true. Two rows or more with a first
+/// row that is not sure are an error. SQLite gives a value.
+/// Measurements: `docs/sqlite-measurements.md`, section `first`.
+fn first(rows: &mut Vec<Vec<Cell>>, sorted: bool) -> Result<(), Error> {
+    // The same value and the same type: 1 and 1.0 are equal in the order and not the same.
+    let same = |left: Option<&Cell>, right: Option<&Cell>| match (left, right) {
+        (Some(Cell::Real(left)), Some(Cell::Real(right))) => left.to_bits() == right.to_bits(),
+        _ => left == right,
+    };
+    let sure = match rows.split_first() {
+        None => true,
+        Some((first, rest)) if sorted => rest
+            .iter()
+            .take_while(|row| row.first().map(key) == first.first().map(key))
+            .all(|row| same(row.first(), first.first())),
+        Some((_, rest)) => rest.is_empty(),
+    };
+    if !sure {
+        let error = "a subquery with more than one row is not supported";
+        return Err(Error(error.to_string()));
+    }
+    rows.truncate(1);
     Ok(())
 }
 
 /// Adds the row of the items for the row of `compute` to `result`.
 /// `seen` is the set of a `DISTINCT`: a row that an earlier row equals is not added.
-/// The statement stops at the first row above the limit of the database, so the result and
-/// the set of `DISTINCT` do not grow with the number of row combinations.
+/// A statement stops at the first row above the limit of the database, so its result and
+/// the set of `DISTINCT` do not grow with the number of row combinations. The rows of a
+/// subquery do not count for that limit: `Compute::result_rows` has the rule.
 pub(super) fn emit(
     compute: &mut Compute<'_, '_>,
     items: &[Item],

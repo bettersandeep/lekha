@@ -33,6 +33,15 @@ impl Deferred {
         })
     }
 
+    /// The value of a computation whose error is an error in SQLite too, or one that the
+    /// result always needs here. The error stays: no `IN` removes it. The value is then NULL.
+    pub(super) fn stays(&mut self, result: Result<Option<Num>, Error>) -> Option<Num> {
+        result.unwrap_or_else(|error| {
+            self.errors.push((error, true));
+            None
+        })
+    }
+
     /// The number of errors that are kept. Each later error is after this mark.
     pub(super) fn mark(&self) -> usize {
         self.errors.len()
@@ -72,16 +81,6 @@ impl Cell {
             None => Cell::Null,
             Some(Num::Int(integer)) => Cell::Int(integer),
             Some(Num::Real(real)) => Cell::Real(real),
-        }
-    }
-
-    /// A result value as a cell.
-    pub(super) fn from_value(value: Value) -> Cell {
-        match value {
-            Value::Null => Cell::Null,
-            Value::Integer(integer) => Cell::Int(integer),
-            Value::Real(real) => Cell::Real(real),
-            Value::Text(text) => Cell::Text(Arc::from(text)),
         }
     }
 
@@ -143,14 +142,6 @@ impl Num {
         match self {
             Num::Int(i) => i,
             Num::Real(r) => r as i64,
-        }
-    }
-
-    /// The result value of a statement.
-    pub(super) fn value(self) -> Value {
-        match self {
-            Num::Int(i) => Value::Integer(i),
-            Num::Real(r) => Value::Real(r),
         }
     }
 }

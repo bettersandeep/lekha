@@ -16,7 +16,7 @@ use super::aggregate;
 use super::group::Grouping;
 use super::index::{self, Index, NewKeys};
 use super::limit::{Cut, Limit};
-use super::order::{self, Order};
+use super::order::{self, Order, Top};
 use super::subquery;
 use super::value::{Cell, text_in_expression};
 use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Num, Parser, Start, is_keyword};
@@ -1123,21 +1123,43 @@ impl<'a> Plan<'a> {
         if cut.is_some_and(Cut::no_row) {
             return Ok(Vec::new());
         }
-        // True when the engine and SQLite read the row combinations in the same order, and
-        // true when the rows before a sort are in the same order too.
-        let scan_ordered = insert_order(picked);
-        let ordered = scan_ordered && !self.grouping.as_ref().is_some_and(Grouping::by);
+        // With a `LIMIT`, the engine reads a table with an `INTEGER PRIMARY KEY` in the order
+        // of the key, as SQLite does: `keyed` has the rows of each such table in that order.
+        let mut keyed: Vec<Option<Vec<usize>>> = Vec::new();
+        if cut.is_some() {
+            for table in picked {
+                keyed.push(key_order(table)?);
+            }
+        }
+        // `known`: the engine and SQLite read the row combinations in the same order.
+        // `inserted` is the rule of before ticket #205, for a `SELECT` with no `LIMIT`.
+        let known = same_order(picked, self.filter.is_some(), cut.is_some());
+        let inserted = insert_order(picked);
+        let by = self.grouping.as_ref().is_some_and(Grouping::by);
+        // The order of the groups of SQLite, for a `LIMIT` on them.
+        let directions = match &self.grouping {
+            Some(grouping) if by && known && cut.is_some() => {
+                grouping.directions(tree, &self.order)
+            }
+            _ => None,
+        };
+        // True when the rows before the sort are in the order of SQLite.
+        let ordered = match cut {
+            Some(_) => known && (!by || directions.is_some()),
+            None => inserted && !by,
+        };
         let mut groups = self.grouping.as_ref().map(|grouping| {
             let row_width = picked.iter().map(|table| table.columns.len()).sum();
-            grouping.groups(tree, row_width, scan_ordered)
+            grouping.groups(tree, row_width, known, inserted)
         });
         // The rows of an `EXISTS` have no value, so no `ORDER BY` sorts them.
         let sorted = !presence && !self.order.terms.is_empty();
-        // The rows that an offset removes with no sort, no group and no `DISTINCT`, in a sure
-        // order: SQLite does not compute their items, so the loop counts them in `skip` and
-        // the cut has no offset. Section `mod limit` of `docs/sqlite-measurements.md`.
-        let plain = ordered && groups.is_none() && !sorted && !self.distinct && !presence;
-        let (mut skip, cut) = match cut {
+        // The rows that an offset removes with no sort and no `DISTINCT`, in the order of
+        // SQLite: SQLite does not compute their items, so `Rows` counts them in `skip` and
+        // the cut has no offset. So it is for the groups of a `GROUP BY`. Sections
+        // `mod limit` and `same_order` of `docs/sqlite-measurements.md`.
+        let plain = ordered && (groups.is_none() || by) && !sorted && !self.distinct && !presence;
+        let (skip, cut) = match cut {
             Some(cut) if plain => (cut.offset, Some(Cut { offset: 0, ..cut })),
             cut => (0, cut),
         };
@@ -1150,14 +1172,28 @@ impl<'a> Plan<'a> {
             _ if groups.is_some() || sorted => usize::MAX,
             (Need::Presence, None) => 1,
             (Need::Presence, Some(cut)) => cut.offset.saturating_add(1).min(end),
-            (Need::First, None) if scan_ordered => 1,
+            (Need::First, None) if inserted => 1,
             (Need::First, None) => 2,
             (Need::First, Some(cut)) if ordered => cut.offset.saturating_add(1).min(end),
             (Need::Result | Need::Each, Some(_)) if ordered => end,
             _ => usize::MAX,
         };
-        let mut result = Vec::new();
-        let mut seen = self.distinct.then(HashSet::new);
+        // With a `LIMIT`, the limit of result rows counts the rows after the offset. `Rows`
+        // checks it for each row when no later step can make the result smaller: the rows
+        // are in the order of SQLite, or the count of the `LIMIT` is above the limit.
+        let limit = compute.result_row_limit();
+        let above = |cut: Cut| limit.is_some_and(|limit| cut.count.is_none_or(|n| n > limit));
+        let checked = need == Need::Result && cut.is_some_and(|cut| ordered || above(cut));
+        let mut rows = Rows {
+            result: Vec::new(),
+            seen: self.distinct.then(HashSet::new),
+            // A sort that holds the rows of the `LIMIT` and no other row.
+            top: (sorted && ordered && cut.is_some()).then(|| Top::new(&self.order.terms, end)),
+            skip,
+            offset: cut.map_or(0, |cut| cut.offset),
+            checked,
+            enough,
+        };
         compute.aggregates = Some(Vec::new());
         // A table with no row makes the product 0, also when the product of the other tables
         // does not fit the type. That SELECT reads no row combination, so no limit stops it.
@@ -1172,10 +1208,14 @@ impl<'a> Plan<'a> {
         }
         // The index of the current row of each table. The last table changes fastest.
         let mut at = vec![0; picked.len()];
-        while more && result.len() < enough {
+        while more && !rows.full() {
             compute.row.clear();
-            for (table, index) in picked.iter().zip(&at) {
-                compute.row.extend_from_slice(&table.rows[*index]);
+            for (number, (table, index)) in picked.iter().zip(&at).enumerate() {
+                let index = match keyed.get(number) {
+                    Some(Some(order)) => order[*index],
+                    _ => *index,
+                };
+                compute.row.extend_from_slice(&table.rows[index]);
             }
             let keep = match self.filter {
                 Some(filter) => compute.needed(filter)?.is_some_and(Num::truth),
@@ -1185,17 +1225,9 @@ impl<'a> Plan<'a> {
                 if let Some(groups) = &mut groups {
                     groups.add(&mut compute)?;
                 } else if presence {
-                    result.push(Vec::new());
-                } else if skip > 0 {
-                    skip -= 1;
-                } else {
-                    emit(
-                        &mut compute,
-                        items,
-                        &self.order.hidden,
-                        seen.as_mut(),
-                        &mut result,
-                    )?;
+                    rows.present();
+                } else if !rows.skip_one() {
+                    rows.emit(&mut compute, items, &self.order.hidden)?;
                 }
             }
             // The next combination of rows, or the end after the last one.
@@ -1216,11 +1248,29 @@ impl<'a> Plan<'a> {
         // One row for each group. With no `GROUP BY`, that is one row, also when the `WHERE`
         // kept no row combination.
         if let Some(groups) = groups {
-            result = groups.rows(&mut compute, items, &self.order.hidden, seen, presence)?;
+            // With a `LIMIT` and no sort, the groups after its end are not needed.
+            if cut.is_some() && ordered && !sorted && !presence {
+                rows.enough = end;
+            }
+            let hidden = &self.order.hidden;
+            groups.rows(
+                &mut compute,
+                items,
+                hidden,
+                &mut rows,
+                presence,
+                directions.as_deref(),
+            )?;
         }
         // The sort is after `DISTINCT`, `GROUP BY` and `HAVING`, and the `LIMIT` is after it.
         let terms: &[order::Term] = if sorted { &self.order.terms } else { &[] };
-        order::sort(&mut result, terms)?;
+        let mut result = match rows.top {
+            Some(top) => top.into_rows(),
+            None => {
+                order::sort(&mut rows.result, terms)?;
+                rows.result
+            }
+        };
         if let Some(cut) = cut {
             cut.apply(&mut result, terms, ordered, self.width, presence)?;
         }
@@ -1248,6 +1298,100 @@ impl<'a> Plan<'a> {
 /// Measurements: `docs/sqlite-measurements.md`, section `first`.
 fn insert_order(picked: &[&Table]) -> bool {
     matches!(picked, [table] if table.primary_key.is_none() && table.indexes.is_empty())
+}
+
+/// True when the engine and SQLite 3.46.1 read the row combinations of these tables in the
+/// same order. SQL does not promise it: it is measured. No table has an index. One table
+/// comes in the order of its inserts, or of its `INTEGER PRIMARY KEY`: the engine reads it
+/// so only with `key_order`. Two tables or more come with the first one as the outer loop,
+/// when no `WHERE` is there (`filtered`): with one, SQLite picks the order of the loops.
+/// Measurements: `docs/sqlite-measurements.md`, section `same_order`.
+fn same_order(picked: &[&Table], filtered: bool, key_order: bool) -> bool {
+    let read =
+        |table: &&Table| table.indexes.is_empty() && (key_order || table.primary_key.is_none());
+    picked.iter().all(read) && (picked.len() == 1 || !filtered)
+}
+
+/// The rows of a table with an `INTEGER PRIMARY KEY` in the order of the key, as indexes of
+/// `Table::rows`, and `None` for a table with no such key. SQLite 3.46.1 reads such a table
+/// in that order. Measurements: `docs/sqlite-measurements.md`, section `same_order`.
+fn key_order(table: &Table) -> Result<Option<Vec<usize>>, Error> {
+    let Some(column) = table.primary_key else {
+        return Ok(None);
+    };
+    let mut keys = Vec::with_capacity(table.rows.len());
+    for (index, row) in table.rows.iter().enumerate() {
+        match row.get(column) {
+            Some(Cell::Int(key)) => keys.push((*key, index)),
+            _ => return Err(Error("a primary key that is no integer".to_string())),
+        }
+    }
+    keys.sort_unstable();
+    Ok(Some(keys.into_iter().map(|(_, index)| index).collect()))
+}
+
+/// The rows of one run of a `SELECT` with `FROM`, while `Plan::run` makes them.
+pub(super) struct Rows<'t> {
+    result: Vec<Vec<Cell>>,
+    /// The set of a `DISTINCT`.
+    seen: Option<HashSet<Vec<Key>>>,
+    /// The sort that holds only the rows of a `LIMIT`. The rows are in `result` with none.
+    top: Option<Top<'t>>,
+    /// The number of next rows that an offset removes, and whose items are not computed.
+    skip: usize,
+    /// The number of first rows that the `LIMIT` removes after the sort.
+    offset: usize,
+    /// True when each new row is checked against the limit of result rows.
+    checked: bool,
+    /// The number of rows after which no other row is needed.
+    enough: usize,
+}
+
+impl Rows<'_> {
+    /// The number of rows that it holds.
+    fn held(&self) -> usize {
+        self.top.as_ref().map_or(self.result.len(), Top::held)
+    }
+
+    /// True when no other row is needed.
+    pub(super) fn full(&self) -> bool {
+        self.top.is_none() && self.result.len() >= self.enough
+    }
+
+    /// True for a row that an offset removes with no item computed. It counts the row.
+    pub(super) fn skip_one(&mut self) -> bool {
+        let skipped = self.skip > 0;
+        self.skip -= usize::from(skipped);
+        skipped
+    }
+
+    /// Adds a row with no value: the row of an `EXISTS`.
+    pub(super) fn present(&mut self) {
+        self.result.push(Vec::new());
+    }
+
+    /// Adds the row of `emit` for the row of `compute`. With a `LIMIT`, a row that takes
+    /// the result above the limit of result rows is the error of that limit here, so the
+    /// statement holds no more rows than that limit and the rows of the `LIMIT`.
+    pub(super) fn emit(
+        &mut self,
+        compute: &mut Compute<'_, '_>,
+        items: &[Item],
+        hidden: &[Slot],
+    ) -> Result<(), Error> {
+        let before = self.result.len();
+        emit(compute, items, hidden, self.seen.as_mut(), &mut self.result)?;
+        if let Some(top) = &mut self.top
+            && self.result.len() > before
+            && let Some(row) = self.result.pop()
+        {
+            top.push(row)?;
+        }
+        if self.checked {
+            compute.held_rows(self.held().saturating_sub(self.offset))?;
+        }
+        Ok(())
+    }
 }
 
 /// Keeps the first row of the rows of a subquery that is an operand: SQLite gives the value

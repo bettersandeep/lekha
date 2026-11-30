@@ -2140,6 +2140,50 @@ copied, so a group with an integer and a real number of the same value in a term
 there: "a group with an integer and a real number of the same value in a GROUP BY term is
 not supported". The query with two tables above is that error.
 
+Ticket #205, measured on 30 Nov 2026 with `yt sqlite`. `Z` is `CASE WHEN f = 1 THEN k ELSE
+CAST(k AS REAL) END` and `Z0` is the same with `f = 0`. On `CREATE TABLE e(k INTEGER, f
+INTEGER)` with the inserts `(1, 1)`, `(1, 0)`, `(2, 0)`, `(2, 1)`, `(3, 0)`, `(3, 0)`,
+`(3, 1)`, `(3, 0)`, `(4, 1)`, `(4, 1)`, `(4, 0)`, `(4, 1)`:
+- `SELECT Z AS z, count(*) FROM e GROUP BY z` gives `(1, 2)`, `(2.0, 2)`, `(3.0, 4)`, `(4, 4)`,
+  and with `Z0` it gives `(1.0, 2)`, `(2, 2)`, `(3, 4)`, `(4.0, 4)`: the first row of each
+  group, also in a group of four rows.
+- `SELECT Z AS z, count(*) FROM e GROUP BY z LIMIT 2 OFFSET 1` gives `(2.0, 2)`, `(3.0, 4)`,
+  `SELECT Z AS z FROM e GROUP BY z ORDER BY count(*) DESC` gives `4, 3.0, 2.0, 1`, with
+  `LIMIT 3` it gives `4, 3.0, 2.0`, and `SELECT Z AS z FROM e WHERE k <> 3 OR f = 1 GROUP BY z`
+  gives `1, 2.0, 3, 4`.
+- Each aggregate function that is no `MIN` and no `MAX` changes nothing:
+  `SELECT Z AS z, sum(f), avg(f), count(f) FROM e GROUP BY z` gives `(1, 1, 0.5, 2)`,
+  `(2.0, 1, 0.5, 2)`, `(3.0, 1, 0.25, 4)`, `(4, 3, 0.75, 4)`, and `SELECT Z AS z,
+  count(DISTINCT f) FROM e GROUP BY z` gives `(1, 2)`, `(2.0, 2)`, `(3.0, 2)`, `(4, 2)`.
+- A `MIN` or a `MAX` changes the row: `SELECT Z AS z, max(f) FROM e GROUP BY z` gives `(1, 1)`,
+  `(2, 1)`, `(3, 1)`, `(4, 1)`, and with `min(f)` it gives `(1.0, 0)`, `(2.0, 0)`, `(3.0, 0)`,
+  `(4.0, 0)`: the value of the row of the maximum or minimum. With `max(f), min(f)` it gives
+  `1.0, 2.0, 3.0, 4.0`, with `max(f), count(*)` it gives `1, 2, 3, 4`, and with
+  `max(DISTINCT f)` it gives `1, 2, 3.0, 4`. `SELECT Z AS z, sum(f) FROM e GROUP BY z HAVING
+  max(f) > 0` gives `1, 2, 3, 4` in `z`, and `SELECT Z AS z FROM e GROUP BY z ORDER BY min(f),
+  1` gives `1.0, 2.0, 3.0, 4.0`. The engine keeps the first row combination for a term, and
+  it gave the value of that row next to a `MIN` or `MAX` before this ticket. Now a group
+  with an integer and a real number of the same value is the error of this section in each
+  `SELECT` with a `MIN` or a `MAX`.
+- A primary key: on `CREATE TABLE e2(id INTEGER PRIMARY KEY, k INTEGER, f INTEGER)` with the
+  inserts `(9, 1, 1)`, `(2, 1, 0)`, `(5, 2, 1)`, `(7, 2, 0)`, `(1, 3, 0)`, `(8, 3, 1)`,
+  `SELECT Z AS z FROM e2 GROUP BY z` gives `1.0, 2, 3.0`, with `LIMIT 2` it gives `1.0, 2`, and
+  `SELECT Z0 AS z FROM e2 GROUP BY z LIMIT 3` gives `1, 2.0, 3`: the first row in the order of
+  the key.
+- Two tables with no `WHERE`: on `CREATE TABLE one(x INTEGER)` with the inserts `(0)`, `(1)`,
+  and `W` as `CASE WHEN e.f = 1 THEN e.k + one.x ELSE CAST(e.k + one.x AS REAL) END`,
+  `SELECT W AS z FROM e, one GROUP BY z` gives `1, 2, 3.0, 4.0, 5`, and
+  `SELECT W AS z FROM one, e GROUP BY z` gives `1, 2.0, 3.0, 4, 5`: the first row combination
+  with the first table of the `FROM` as the outer loop. With `LIMIT 3` the two give `1, 2, 3.0`
+  and `1, 2.0, 3.0`. The same on `e2` and `one` gives `1.0, 2.0, 3.0, 4.0` and
+  `1.0, 2, 3.0, 4.0`.
+So "the first row combination" is the first one in the order of the section `same_order`,
+and `Grouping::groups` gets `same_order` as `ordered`. The engine reads a table with a
+primary key in the order of the key only in a `SELECT` with a `LIMIT`. With no `LIMIT`, such
+a group on a table with a primary key stays the error, and SQLite gives a value. The query
+with two tables of ticket #154 above gives the rows of SQLite now, in the order of the
+engine: `1`, `2.0`, `NULL`.
+
 The engine keeps one entry for each group, with one row combination: the test
 `groups_are_made_in_one_pass` makes 10 groups of 100,000 row combinations.
 
@@ -2206,6 +2250,66 @@ The function has no value:
   column: `SELECT k, w FROM m GROUP BY k HAVING MIN(v) > 0` has no such group.
   `SELECT k, w FROM m GROUP BY k ORDER BY MAX(v)` gives `(2, 60)`, `(1, 10)`, `(3, 80)` there,
   and it is the error here.
+
+Ticket #205, each value of the function is NULL. Measured on 30 Nov 2026 with `yt sqlite`,
+on `CREATE TABLE n(k INTEGER, v INTEGER, w INTEGER)` with the inserts `(1, NULL, 10)`,
+`(2, NULL, 30)`, `(1, NULL, 20)`, `(2, 5, 40)`, `(1, NULL, 15)`, `(3, NULL, 7)`,
+`(2, NULL, 50)`, `(3, NULL, 9)`, `(3, NULL, 8)`, and on `n2` with the same columns and the
+inserts `(1, NULL, 3)`, `(1, NULL, 1)`, `(1, NULL, 2)`, `(2, NULL, 9)`, `(1, NULL, 0)`,
+`(2, NULL, 4)`. This table `n` is not the one of the section `mod aggregate`.
+- `SELECT min(v), w FROM n WHERE k = 1` and the same with `max(v)` give `(NULL, 15)`,
+  `SELECT min(v), w FROM n WHERE k = 3` gives `(NULL, 8)`, and `SELECT max(v), w, k FROM n
+  WHERE k <> 2` gives `(NULL, 8, 3)`: the last row that SQLite reads.
+- `SELECT k, min(v), w FROM n GROUP BY k` and the same with `max(v)` give `(1, NULL, 15)`,
+  `(2, 5, 40)`, `(3, NULL, 8)`, and `SELECT k, min(v), w FROM n WHERE v IS NULL GROUP BY k`
+  gives `(1, NULL, 15)`, `(2, NULL, 50)`, `(3, NULL, 8)`: the last row of each group.
+- `SELECT k, w FROM n GROUP BY k HAVING max(v) IS NULL` gives `(1, 15)`, `(3, 8)`, and
+  `SELECT k, w FROM n GROUP BY k ORDER BY max(v)` gives `(1, 15)`, `(3, 8)`, `(2, 40)`.
+- A NULL before the first value changes nothing: `SELECT min(v), w FROM n WHERE k = 2` and the
+  same with `max(v)` give `(5, 40)`.
+- No row and one row, as before: `SELECT min(v), w FROM n WHERE k = 9` gives `(NULL, NULL)`,
+  and `SELECT min(v), w FROM n WHERE w = 50` gives `(NULL, 50)`.
+- `SELECT min(v), w FROM n2` gives `(NULL, 4)`, `SELECT min(v), w FROM n2 WHERE w > 0` gives
+  `(NULL, 4)`, `SELECT min(v), w FROM n2 WHERE w < 4` gives `(NULL, 0)`, `SELECT w, max(v) FROM
+  n2 WHERE k = 1` gives `(0, NULL)`, `SELECT k, max(v), w FROM n2 GROUP BY k` gives
+  `(1, NULL, 0)`, `(2, NULL, 4)`, and `SELECT k, min(v), w FROM n2 GROUP BY k LIMIT 1 OFFSET 1`
+  gives `(2, NULL, 4)`.
+- With `DISTINCT` in the function and only NULL: `SELECT min(DISTINCT v), w FROM n WHERE k =
+  1` gives `(NULL, 15)`, and `SELECT max(DISTINCT v), w FROM n WHERE k = 3` gives `(NULL, 8)`.
+- A primary key and two tables: on `CREATE TABLE n3(id INTEGER PRIMARY KEY, k INTEGER, v
+  INTEGER)` with the inserts `(5, 1, NULL)`, `(2, 1, NULL)`, `(9, 2, NULL)`, `(1, 2, NULL)`,
+  `(7, 1, NULL)`, `SELECT min(v), id FROM n3` gives `(NULL, 9)`, `SELECT k, min(v), id FROM n3
+  GROUP BY k` gives `(1, NULL, 7)`, `(2, NULL, 9)`, and `SELECT min(n3.v), n3.id, n2.w FROM n3,
+  n2` gives `(NULL, 9, 4)`: the last row in the order of the key, and the last row combination.
+Here: `Bare::null_row` keeps the last row combination with NULL while the function has no
+value, for one table with no primary key and no index, `insert_order` in
+`src/select/tables.rs`. `SELECT MIN(v), w FROM m WHERE k = 2` above gives `(NULL, 60)` here
+now, and `SELECT k, w FROM m GROUP BY k ORDER BY MAX(v)` gives the rows of SQLite. For a
+primary key, an index and two tables the error stays, as for two rows with the minimum.
+- With `DISTINCT` in the function and a value, SQLite takes another row than the row of the
+  value: `SELECT k, min(DISTINCT v), w FROM n GROUP BY k` and the same with `max(DISTINCT v)`
+  give `(1, NULL, 15)`, `(2, 5, 50)`, `(3, NULL, 8)`. The group of 2 has the row `(2, NULL,
+  50)`, a second NULL after the value 5.
+- More of `DISTINCT`, on tables `d` to `d5` with the columns `(v INTEGER, w INTEGER)`, and
+  `k` in front for `d5`. `d` has `(3, 10)`, `(1, 20)`, `(3, 30)`: `SELECT min(DISTINCT v), w
+  FROM d` gives `(1, 30)`, `max(DISTINCT v)` gives `(3, 10)`, and `min(v)` gives `(1, 20)`.
+  `d2` has `(5, 1)`, `(5, 2)`, `(2, 3)`, `(5, 4)`, `(2, 5)`, `(7, 6)`, `(5, 7)`: the two give
+  `(2, 5)` and `(7, 7)`. `d3` has `(NULL, 1)`, `(4, 2)`, `(NULL, 3)`, `(6, 4)`, `(NULL, 5)`:
+  `(4, 3)` and `(6, 5)`. `d4` has `(4, 1)`, `(NULL, 2)`, `(NULL, 3)`: `(4, 1)` for both.
+  `d5` has `(1, 3, 10)`, `(2, 8, 11)`, `(1, 1, 20)`, `(2, 8, 21)`, `(1, 3, 30)`, `(2, 9, 31)`,
+  `(2, 8, 41)`: `SELECT k, min(DISTINCT v), w FROM d5 GROUP BY k` gives `(1, 1, 30)`,
+  `(2, 8, 21)`, and with `max(DISTINCT v)` it gives `(1, 3, 10)`, `(2, 9, 41)`.
+  Each of these, and each measurement with `DISTINCT` above, fits one rule: for a value that
+  the function saw before, also a second NULL, SQLite does what it did for the row before
+  it. It takes the row when it took the row before, and it does not when it did not.
+  Before this ticket the engine kept the row of the value in each case, and so it gave
+  another row than SQLite for `d`, `d2`, `d3`, `d5` and the group of 2 of `n`.
+  Now `Bare::step` and `Bare::step_null` follow the rule to find such a row: when SQLite
+  takes a row with a value that the function saw before, and that row has other values in
+  the bare columns than the row that the engine keeps, the group is the error "a column
+  outside the MIN or MAX, with two rows that have the minimum or the maximum, is not
+  supported". The engine does not give the row of SQLite there: the rule is from the
+  statements of this section and not from generated tables.
 
 Each other bare column stays an error here, and SQLite gives a value of a row that its
 document does not name:
@@ -2783,6 +2887,15 @@ In each `SELECT`:
   `SELECT b FROM o WHERE b IN (SELECT b FROM o ORDER BY b LIMIT 2)` gives `1, 2`. The section
   `Plan::run` has the `EXISTS`.
 
+Ticket #205 changed the next part. The engine now follows the order of SQLite 3.46.1 for a
+table with no index, for two or more tables with no `WHERE`, for the groups of a
+`GROUP BY`, and for rows that are equal in each term of an `ORDER BY`: the sections
+`same_order`, `Grouping::directions` and `Top` have the rules and their measurements. Each
+statement below that was "the error here" gives the rows of SQLite now, but the one on a
+table with an index. `SELECT a FROM o GROUP BY a LIMIT 5` gives `NULL, 1, 1.5, 2, 3` there
+and here. The error stays for a table with an index and for two or more tables with a
+`WHERE`, with the rule of `sure` below. The text of ticket #154:
+
 A cut between two rows whose order is not sure. SQLite gives the rows of an order that it
 does not promise, and `Cut::apply` gives an error: "a LIMIT or an OFFSET between two rows
 with no sure order is not supported". The rule is the rule of the section `first` for the
@@ -2854,6 +2967,8 @@ The rows that an offset removes, measured for the review of ticket #154:
 `DISTINCT`, and `Plan::without_from` for a `SELECT` with no `FROM`. In each other `SELECT`
 the engine computes the items of each row. No measurement above shows that SQLite does not,
 except for the groups, which are not measured: an error there is an error, never a guess.
+Ticket #205 measured a primary key, two tables and the groups: the section `same_order`,
+part "The rows that an offset removes", has the measurements and the rule of today.
 
 A real number at the end of the integers, measured for the review of ticket #154:
 - `SELECT b FROM o LIMIT -9223372036854775808.0`, `LIMIT 1 OFFSET -9223372036854775808.0`,
@@ -2869,6 +2984,27 @@ A real number at the end of the integers, measured for the review of ticket #154
   `real_literal`), so the tests have the forms with `CAST`.
 - The integer itself works: `LIMIT -9223372036854775807 - 1` gives the seven rows, and
   `LIMIT 1 OFFSET -9223372036854775807 - 1` gives `1`.
+
+Measured again for ticket #205, on 30 Nov 2026, because the review of pull request 204 read
+the error at the smallest integer as a fault of the engine. It is the answer of SQLite:
+- `SELECT b FROM o LIMIT -9223372036854775808.0`, `LIMIT CAST(-9223372036854775807 - 1 AS
+  REAL)`, `LIMIT 9223372036854775807.0` and `LIMIT CAST(9223372036854775807 AS REAL)` give
+  "datatype mismatch", and so does each of the four as an offset after `LIMIT 1`.
+- `SELECT typeof(CAST(-9223372036854775807 - 1 AS REAL)), CAST(-9223372036854775807 - 1 AS
+  REAL) = -9223372036854775807 - 1, CAST(CAST(-9223372036854775807 - 1 AS REAL) AS INTEGER)`
+  gives `('real', 1, -9223372036854775808)`: the real number is equal to the smallest
+  integer, and a `LIMIT` still does not take it.
+- `LIMIT -9223372036854775807 - 1` and `LIMIT 9223372036854775807` give the seven rows,
+  `LIMIT 1 OFFSET -9223372036854775807 - 1` gives `1`, and `LIMIT 1 OFFSET
+  9223372036854775807` gives no row.
+- `LIMIT CAST(-9223372036854774784 AS REAL)` and `LIMIT CAST(9223372036854774784 AS REAL)`
+  give the seven rows. As an offset after `LIMIT 1`, the first gives `1` and the second no row.
+- `LIMIT -1.0` gives the seven rows, `LIMIT 2 OFFSET -1.0` gives `1, 2`, and
+  `LIMIT 0 OFFSET CAST(-9223372036854775807 - 1 AS REAL)` gives no row.
+So `Limit::cut` did not change.
+
+The next part is the text of ticket #154. Ticket #205 changed the rule: the section
+`same_order`, part "The limit of result rows", has it.
 
 The limit of result rows of `Database::set_result_row_limit` is a limit of this engine, and
 no measurement of SQLite is behind it. Since ticket #154 it counts the rows after the cut:
@@ -2904,3 +3040,412 @@ Errors of the syntax in SQLite, and errors here: `SELECT b FROM o LIMIT`,
 `SELECT b FROM o LIMIT 1, 2 OFFSET 3`, `SELECT b FROM o LIMIT 1 OFFSET 2, 3`,
 `SELECT b FROM o OFFSET 1`, `SELECT b FROM o LIMIT 1 LIMIT 1`,
 `SELECT b FROM o LIMIT 1 ORDER BY 1` and `SELECT b FROM o LIMIT 1 2`.
+
+## same_order
+
+In `src/select/tables.rs`, with `key_order`, `Rows` and `Plan::run`, and `Cut::apply` in
+`src/select/limit.rs`. Ticket #205. Measured on SQLite 3.46.1 with `yt sqlite`, on
+30 Nov 2026. This run had no network, and no document of SQLite promises one of these
+orders: each rule below is from the measurements and is true for SQLite 3.46.1 only.
+
+The question: which rows does a `LIMIT` with an `OFFSET` give, in the forms where SQL does
+not promise the order of the rows? `same_order` is true when the engine reads the row
+combinations in the order of SQLite. Then the rows before the cut are the rows of SQLite.
+
+### The generated tables
+
+One file made 256 rounds in one database. `yt sqlite` runs one statement for each line and
+has no loop, so each round is the same 12 lines, and views make the tables and the checks
+from a seed `s` that goes from 1 to 256:
+
+- `CREATE TABLE cnt(x INTEGER)` with the rows 1 to 12, and `CREATE TABLE seed(s INTEGER)`
+  with one row.
+- `CREATE VIEW k AS SELECT s, 1 + s % 5 AS l, (s / 5) % 4 AS o, (s * 7) % 13 AS n FROM seed`:
+  the count `l` of the `LIMIT` (1 to 5), its offset `o` (0 to 3), and the number of rows `n`
+  of each table (0 to 12).
+- `gt`, the rows of the table `t(a INTEGER, b INTEGER, c INTEGER)` with no primary key:
+  `SELECT CASE WHEN (x * s + x) % 7 = 0 THEN NULL WHEN (x + s) % 9 = 0 THEN 1.5 ELSE (x * x +
+  s * x + s) % 4 END AS a, (x * 5 + s * 3 + x * s) % 3 AS b, (x * 11 + s) % 5 AS c FROM cnt, k
+  WHERE x <= n ORDER BY x`. The values are few, so many rows are equal in a column.
+- `gp`, the rows of `p(id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)`:
+  `SELECT (x * 37 + s * 13) % 23 - 5 AS id, CASE WHEN (x + s) % 8 = 0 THEN NULL ELSE (x * x +
+  s) % 4 END AS v, (x * 3 + s * x) % 5 AS w FROM cnt, k WHERE x <= n ORDER BY x`. The keys
+  are not in the order of the inserts.
+- `gx`, the rows of `x(a INTEGER, b INTEGER, c INTEGER)`, which gets an index:
+  `SELECT CASE WHEN (x * s + 2 * x) % 7 = 0 THEN NULL ELSE (x * x + s * x + 2 * s) % 4 END AS
+  a, (x * 4 + s + x * s) % 3 AS b, (x * 9 + s) % 5 AS c FROM cnt, k WHERE x <= n ORDER BY x`.
+- One round: `DROP TABLE t`, `CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER)`,
+  `INSERT INTO t SELECT a, b, c FROM gt`, the same three lines for `p` and for `x`,
+  `CREATE INDEX xi ON x(...)`, `INSERT INTO r SELECT * FROM m`, and
+  `UPDATE seed SET s = s + 1`. The index is on `(a, b)`, `(c)`, `(b, a)` and `(a)` for `s % 4`
+  of 1, 2, 3 and 0, so each index is on 64 tables.
+- The view `m` has one row for each shape below, and `r(s, shape, got, want, alt)` keeps
+  them. `got` is the rows of the statement of the shape as one text:
+  `(SELECT group_concat(quote(c1) || ',' || quote(c2), ' ') FROM (<statement> LIMIT (SELECT l
+  FROM k) OFFSET (SELECT o FROM k)))`, with `c1`, `c2` as aliases of its result columns.
+  `want` is the same text for the statement with an `ORDER BY` that states the rule, and
+  `alt` for one with another order. A table with no primary key has the hidden column
+  `rowid` in SQLite, which grows with each insert: `ORDER BY rowid` is the order of the
+  inserts. The engine has no `rowid`.
+- The last lines count: `SELECT shape, count(*), sum(got IS want), sum(got IS alt),
+  sum(got IS NULL) FROM r GROUP BY shape`.
+
+The statement of a shape is inside a subquery in `got`. Its `LIMIT` stops SQLite from
+merging it into the query around it, and the literal tables below give the same rows with no
+subquery. The file ran with no error line: 3,096 lines, 16,896 rows in `r`, 256 values of
+`s`. A second file with the same tables `t` and `p` ran 23 more shapes on 256 tables.
+
+In the tables below, "rule" is the number of the 256 tables where `got` is `want`, "other" is
+the number where it is `alt`, and "no row" is the number where the cut gives no row, which is
+equal to each order.
+
+### One table with an INTEGER PRIMARY KEY and no ORDER BY
+
+The rule: the rows come in the order of the key. `want` has `ORDER BY id`, and `alt` is the
+order of the inserts, which is the order of `gp`.
+
+| Statement | rule | other | no row |
+|---|---|---|---|
+| `SELECT id, v FROM p` | 256 | 64 | 49 |
+| `SELECT id, w FROM p WHERE v > 1` | 256 | | 130 |
+| `SELECT id, v FROM p WHERE id > 3` | 256 | | 73 |
+| `SELECT id, v FROM p WHERE id IN (SELECT id + 0 FROM p WHERE w > 1)` | 256 | | 105 |
+| `SELECT id, v FROM p WHERE id = (SELECT max(id) FROM p) OR id = (SELECT min(id) FROM p) OR id = 5` | 256 | | 126 |
+| `SELECT v, w FROM p` | 256 | 75 | 49 |
+| `SELECT id, w FROM p WHERE id BETWEEN 0 AND 12` | 256 | | 80 |
+| `SELECT id, v FROM p WHERE id < 10 AND w <> 2` | 256 | | 87 |
+| `SELECT id, v FROM p WHERE id IN (9, 2, 14, -3, 6, 0, 11)` | 256 | | 138 |
+
+On `CREATE TABLE q(id INTEGER PRIMARY KEY, v INTEGER)` with the inserts `(5, 1)`, `(2, 2)`,
+`(9, 1)`, `(-3, NULL)`, `(7, 2)`, `(0, 3)`, with no subquery around the statement:
+- `SELECT * FROM q LIMIT 2` gives `(-3, NULL)`, `(0, 3)`, `SELECT id FROM q LIMIT 3 OFFSET 2`
+  gives `2, 5, 7`, and `SELECT id FROM q LIMIT -1 OFFSET 4` gives `7, 9`.
+- `SELECT v FROM q WHERE v > 1 LIMIT 2` gives `3, 2`, `SELECT id, v FROM q WHERE id > 0 LIMIT 2
+  OFFSET 1` gives `(5, 1)`, `(7, 2)`, `SELECT id FROM q WHERE id IN (9, 2, 7) LIMIT 2` gives
+  `2, 7`, and `SELECT id FROM q WHERE id = 9 OR id = 2 OR id = 5 LIMIT 2` gives `2, 5`.
+- `SELECT id FROM q WHERE id IN (SELECT id + 0 FROM q WHERE v > 1) LIMIT 2` gives `0, 2`,
+  `SELECT id FROM q WHERE v IN (SELECT v FROM q) LIMIT 3` gives `0, 2, 5`, and
+  `SELECT (SELECT id FROM q LIMIT 1), (SELECT v FROM q LIMIT 1 OFFSET 3)` gives `(-3, 1)`.
+- The tables of the ticket, `t(a INTEGER, b INTEGER)` with `(1, 10)`, `(1, 20)`, `(2, 5)`,
+  `(3, NULL)` and `p(id INTEGER PRIMARY KEY, v INTEGER)` with `(1, 7)`, `(2, 8)`, `(3, 9)`:
+  `SELECT * FROM p LIMIT 2` gives `(1, 7)`, `(2, 8)`.
+
+Here: with a `LIMIT`, `Plan::run` reads such a table in the order of `key_order`. With no
+`LIMIT` it reads it in the order of the inserts, as before the ticket, and the rule of the
+section `first` for a subquery with no `LIMIT` did not change.
+
+### GROUP BY with no ORDER BY
+
+The rule: the groups come in the order of the terms, each term ascending with NULL first.
+`want` has an `ORDER BY` with the terms of the `GROUP BY`. `alt` is the order of the first
+row of each group, which was the order of the engine.
+
+| Statement | rule | other | no row |
+|---|---|---|---|
+| `SELECT a, count(*) FROM t GROUP BY a` | 256 | 123 | 96 |
+| `SELECT a, b, sum(c) FROM t GROUP BY a, b` | 256 | 86 | 65 |
+| `SELECT a, b FROM t GROUP BY b, a`, with `ORDER BY b, a` (`alt`: `a, b`) | 256 | 160 | 65 |
+| `SELECT a + b, count(*) FROM t GROUP BY a + b` | 256 | 104 | 83 |
+| `SELECT a, max(b) FROM t WHERE c > 0 GROUP BY a HAVING count(*) > 1` | 256 | | 182 |
+| `SELECT v, count(*) FROM p GROUP BY v` | 256 | 128 | 102 |
+| `SELECT id, max(v) FROM p GROUP BY id` | 256 | | 49 |
+| `SELECT t.a, p.v, count(*) FROM t, p GROUP BY t.a, p.v` | 256 | | 45 |
+| `SELECT count(*), sum(b) FROM t GROUP BY a` | 256 | 135 | 96 |
+| `SELECT DISTINCT count(*) FROM t GROUP BY a`: the first one of two equal rows, in the order of `a` | 256 | 216 | 133 |
+
+On `CREATE TABLE g(a INTEGER, b INTEGER, c INTEGER)` with the inserts `(2, 1, 5)`,
+`(NULL, 2, 1)`, `(1, 1, 7)`, `(2, 2, 2)`, `(1.5, 1, 3)`, `(1, 2, 4)`, `(NULL, 1, 6)`,
+`(3, 1, 8)`, and on `q` and the table `t` of the ticket:
+- `SELECT a FROM t GROUP BY a LIMIT 1` gives `1`, `SELECT a FROM g GROUP BY a LIMIT 2` gives
+  `NULL, 1`, and `SELECT a, count(*) FROM g GROUP BY a LIMIT 2 OFFSET 2` gives `(1.5, 1)`,
+  `(2, 2)`.
+- `SELECT a, b, sum(c) FROM g GROUP BY a, b LIMIT 3 OFFSET 1` gives `(NULL, 2, 1)`,
+  `(1, 1, 7)`, `(1, 2, 4)`, and `SELECT b, a FROM g GROUP BY b, a LIMIT 4` gives `(1, NULL)`,
+  `(1, 1)`, `(1, 1.5)`, `(1, 2)`.
+- `SELECT a + b, count(*) FROM g GROUP BY a + b LIMIT 2` gives `(NULL, 2)`, `(2, 1)`, and
+  `SELECT a, max(c) FROM g WHERE c > 1 GROUP BY a HAVING count(*) > 1 LIMIT 1` gives `(1, 7)`.
+- `SELECT v, count(*) FROM q GROUP BY v LIMIT 2` gives `(NULL, 1)`, `(1, 2)`, and
+  `SELECT g.b, q.v, count(*) FROM g, q GROUP BY g.b, q.v LIMIT 3` gives `(1, NULL, 5)`,
+  `(1, 1, 10)`, `(1, 2, 10)`.
+- `SELECT DISTINCT count(*) FROM g GROUP BY a LIMIT 2` gives `2, 1`, and
+  `SELECT count(*) FROM g GROUP BY a LIMIT 3 OFFSET 1` gives `2, 1, 2`.
+- With `DISTINCT` in an aggregate function: `SELECT a, count(DISTINCT b) FROM g GROUP BY a
+  LIMIT 3` gives `(NULL, 2)`, `(1, 2)`, `(1.5, 1)`.
+- On the table `o` of the section `mod limit`: `SELECT a FROM o GROUP BY a LIMIT 2` gives
+  `NULL, 1` and `LIMIT 5` gives `NULL, 1, 1.5, 2, 3`.
+
+Here: with a `LIMIT`, `Groups::rows` sorts the groups by `Grouping::directions` when
+`same_order` is true. With no `LIMIT` the groups stay in the order of the engine.
+
+### ORDER BY with equal sort keys at the cut
+
+The rule: two rows that are equal in each term keep the order in which SQLite read them. So
+the sort is the sort by the terms and then by the order of the rows before it. `want` adds
+that order to the `ORDER BY`, and `alt` adds it the other way round.
+
+| Statement | Added to the `ORDER BY` in `want` | rule | other | no row |
+|---|---|---|---|---|
+| `SELECT a, b FROM t ORDER BY a` | `rowid` | 256 | 143 | 49 |
+| `SELECT a, b FROM t ORDER BY a DESC` | `rowid` | 256 | 142 | 49 |
+| `SELECT b, c FROM t ORDER BY a, b DESC` | `rowid` | 256 | 133 | 49 |
+| `SELECT b, c FROM t WHERE c > 0 ORDER BY a NULLS LAST` | `rowid` | 256 | 99 | 59 |
+| `SELECT id, v FROM p ORDER BY v` | `id` | 256 | 83 | 49 |
+| `SELECT id, v FROM p ORDER BY v DESC, w` | `id` | 256 | 203 | 49 |
+| `SELECT a, b FROM t ORDER BY a + b` | `rowid` | 256 | 198 | 49 |
+| `SELECT DISTINCT a, b FROM t ORDER BY a` | `min(rowid)` of the equal rows | 256 | 157 | 65 |
+| `SELECT DISTINCT a, b FROM t ORDER BY b DESC` | `min(rowid)` | 256 | 136 | 65 |
+| `SELECT DISTINCT v, w FROM p ORDER BY w` | `min(id)` | 256 | 152 | 60 |
+| `SELECT t.a, p.id FROM t, p ORDER BY t.a` | `t.rowid, p.id` | 256 | 171 | 34 |
+| `SELECT t.a, p.id FROM t, p ORDER BY p.id` | `t.rowid` | 256 | 105 | 34 |
+| `SELECT t.a, p.id FROM t, p ORDER BY p.id DESC` | `t.rowid` | 256 | 105 | 34 |
+| `SELECT t.a, t.c, p.id FROM p, t ORDER BY t.b, p.v` | `p.id, t.rowid` | 256 | 165 | 34 |
+| `SELECT p.id, u.id FROM p, p AS u ORDER BY u.id` | `p.id` | 256 | 42 | 34 |
+| `SELECT p.id, u.id FROM p, p AS u ORDER BY u.v` | `p.id, u.id` | 256 | 196 | 34 |
+| `SELECT t.a, t.b, u.c FROM t, t AS u ORDER BY u.a` | `t.rowid, u.rowid` | 256 | 171 | 34 |
+
+With a `GROUP BY`, the groups before the sort are in the order of the section
+`Grouping::directions`, which has those shapes.
+
+On `g`, `q` and `t`:
+- `SELECT a, b FROM t ORDER BY a LIMIT 1` gives `(1, 10)`, `SELECT a, b FROM g ORDER BY a
+  LIMIT 1` gives `(NULL, 2)`, and `SELECT a, c FROM g ORDER BY a DESC LIMIT 2 OFFSET 1` gives
+  `(2, 5)`, `(2, 2)`.
+- `SELECT c FROM g ORDER BY b LIMIT 3` gives `5, 7, 3`, `SELECT c FROM g ORDER BY b DESC, a
+  LIMIT 2 OFFSET 1` gives `4, 2`, and `SELECT c FROM g WHERE c > 1 ORDER BY a NULLS LAST LIMIT
+  3` gives `7, 4, 3`.
+- `SELECT id, v FROM q ORDER BY v LIMIT 2 OFFSET 1` gives `(5, 1)`, `(9, 1)`.
+- `SELECT DISTINCT a, b FROM g ORDER BY b LIMIT 3` gives `(2, 1)`, `(1, 1)`, `(1.5, 1)`.
+- `SELECT g.c, q.id FROM g, q ORDER BY g.b LIMIT 3` gives `(5, -3)`, `(5, 0)`, `(5, 2)`, and
+  `SELECT g.c, q.id FROM g, q ORDER BY q.v DESC LIMIT 3 OFFSET 1` gives `(1, 0)`, `(7, 0)`,
+  `(2, 0)`.
+- On `o`: `SELECT a, b FROM o ORDER BY a LIMIT 1` gives `(NULL, 2)`, `ORDER BY a DESC LIMIT 2`
+  gives `(3, 5)`, `(2, 1)`, `ORDER BY a LIMIT 5` gives `(NULL, 2)`, `(NULL, 6)`, `(1, 4)`,
+  `(1.5, 3)`, `(2, 1)`, and `SELECT b FROM o ORDER BY a LIMIT 1` gives `2`.
+- An integer and a real number that are equal in the term: on the table `e` of the section
+  `Groups`, `SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z FROM e ORDER BY z
+  LIMIT 3` gives `1, 1.0, 2.0`, the order of the rows.
+
+Here: `Cut::apply` cuts with no check when `ordered` is true, and `Top` and `sort` in
+`src/select/order.rs` keep the order of equal rows. Each measurement has a `LIMIT`. The rule
+of the section `first` for a subquery with no `LIMIT` did not change.
+
+### Two tables with no ORDER BY
+
+The rule with no `WHERE`: the first table of the `FROM` is the outer loop, and each table is
+in its own order, the inserts or the key. `want` has that order, and `alt` has the tables
+the other way round.
+
+| Statement | Order of `want` | rule | other | no row |
+|---|---|---|---|---|
+| `SELECT t.a, t.b, u.c FROM t, t AS u` | `t.rowid, u.rowid` | 256 | 55 | 34 |
+| `SELECT t.a, t.b, p.id FROM t, p` | `t.rowid, p.id` | 256 | 55 | 34 |
+| `SELECT t.a, t.b, p.id FROM p, t` | `p.id, t.rowid` | 256 | 55 | 34 |
+| `SELECT p.id, u.id FROM p, p AS u` | `p.id, u.id` | 256 | 55 | 34 |
+| `SELECT t.a, t.b, p.id FROM t CROSS JOIN p` | `t.rowid, p.id` | 256 | 55 | 34 |
+| `SELECT t.a, t.b FROM t, p` | `t.rowid, p.id` | 256 | 77 | 34 |
+| `SELECT t.a, p.id, u.b FROM t, p, t AS u` | `t.rowid, p.id, u.rowid` | 256 | 75 | 34 |
+| `SELECT DISTINCT t.a, p.v FROM t, p`: the first one of two equal rows | `t.rowid, p.id` | 256 | 61 | 45 |
+
+With a `WHERE` there is no one rule: SQLite picks the outer loop by the `WHERE`.
+
+| Statement | Order of `want` | rule | other | no row |
+|---|---|---|---|---|
+| `SELECT t.a, t.b, p.id FROM t, p WHERE t.a > 1` | `t.rowid, p.id` | 256 | 130 | 91 |
+| `SELECT t.a, t.b, p.id FROM t, p WHERE p.v > 1` | `t.rowid, p.id` | 118 | 256 | 102 |
+| `SELECT t.a, t.b, p.id FROM t, p WHERE t.a = p.v` | `t.rowid, p.id` | 256 | 115 | 95 |
+| `SELECT t.a, t.b, p.id FROM p, t WHERE t.a = p.v` | `p.id, t.rowid` | 182 | 110 | 95 |
+| `SELECT p.id, u.id FROM p, p AS u WHERE u.id > p.id` | `p.id, u.id` | 256 | 106 | 59 |
+| `SELECT p.id, u.id FROM p, p AS u WHERE p.id > u.id` | `p.id, u.id` | 256 | 106 | 59 |
+| `SELECT t.a, t.b, p.id FROM t, p WHERE p.id = t.c` | `t.rowid, p.id` | 256 | 173 | 136 |
+| `SELECT t.a, t.b, p.id FROM p, t WHERE p.id = t.c` | `p.id, t.rowid` | 173 | 256 | 136 |
+
+In the second and the last line the second table of the `FROM` is the outer loop, and the
+fourth line is neither of the two orders. On `g` and `q`:
+`SELECT g.c, q.id FROM g, q WHERE q.v > 1 LIMIT 3` gives `(5, 0)`, `(1, 0)`, `(7, 0)`, and
+`SELECT g.c, q.id FROM g, q WHERE g.b = 1 LIMIT 3` gives `(3, -3)`, `(5, -3)`, `(6, -3)`,
+which is not the order of the inserts of `g`. So two or more tables with a `WHERE` stay the
+error of the section `mod limit`.
+
+With no `WHERE`, on `g`, `q`, `t` and `p`:
+- `SELECT t.a FROM t, p LIMIT 1` gives `1`, `SELECT g.c, q.id FROM g, q LIMIT 3` gives
+  `(5, -3)`, `(5, 0)`, `(5, 2)`, and `SELECT g.c, q.id FROM q, g LIMIT 3 OFFSET 7` gives
+  `(8, -3)`, `(5, 0)`, `(1, 0)`.
+- `SELECT g.c, h.c FROM g, g AS h LIMIT 2 OFFSET 8` gives `(1, 5)`, `(1, 1)`, and
+  `SELECT q.id, r.id FROM q, q AS r LIMIT 3 OFFSET 5` gives `(-3, 9)`, `(0, -3)`, `(0, 0)`.
+- `SELECT g.c FROM g CROSS JOIN q LIMIT 2 OFFSET 5` gives `5, 1`, `SELECT g.c, q.id, h.c FROM
+  g, q, g AS h LIMIT 3 OFFSET 47` gives `(5, 9, 8)`, `(1, -3, 5)`, `(1, -3, 1)`, and
+  `SELECT g.c FROM g, q LIMIT 1` gives `5`.
+- On `o`: `SELECT o.b FROM o, o AS p LIMIT 1` gives `1`.
+
+### DISTINCT with no ORDER BY
+
+The rule: the first one of two equal rows stays, in the order in which SQLite reads the
+rows. `want` is `GROUP BY` on the result columns with `ORDER BY min(rowid)`, or `min(id)`
+for `p`, and `alt` is the order of the values.
+
+| Statement | rule | other | no row |
+|---|---|---|---|
+| `SELECT DISTINCT a FROM t` | 256 | 123 | 96 |
+| `SELECT DISTINCT a, b FROM t` | 256 | 86 | 65 |
+| `SELECT DISTINCT b, c FROM t WHERE c > 0` | 256 | 101 | 59 |
+| `SELECT DISTINCT v FROM p` | 256 | 128 | 102 |
+| `SELECT DISTINCT a + b FROM t` | 256 | 104 | 83 |
+| `SELECT DISTINCT t.a, p.v FROM t, p` | 256 | 61 | 45 |
+| `SELECT DISTINCT id, v FROM p`, with `ORDER BY id` | 256 | | 49 |
+
+On `g` and `q`:
+- `SELECT DISTINCT a FROM g LIMIT 3` gives `2, NULL, 1`, `SELECT DISTINCT a, b FROM g LIMIT 2
+  OFFSET 2` gives `(1, 1)`, `(2, 2)`, and `SELECT DISTINCT b FROM g WHERE c > 1 LIMIT 1 OFFSET
+  1` gives `2`.
+- `SELECT DISTINCT v FROM q LIMIT 2` gives `NULL, 3`, `SELECT DISTINCT a + b FROM g LIMIT 3`
+  gives `3, NULL, 2`, `SELECT DISTINCT g.b, q.v FROM g, q LIMIT 4` gives `(1, NULL)`,
+  `(1, 3)`, `(1, 2)`, `(1, 1)`, and `SELECT DISTINCT id FROM q LIMIT 2` gives `-3, 0`.
+- An integer and a real number that are equal: on `e`, `SELECT DISTINCT CASE WHEN f = 1 THEN k
+  ELSE CAST(k AS REAL) END AS z FROM e LIMIT 4` gives `1, 2.0, 3.0, 4`, the first rows.
+
+### One table with an index and no ORDER BY
+
+There is no one rule: SQLite reads the index in place of the table for some statements.
+`want` is the order of the inserts, `ORDER BY rowid`, and `alt` is the order of the index:
+its columns and then `rowid`. Each cell is "rule / other" of the 64 tables with that index.
+
+| Statement | index `(a)` | `(a, b)` | `(c)` | `(b, a)` |
+|---|---|---|---|---|
+| `SELECT a FROM x` | 21 / 64 | 38 / 64 | 64 / 36 | 28 / 64 |
+| `SELECT a, b FROM x` | 64 / 20 | 28 / 64 | 64 / 27 | 23 / 64 |
+| `SELECT c FROM x` | 64 / 20 | 64 / 26 | 20 / 64 | 64 / 22 |
+| `SELECT a, b, c FROM x WHERE a > 1` | no row | 53 / 64 | 64 / 38 | 64 / 54 |
+| `SELECT b, c FROM x WHERE a = 2` | no row | 53 / 64 | no row | 64 / 54 |
+| `SELECT a, c FROM x WHERE b = 1` | 64 / 48 | 64 / 50 | 64 / 52 | 57 / 64 |
+| `SELECT b FROM x WHERE c > 2` | 64 / 47 | 64 / 44 | 44 / 64 | 64 / 48 |
+| `SELECT DISTINCT a FROM x` (`want`: the first of two equal rows, `alt`: `ORDER BY a`) | 30 / 64 | 44 / 64 | 64 / 34 | 45 / 53 |
+| `SELECT a, b, count(*) FROM x GROUP BY a, b` (`want`: `a, b`, `alt`: `b, a`) | 64 / 35 | 64 / 38 | 64 / 36 | 39 / 64 |
+| `SELECT a, count(*) FROM x GROUP BY a` (`want`: `a`) | 64 / 30 | 64 / 44 | 64 / 34 | 64 / 41 |
+| `SELECT a, b FROM x ORDER BY a` (`want`: `a, rowid`, `alt`: `a, b, rowid`) | 64 / 37 | 40 / 64 | 64 / 38 | 39 / 64 |
+
+"no row": the cut gave no row on each of the 64 tables of that cell, because the generated
+column `a` has no such value in those rounds.
+In these measurements the order is the order of the index when the index has each column
+that the statement reads, or when its first column is in the `WHERE`, and the order of the
+table if not: the planner of SQLite picks it. One table shows both: on `CREATE TABLE xx(a INTEGER, b INTEGER)` with
+`CREATE INDEX xxa ON xx(a)` and the inserts `(3, 1)`, `(1, 2)`, `(2, 3)`, `(1, 4)`,
+`SELECT a FROM xx LIMIT 2` gives `1, 1` and `SELECT a, b FROM xx LIMIT 2` gives `(3, 1)`,
+`(1, 2)`. `SELECT a, b FROM xx WHERE a > 1 LIMIT 1` gives `(2, 3)`, `SELECT a, b FROM xx
+WHERE b > 1 LIMIT 1` gives `(1, 2)`, `SELECT b FROM xx ORDER BY a LIMIT 1` gives `2`, and
+`SELECT a, count(*) FROM xx GROUP BY a LIMIT 1` gives `(1, 2)`.
+The engine does not copy the planner, so a table with an index stays the error of the
+section `mod limit` in each form, also in the forms that follow one order above.
+
+### The rows that an offset removes
+
+Measured on `CREATE TABLE m(id INTEGER PRIMARY KEY, b INTEGER)` with the inserts `(3, 3)`,
+`(1, 1)`, `(2, 2)`, and on `o`. `M` is `abs(b - 9223372036854775807 - 2)`, which is "integer
+overflow" for the row with `b = 1`, the first row that SQLite reads: `SELECT M FROM m LIMIT 1`
+gives that error.
+- A primary key: `SELECT M FROM m LIMIT 2 OFFSET 1` and `SELECT M FROM m WHERE id > 0 LIMIT 2
+  OFFSET 1` give `9223372036854775807, 9223372036854775806`.
+- Two tables: `SELECT abs(m.b - 9223372036854775807 - 2) FROM m, m AS n LIMIT 2 OFFSET 3` gives
+  `9223372036854775807` two times, with `OFFSET 2` it gives "integer overflow", and
+  `SELECT abs(n.b - 9223372036854775807 - 2) FROM m, m AS n LIMIT 2 OFFSET 1` gives
+  `9223372036854775807, 9223372036854775806`.
+- The groups of a `GROUP BY`: `SELECT M FROM m GROUP BY b LIMIT 2 OFFSET 1`,
+  `SELECT M, count(*) FROM m GROUP BY b LIMIT 2 OFFSET 1` and `SELECT M FROM o GROUP BY b LIMIT
+  2 OFFSET 1` give the two rows, and `SELECT M FROM o GROUP BY b LIMIT 1` gives the error.
+- Computed for each row or group, and "integer overflow": `SELECT b FROM m GROUP BY b HAVING
+  M > 0 LIMIT 2 OFFSET 1`, `SELECT sum(M) FROM o GROUP BY b LIMIT 2 OFFSET 1`,
+  `SELECT M FROM m GROUP BY b ORDER BY count(*), b LIMIT 2 OFFSET 1`,
+  `SELECT DISTINCT M FROM m LIMIT 2 OFFSET 1`, `SELECT M FROM m ORDER BY b LIMIT 2 OFFSET 1` and
+  `SELECT DISTINCT abs(m.b - 9223372036854775807 - 2) FROM m, m AS n LIMIT 2 OFFSET 1`.
+- Not computed, with an `ORDER BY` that SQLite follows with no sort:
+  `SELECT M FROM m ORDER BY id LIMIT 2 OFFSET 1` and `SELECT M FROM m GROUP BY b ORDER BY b
+  LIMIT 2 OFFSET 1` give the two rows.
+Here: `Rows::skip_one` counts the rows of an offset with no item computed when the rows are
+in the order of SQLite, with no sort, no `DISTINCT` and no aggregate function without
+`GROUP BY`. In each other `SELECT` the engine computes the items of each row. So the two
+statements of the last point are "integer overflow" here, and SQLite gives rows: an error,
+never a guess.
+
+### The limit of result rows
+
+`Database::set_result_row_limit` is a limit of this engine, and no measurement of SQLite is
+behind it. Since ticket #205, `Rows::emit` checks it for each row of a statement with a
+`LIMIT`, on the rows after the offset, when `same_order` is true or the count of the `LIMIT`
+is above the limit. With `same_order` and an `ORDER BY`, `Top` holds the rows of the cut
+only. The tests `result_row_limit_holds_before_the_cut_of_a_limit` and
+`top_holds_the_first_rows_of_the_sort_and_no_other_row` hold it. Outside this bound: one
+entry for each group, the set of a `DISTINCT`, and each row before the cut in the forms
+where the order is not sure, where the limit of row combinations is the bound.
+
+## Grouping::directions
+
+In `src/select/group.rs`, with `compare_keys` in `src/select/order.rs`. Ticket #205.
+Measured on SQLite 3.46.1 with `yt sqlite`, on the 256 generated tables `t` and `p` of the
+section `same_order`, and on its tables `g` and `q`. No document of SQLite has this rule.
+
+The groups of a `GROUP BY` come in the order of its terms. With an `ORDER BY`, they are
+sorted again, and groups that are equal in each term of the `ORDER BY` keep that order. The
+first measurement showed that the order of the terms is not always ascending:
+`SELECT a, count(*) FROM t GROUP BY a ORDER BY count(*) DESC` gave groups with the same count
+in the order `a DESC` on each of the 256 tables, and in the order `a` on 162 of them.
+
+The rule that each shape below follows: when the `ORDER BY` has as many terms as the
+`GROUP BY`, term `n` of the `GROUP BY` is descending when term `n` of the `ORDER BY` has
+`DESC`, also when the two terms are other expressions. A descending term has NULL last.
+`NULLS FIRST` and `NULLS LAST` of the `ORDER BY` change nothing in it. With another number
+of terms, each term of the `GROUP BY` is ascending, with NULL first.
+
+| Statement | Added to the `ORDER BY` in `want` | rule | other | no row |
+|---|---|---|---|---|
+| `SELECT a, count(*) FROM t GROUP BY a ORDER BY count(*) DESC` | `a DESC` | 256 | 162 | 96 |
+| `SELECT a, count(*) FROM t GROUP BY a ORDER BY 2 DESC` | `a DESC` | 256 | 162 | 96 |
+| `SELECT a, count(*) FROM t GROUP BY a ORDER BY 2` | `a` | 256 | 174 | 96 |
+| `SELECT a, count(*) FROM t GROUP BY a ORDER BY count(*) DESC NULLS FIRST` | `a DESC` | 256 | 190 | 96 |
+| `SELECT a, count(*) FROM t GROUP BY a ORDER BY count(*) NULLS LAST` | `a` | 256 | 216 | 96 |
+| `SELECT a + b, count(*) FROM t GROUP BY a + b ORDER BY count(*) DESC` | `a + b DESC` | 256 | 119 | 83 |
+| `SELECT v, count(*) FROM p GROUP BY v ORDER BY count(*) DESC` | `v DESC` | 256 | 209 | 102 |
+| `SELECT a, max(b) FROM t GROUP BY a HAVING count(*) > 0 ORDER BY max(b) DESC` | `a DESC` | 256 | 146 | 96 |
+| `SELECT t.a, count(*) FROM t, p GROUP BY t.a ORDER BY count(*) DESC` | `t.a DESC` | 256 | 162 | 96 |
+| `SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY count(*), max(c) DESC` | `a, b DESC` | 256 | 238 | 65 |
+| `SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY count(*) DESC, max(c) DESC` | `a DESC, b DESC` | 256 | 189 | 65 |
+| `SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY b DESC, count(*)` | `a DESC` | 256 | 142 | 65 |
+| `SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY a DESC` | `b` | 256 | 145 | 65 |
+| `SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY 3` | `a, b` | 256 | 116 | 65 |
+| `SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY 3 DESC` | `a, b` | 256 | 111 | 65 |
+| `SELECT a, b FROM t GROUP BY a, b ORDER BY b` | `a` | 256 | 117 | 65 |
+| `SELECT a, b FROM t GROUP BY a, b ORDER BY b DESC` | `a` | 256 | 118 | 65 |
+| `SELECT a, b, count(*) FROM t GROUP BY a, b ORDER BY count(*) DESC, max(c) DESC, min(c) DESC` | `a, b` | 256 | 203 | 65 |
+| `SELECT DISTINCT count(*), max(b) FROM t GROUP BY a ORDER BY 1`: the first of two equal rows, in the order `a` | | 256 | 231 | 121 |
+| `SELECT DISTINCT count(*), max(b) FROM t GROUP BY a ORDER BY 1 DESC`: the first of two equal rows, in the order `a DESC` | | 256 | 218 | 121 |
+
+"other" is the number of tables that also follow the second order that the file tried: for
+most shapes the added terms the other way, `a` for `a DESC` and `a DESC` for `a`.
+
+On `g`, with no subquery around the statement:
+- `SELECT a, b, count(*) FROM g GROUP BY a, b ORDER BY a DESC LIMIT 3` gives `(3, 1, 1)`,
+  `(2, 1, 1)`, `(2, 2, 1)`, and `SELECT a, count(*) FROM g GROUP BY a ORDER BY 2 LIMIT 2` gives
+  `(1.5, 1)`, `(3, 1)`.
+- `SELECT a, count(*) FROM g GROUP BY a ORDER BY count(*) DESC LIMIT 3` gives `(2, 2)`,
+  `(1, 2)`, `(NULL, 2)`, and with `DESC NULLS FIRST LIMIT 4` it gives `(2, 2)`, `(1, 2)`,
+  `(NULL, 2)`, `(3, 1)`.
+- `SELECT a, b, count(*) FROM g GROUP BY a, b ORDER BY b DESC, count(*) LIMIT 4` gives
+  `(2, 2, 1)`, `(1, 2, 1)`, `(NULL, 2, 1)`, `(3, 1, 1)`.
+- `SELECT a, count(DISTINCT c), sum(DISTINCT b) FROM g GROUP BY a ORDER BY count(*) DESC LIMIT
+  3` gives `(2, 2, 3)`, `(1, 2, 3)`, `(NULL, 2, 3)`.
+- One term two times: `SELECT a, count(*) FROM g GROUP BY a ORDER BY count(*) DESC, count(*)
+  DESC LIMIT 3` gives `(NULL, 2)`, `(1, 2)`, `(2, 2)`: two terms and one term, so ascending.
+  `SELECT a, b FROM g GROUP BY a, a, b ORDER BY b DESC, b DESC, b DESC LIMIT 3` gives `(2, 2)`,
+  `(1, 2)`, `(NULL, 2)`.
+
+Here: `Grouping::directions` gives the rule. With a `DESC`, the same number of terms and one
+term two times in one of the two lists, it gives `None`: one statement is not a rule. Then
+`Cut::apply` cuts only at a place that is sure, the rule of the section `mod limit`.
+The engine sorts the groups so only for a `SELECT` with a `LIMIT` and `same_order`.
+
+## Top
+
+In `src/select/order.rs`. Ticket #205. `Top` is the sort of a `SELECT` with a `LIMIT` when
+the rows come in the order of SQLite. It keeps the first rows of the sort, as many as the
+offset and the count of the `LIMIT` together, and two rows that are equal in each term keep
+the order in which they came. The measurements of that order are in the section
+`same_order`, part "ORDER BY with equal sort keys at the cut", and in the section
+`Grouping::directions`. The values of the terms compare as in the section `sort`.

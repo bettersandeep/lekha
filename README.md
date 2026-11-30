@@ -160,7 +160,7 @@ Each post has the evidence of its day.
 
 | Path | What it holds |
 |---|---|
-| `src/` | The engine: the lexer, expressions, tables and scripts |
+| `src/` | The engine: the lexer, expressions, tables and scripts. `src/main.rs` is the command line `lekha` |
 | `tests/slt/`, `tests/slt.rs` | SQLite's test files, the harness and the baseline of the score |
 | `server/` | `lekha-server`, the HTTP server that runs on the Raspberry Pi |
 | `site/` | The live page, and the engine built for the browser |
@@ -366,6 +366,75 @@ The limit holds for each `SELECT` of a script, not only for the last one.
 The live page and the server run each request as one script on a new database: `execute_script`, with a limit of 100,000 row combinations for the whole request and of 1,000 rows for an answer.
 The SQL of a request has 2,000 bytes at most.
 There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
+
+### The command line
+
+The binary `lekha` is the command line of the engine. It uses only the public items `Database`, `Value` and `VERSION` of the crate.
+
+- `lekha` and `lekha --version` print `lekha <version>`.
+- `lekha run` reads SQL from its standard input and writes each result to its standard output, in the protocol below.
+- Each other argument list prints the line `usage: lekha [--version | run]` on standard error and exits with code 2.
+
+`lekha run` is made for the comparison harness, which runs the same SQL on lekha and on SQLite and counts each difference.
+
+The input:
+
+- The input is lines of UTF-8 text. A line ends with a newline, and the last line needs none.
+- A line with text is one SQL statement. It runs with `Database::execute` on the current database. The command line does not split, change or join statements, so a `;` is the error of `execute`.
+- An empty line, or a line with only spaces, ends the current database. The next statement runs on a new database. Each input starts with a new database.
+- Each new database has two limits: `set_row_combination_limit(50_000_000)` and `set_result_row_limit(100_000)`. So a generated query cannot run without end. "The two limits" has their rules.
+
+The output:
+
+- For each statement, the output is one header line and then one line for each result row.
+- The header is `ok <n>` when the statement ran, and `<n>` is the number of result rows. `CREATE TABLE` and `INSERT` give `ok 0`.
+- The header is `error <text>` when the statement is an error, and no row line follows. Each newline and each tab of the error text is written as one space.
+- The values of a row are separated by one tab. A value has one of four forms:
+  - `null`.
+  - `int <decimal>`, for example `int -9223372036854775808`.
+  - `real <text>`. The text is the shortest decimal form that gives back the same `f64`, as Rust's `{:?}` formats an `f64`: `real 1.5`, `real 1e20`, `real -0.0`. `float()` of Python gives the same number for the text. A reader compares the numbers, not the texts.
+  - `text <hex>`. The hex is the UTF-8 bytes of the text, two lower-case hex digits for each byte: `text 6869` for `hi`. The empty text is `text ` with nothing after the space.
+- After the last statement of a database comes the line `end`. So the number of lines does not depend on the values, and a crash of the program shows as a missing `end`.
+- A database with no statement writes nothing: two empty lines one after the other are as one, and an empty input gives an empty output.
+
+A panic inside the engine is caught for each statement. Its header is `error panic: <message>`.
+Each later statement of the same database does not run, and its header is `error skipped after a panic`.
+The next database starts as usual after the next empty line.
+The panic message of Rust also goes to standard error.
+A panic is never a pass in the comparison: it is a bug of the engine, also when SQLite gives an error for the same statement.
+
+The program works in a stream. It writes the result of a statement before it reads the next line, and it holds one input line and the rows of one result in memory, not the whole input.
+It writes a result row by row, so the text of a result is in memory one line at a time.
+
+The exit code is 0 when each line was read, also when statements were errors or panics.
+It is 1 when a line is not UTF-8 or the input cannot be read, with a message on standard error. The output then stops with no `end` line for the current database.
+It is 3 when the output cannot be written, with a message on standard error. Code 1 is only for the input, and code 2 is only for the usage line.
+
+An example input, where the fifth line is empty:
+
+```
+CREATE TABLE t(a INTEGER)
+INSERT INTO t VALUES(1),(-2),(NULL)
+SELECT a, CAST(a AS REAL) / 2 FROM t
+SELECT b FROM t
+
+SELECT a FROM t
+```
+
+Its exact output. Each of the three row lines has one tab between its two values:
+
+```
+ok 0
+ok 0
+ok 3
+int 1	real 0.5
+int -2	real -1.0
+null	null
+error no such column: b
+end
+error no such table: t
+end
+```
 
 ### Expressions
 

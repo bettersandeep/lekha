@@ -118,6 +118,7 @@ How one piece of work moves:
 
 - `AGENTS.md`: the rules for the agents and the quality gate. Each rule names the check behind it.
 - `yantra/`: the runner. `yantra/README.md` has the flow, the labels and the limits of the agent.
+- [`docs/runs.md`](docs/runs.md): each run of the runner, with its end state, the reason of each stop, and the pull request.
 - `ci/guard.sh`: a pull request cannot change the engine and the things that measure it in one change.
 - `.claude/skills/unseen-check/`: the check on SQLite test files that the agents never see.
 - `.pr_agent.toml`: the setup of the Qodo review.

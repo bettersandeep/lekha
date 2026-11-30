@@ -730,6 +730,83 @@ fn group_key_of_an_integer_and_a_real_number_follows_the_order_of_sqlite() {
     ]);
 }
 
+// Ticket #205, the review of its pull request. A `GROUP BY` key that is an integer in one row
+// and an equal real number in another, when no item, `HAVING` or `ORDER BY` term reads the
+// key outside an aggregate function: the value of the key is in no result, so the rows of
+// SQLite come next to a `MIN` or a `MAX`, and for a table with a primary key with no
+// `LIMIT`. Section `Groups`.
+#[test]
+fn group_key_of_an_integer_and_a_real_number_that_no_expression_reads_gives_rows() {
+    let mixed = "error: a group with an integer and a real number of the same value in a GROUP \
+                 BY term is not supported";
+    check(&[
+        ("CREATE TABLE e(k INTEGER, f INTEGER)", ""),
+        (
+            "INSERT INTO e VALUES (1, 1), (1, 0), (2, 0), (2, 1), (3, 0), (3, 0), (3, 1), \
+             (3, 0), (4, 1), (4, 1), (4, 0), (4, 1)",
+            "",
+        ),
+        (
+            "CREATE TABLE e2(id INTEGER PRIMARY KEY, k INTEGER, f INTEGER)",
+            "",
+        ),
+        (
+            "INSERT INTO e2 VALUES (9, 1, 1), (2, 1, 0), (5, 2, 1), (7, 2, 0), (1, 3, 0), \
+             (8, 3, 1)",
+            "",
+        ),
+        (
+            "SELECT max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END",
+            "1 | 1 | 1 | 1",
+        ),
+        (
+            "SELECT count(*), max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS \
+             REAL) END",
+            "2,1 | 2,1 | 4,1 | 4,1",
+        ),
+        (
+            "SELECT min(f), sum(k) FROM e GROUP BY CASE WHEN f = 0 THEN k ELSE CAST(k AS \
+             REAL) END",
+            "0,2 | 0,4 | 0,12 | 0,16",
+        ),
+        (
+            "SELECT max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END \
+             HAVING count(*) > 2",
+            "1 | 1",
+        ),
+        (
+            "SELECT max(f), count(*) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS \
+             REAL) END LIMIT 2 OFFSET 1",
+            "1,2 | 1,4",
+        ),
+        (
+            "SELECT count(*), sum(f) FROM e2 GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS \
+             REAL) END",
+            "2,1 | 2,1 | 2,1",
+        ),
+        (
+            "SELECT max(id) FROM e2 GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END",
+            "9 | 7 | 8",
+        ),
+        // An expression that reads the key stays the error. SQLite gives `1`, `2`, `3`, `4`
+        // with 1 in `max(f)`, then four times 1, and `1.0`, `2`, `3.0`.
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, max(f) FROM e \
+             GROUP BY z",
+            mixed,
+        ),
+        (
+            "SELECT max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END \
+             ORDER BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END",
+            mixed,
+        ),
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z FROM e2 GROUP BY z",
+            mixed,
+        ),
+    ]);
+}
+
 // The engine keeps one entry for each group and no row combination: 100,000 row
 // combinations make 10 groups, and a limit of 10 result rows holds.
 #[test]

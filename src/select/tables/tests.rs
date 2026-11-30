@@ -873,6 +873,61 @@ fn result_row_limit_stops_a_select_at_the_first_row_above_it() {
     );
 }
 
+// Ticket #205, the review of its pull request. A correlated subquery with a `LIMIT` on a table
+// with an `INTEGER PRIMARY KEY` runs its plan once for each row of the query around it. The
+// plan makes the order of the key in its first run, and each other run reads it: the two
+// calls of `Plan::key_orders` give the same list. The rows are those of SQLite 3.46.1, file
+// `.yt/cs2.sql` of the section `same_order` of `docs/sqlite-measurements.md`. The outer
+// query has no `LIMIT`, so its `ORDER BY o.id` gives the order of SQLite to its rows.
+#[test]
+fn plan_makes_the_order_of_the_key_one_time_for_each_run_of_a_subquery() {
+    let mut tables = Vec::new();
+    for sql in [
+        "CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO p VALUES (3, 9), (1, 7), (2, 8), (-4, 5)",
+    ] {
+        assert_eq!(run(&mut tables, sql), "");
+    }
+    for (sql, want) in [
+        (
+            "SELECT (SELECT i.v + o.v FROM p AS i LIMIT 1) FROM p AS o ORDER BY o.id",
+            "10 | 12 | 13 | 14",
+        ),
+        (
+            "SELECT (SELECT i.id FROM p AS i WHERE i.id > o.id LIMIT 1 OFFSET 1) FROM p AS o \
+             ORDER BY o.id",
+            "2 | 3 | NULL | NULL",
+        ),
+        (
+            "SELECT o.id, (SELECT i.v * 10 + o.v FROM p AS i LIMIT 1 OFFSET 2) FROM p AS o \
+             ORDER BY o.id",
+            "-4,85 | 1,87 | 2,88 | 3,89",
+        ),
+        (
+            "SELECT o.id FROM p AS o WHERE EXISTS (SELECT 1 FROM p AS i WHERE i.id < o.id \
+             LIMIT 1 OFFSET 1) ORDER BY o.id",
+            "2 | 3",
+        ),
+    ] {
+        assert_eq!(run(&mut tables, sql), want, "{sql}");
+    }
+    let tokens = crate::lexer::lex("SELECT v FROM p LIMIT 1").map_err(|error| error.to_string());
+    let mut parser = Parser::new(tokens.expect("the statement is read"));
+    parser.database = Some(&tables);
+    let plan = Plan::prepare(parser, &tables, &|_| Ok(())).map_err(|error| error.to_string());
+    let plan = plan.expect("the statement is prepared");
+    let picked = plan.picked.as_deref().unwrap_or_default();
+    let first = plan.key_orders(picked).map_err(|error| error.to_string());
+    let first = first.expect("the key is an integer");
+    assert_eq!(first, [Some(vec![3, 1, 2, 0])]);
+    let mut limits = Limits::default();
+    for _ in 0..2 {
+        assert!(plan.run(&mut limits, &[], Need::Each).is_ok());
+    }
+    let second = plan.key_orders(picked).map_err(|error| error.to_string());
+    assert!(std::ptr::eq(first, second.expect("the key is an integer")));
+}
+
 // Ticket #103. A statement with two errors gives the one that the engine of before the
 // expression tree gave. A name that is no column is an error before an error of arithmetic,
 // also when the name is after it, and so is an error of the syntax.

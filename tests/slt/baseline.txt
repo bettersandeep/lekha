@@ -1,2 +1,4 @@
+random/aggregates/slt_good_0.test 7579
 random/expr/slt_good_0.test 10012
+random/groupby/slt_good_0.test 12
 random/select/slt_good_0.test 10012

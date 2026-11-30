@@ -4,7 +4,8 @@
 It answers each statement with its own SQLite, so its answers are the same as the answers of SQLite.
 A comment in a statement asks for another answer: /* fake: error */, /* fake: ok0 */, /* fake: drop */,
 /* fake: real */, /* fake: reverse */, /* fake: panic */, /* fake: garbage */, /* fake: noend */ and
-/* fake: sleep */. A blob is an error, because lekha has no blob.
+/* fake: sleep */. /* fake: extra */ writes one more line after the last `end`.
+A blob is an error, because lekha has no blob.
 """
 
 import os
@@ -59,6 +60,7 @@ def main():
         sys.exit(2)
     db = None
     panicked = False
+    extra = False
     for line in sys.stdin:
         sql = line.rstrip("\n")
         if not sql.strip():
@@ -82,8 +84,11 @@ def main():
             print("\n".join(answer(db, sql)), flush=True)
             if "/* fake: noend */" in sql:
                 return
+            extra = extra or "/* fake: extra */" in sql
     if db is not None:
         print("end", flush=True)
+    if extra:
+        print("ok 0", flush=True)
 
 
 if __name__ == "__main__":

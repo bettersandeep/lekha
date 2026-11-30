@@ -120,6 +120,11 @@ class ClassTest(unittest.TestCase):
         self.assertEqual(records[0][4], "crash")
         self.assertIn("not UTF-8", records[0][6][1])
 
+    def test_output_after_the_last_case_is_a_crash(self):
+        records = compare.compare(FAKE, [("g", "0", [("SELECT 1", False)]), ("g", "1", [("SELECT 2 /* fake: extra */", False)])])
+        self.assertEqual([record[4] for record in records], ["same", "crash"])
+        self.assertEqual(records[1][6], ("crash", "more output after the last case: 'ok 0'"))
+
 
 class CommandTest(unittest.TestCase):
     def test_another_sqlite_is_not_the_oracle(self):

@@ -20,6 +20,7 @@ It runs the same statements on a new in-memory `sqlite3` database for each case,
 The time limit for the whole run of lekha is 120 seconds.
 Each line of the output of lekha must have the exact form of the protocol, and must be UTF-8.
 A value is `null`, `int <decimal>`, `real <text>` or `text <hex>`, with one space after the kind, and a real is the text of Rust's `{:?}`.
+A line after the last `end` breaks the protocol too, and the last statement of the run gets the crash.
 
 ## The command
 

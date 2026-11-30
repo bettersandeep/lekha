@@ -97,6 +97,9 @@ def run_lekha(binary, cases):
     for statements in cases:
         case_answers, at = read_case(lines, at, len(statements), end_note)
         answers.append(case_answers)
+    # A line after the last `end` breaks the protocol too. The last statement of the last case gets the crash.
+    if at < len(lines) and answers:
+        answers[-1][-1] = ("crash", f"more output after the last case: {lines[at]!r}")
     return answers
 
 

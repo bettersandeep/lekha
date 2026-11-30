@@ -31,6 +31,9 @@ pub(super) struct Compute<'t, 'a> {
     /// The limits of the database. `None` in a statement that is not a `SELECT`: it counts
     /// no row combination and no result row, and a subquery is an error there.
     pub(super) limits: Option<&'t mut Limits>,
+    /// True for the run of a statement, and false for the run of a subquery: the limit of
+    /// result rows counts only the rows of the result of a statement.
+    pub(super) result_limit: bool,
     /// The subqueries of the statement: the list of its parser.
     pub(super) subqueries: &'t [Subquery<'a>],
     /// The row of the query around this one, when this one is a subquery.
@@ -46,6 +49,7 @@ impl<'t, 'a> Compute<'t, 'a> {
             chain: Vec::new(),
             aggregates: None,
             limits: None,
+            result_limit: false,
             subqueries: &[],
             outer: &[],
         }
@@ -60,10 +64,13 @@ impl<'t, 'a> Compute<'t, 'a> {
     }
 
     /// The error for a result of `rows` rows that is above the limit of the database.
+    /// The limit is for the result of a statement. The rows of a subquery are no result of
+    /// a statement, so no number of them is this error: the limit of row combinations is
+    /// the bound of a subquery.
     pub(super) fn result_rows(&self, rows: usize) -> Result<(), Error> {
         match &self.limits {
-            Some(limits) => limits.result_rows(rows),
-            None => Ok(()),
+            Some(limits) if self.result_limit => limits.result_rows(rows),
+            _ => Ok(()),
         }
     }
 

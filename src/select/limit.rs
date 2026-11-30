@@ -5,9 +5,10 @@
 //! offset is 0.
 //! A value that is no integer is the error "datatype mismatch", as in SQLite. A text value
 //! is an error here, and SQLite reads a number in it.
-//! The cut is after the sort. It is an error when it is between two rows whose order is not
-//! sure: SQLite gives the rows of an order that the engine does not copy.
-//! Measurements: `docs/sqlite-measurements.md`, section `mod limit`.
+//! The cut is after the sort. SQL does not promise each order of the rows: the engine follows
+//! SQLite 3.46.1 where `same_order` in the module `tables` is true, and if not, a cut between
+//! two rows whose order is not sure is an error.
+//! Measurements: `docs/sqlite-measurements.md`, sections `mod limit` and `same_order`.
 
 use super::order::{Term, sure};
 use super::tree::Id;
@@ -115,9 +116,12 @@ impl Cut {
         Some(self.offset.saturating_add(self.count?))
     }
 
-    /// Cuts the sorted `rows` to the rows of the `LIMIT`. `terms`, `ordered` and `width` are
-    /// those of `sure` in the module `order`: a cut at a place that is not sure is an error.
+    /// Cuts the sorted `rows` to the rows of the `LIMIT`. With `ordered`, the rows came in
+    /// the order of SQLite before the sort, and two rows that are equal in each term kept
+    /// that order, so each cut is the cut of SQLite. If not, `terms` and `width` are those of
+    /// `sure` in the module `order`: a cut at a place that is not sure is an error.
     /// `presence` is for an `EXISTS`: its rows have no value, so each cut is sure.
+    /// Measurements: `docs/sqlite-measurements.md`, section `same_order`.
     pub(super) fn apply(
         self,
         rows: &mut Vec<Vec<Cell>>,
@@ -131,8 +135,8 @@ impl Cut {
             Some(count) => start.saturating_add(count).min(rows.len()),
             None => rows.len(),
         };
-        let sure_at = |at: usize| sure(rows, terms, at, ordered, width);
-        let all_sure = presence || (sure_at(start) && sure_at(end));
+        let sure_at = |at: usize| sure(rows, terms, at, false, width);
+        let all_sure = presence || ordered || (sure_at(start) && sure_at(end));
         if !all_sure {
             return Err(Error(
                 "a LIMIT or an OFFSET between two rows with no sure order is not supported"

@@ -177,10 +177,8 @@ fn forms_that_sqlite_runs_are_errors() {
             "SELECT a FROM o ORDER BY a COLLATE NOCASE DESC NULLS FIRST",
             collate,
         ),
-        (
-            "SELECT a, b FROM o ORDER BY 1 LIMIT 1",
-            "error: a LIMIT or an OFFSET between two rows with no sure order is not supported",
-        ),
+        // Ticket #205: the first one of two rows that are equal in the term, as in SQLite.
+        ("SELECT a, b FROM o ORDER BY 1 LIMIT 1", "NULL,2"),
         // A text value in the column of a term. SQLite gives `a` before `b`.
         (
             "SELECT s, a FROM ot ORDER BY 1",
@@ -499,6 +497,45 @@ fn result_row_limit_holds_with_an_order_by() {
     let sql = "SELECT a FROM o WHERE a IS NOT NULL ORDER BY 1";
     let rows = super::super::execute_one(&mut tables, &mut limits, sql).unwrap();
     assert_eq!(rows.len(), 5);
+}
+
+// Ticket #205. `Top` holds the rows of the `LIMIT` and no other row, for each number of
+// rows that it takes, and two rows that are equal in the term keep their order.
+#[test]
+fn top_holds_the_first_rows_of_the_sort_and_no_other_row() {
+    use super::super::value::Cell;
+    let terms = [super::Term {
+        column: 0,
+        descending: false,
+        nulls_first: true,
+    }];
+    let mut top = super::Top::new(&terms, 3);
+    for at in 0..1000i64 {
+        // The term has the values 4, 3, 2, 1, 0, 4, 3, ... and the second value is the place.
+        let row = vec![Cell::Int(4 - at % 5), Cell::Int(at)];
+        top.push(row).unwrap();
+        assert!(top.held() <= 3, "{at}");
+    }
+    let rows: Vec<Vec<i64>> = top
+        .into_rows()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| match cell {
+                    Cell::Int(integer) => *integer,
+                    _ => -1,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(rows, [[0, 4], [0, 9], [0, 14]]);
+    // A text value in the term is the error of `sort`.
+    let mut top = super::Top::new(&terms, 3);
+    let error = top.push(vec![Cell::Text("a".into())]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ORDER BY on a column with a text value is not supported"
+    );
 }
 
 #[test]

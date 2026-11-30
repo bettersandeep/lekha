@@ -207,6 +207,14 @@ struct Bare {
     ordered: bool,
     /// The row combination of the minimum or maximum so far.
     row: Option<Vec<Cell>>,
+    /// The last row combination with NULL in the function, while the function has no value
+    /// and `ordered` is true: SQLite 3.46.1 takes that row when each value is NULL.
+    null_row: Option<Vec<Cell>>,
+    /// True when SQLite took the row before this one as the row of the bare columns, and
+    /// true after the first NULL of the group. With `DISTINCT` in the function, SQLite does
+    /// for a value that it saw before what it did for the row before it: `step`.
+    loaded: bool,
+    null_seen: bool,
     /// True when another row combination has the same minimum or maximum, has another value
     /// in one of `columns`, and the first one of the two is not sure.
     unsure: bool,
@@ -253,6 +261,9 @@ impl Aggregates {
             columns: columns.to_vec(),
             ordered,
             row: None,
+            null_row: None,
+            loaded: false,
+            null_seen: false,
             unsure: false,
         });
         Aggregates { list, bare }
@@ -269,6 +280,9 @@ impl Aggregates {
             columns: bare.columns.clone(),
             ordered: bare.ordered,
             row: None,
+            null_row: None,
+            loaded: false,
+            null_seen: false,
             unsure: false,
         });
         Aggregates { list, bare }
@@ -280,6 +294,11 @@ impl Aggregates {
         for aggregate in &mut self.list {
             if let Some(arg) = aggregate.arg {
                 let Some(value) = compute.needed(arg)? else {
+                    if let Some(bare) = &mut self.bare
+                        && matches!(aggregate.function, Function::Min | Function::Max)
+                    {
+                        bare.step_null(&compute.row, aggregate.seen.is_some());
+                    }
                     continue;
                 };
                 // `MIN` and `MAX` are before the `DISTINCT`: a value that was there before
@@ -298,7 +317,12 @@ impl Aggregates {
                     if let Some(bare) = &mut self.bare {
                         let distinct = aggregate.seen.is_some();
                         let equal = against.is_some_and(|order| order.is_eq());
-                        bare.step(&compute.row, better, equal, distinct);
+                        // With `DISTINCT`: a value that the function saw before.
+                        let again = aggregate
+                            .seen
+                            .as_ref()
+                            .is_some_and(|seen| seen.contains(&key(&Cell::of(Some(value)))));
+                        bare.step(&compute.row, better, equal, distinct, again);
                     }
                 }
                 if let Some(seen) = &mut aggregate.seen
@@ -315,11 +339,18 @@ impl Aggregates {
         Ok(())
     }
 
-    /// The row of the minimum or maximum of the group, for the columns of `Bare`.
+    /// The row of the minimum or maximum of the group, for the columns of `Bare`. When each
+    /// value of the function is NULL, it is the last row combination of the group, as in
+    /// SQLite 3.46.1, when the engine reads them in the order of SQLite.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Bare`, ticket #205.
     pub(super) fn chosen(&self) -> Chosen<'_> {
         match &self.bare {
             Some(bare) if bare.unsure => Chosen::Unsure,
             Some(Bare { row: Some(row), .. }) => Chosen::Row(row),
+            Some(Bare {
+                null_row: Some(row),
+                ..
+            }) => Chosen::Row(row),
             _ => Chosen::NoValue,
         }
     }
@@ -348,20 +379,53 @@ impl Aggregates {
 impl Bare {
     /// Takes the row combination `row` for one value of the `MIN` or `MAX`. `better` is true
     /// when the value is the new minimum or maximum, and `equal` when it is equal to it.
-    /// `distinct` is true for a `DISTINCT` in the function.
-    fn step(&mut self, row: &[Cell], better: bool, equal: bool, distinct: bool) {
+    /// `distinct` is true for a `DISTINCT` in the function, and `again` for a value that the
+    /// function saw before: SQLite 3.46.1 then does what it did for the row before, so a
+    /// row that it takes and that has other values is not sure here.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Bare`, ticket #205.
+    fn step(&mut self, row: &[Cell], better: bool, equal: bool, distinct: bool, again: bool) {
+        if again {
+            self.unsure |= self.loaded && self.differs(row);
+        } else {
+            self.loaded = better;
+        }
         if better {
             self.row = Some(row.to_vec());
             self.unsure = false;
-        } else if equal
-            && (distinct || !self.ordered)
-            && let Some(kept) = &self.row
-        {
-            let differs = |column: &usize| match (row.get(*column), kept.get(*column)) {
-                (Some(new), Some(old)) => !new.identical(old),
-                _ => true,
-            };
-            self.unsure |= self.columns.iter().any(differs);
+        } else if equal && (distinct || !self.ordered) {
+            self.unsure |= self.differs(row);
+        }
+    }
+
+    /// True when `row` has another value than the kept row in one of the columns.
+    fn differs(&self, row: &[Cell]) -> bool {
+        let Some(kept) = &self.row else {
+            return false;
+        };
+        let differs = |column: &usize| match (row.get(*column), kept.get(*column)) {
+            (Some(new), Some(old)) => !new.identical(old),
+            _ => true,
+        };
+        self.columns.iter().any(differs)
+    }
+
+    /// Takes the row combination `row` with NULL in the `MIN` or `MAX`. While the function
+    /// has no value, SQLite 3.46.1 takes the last such row, and the engine keeps it when it
+    /// reads the rows in the order of SQLite. After a value, a NULL changes nothing. With
+    /// `DISTINCT` in the function, a second NULL is a value that the function saw before:
+    /// the rule of `step`. Measurements: `docs/sqlite-measurements.md`, section `Bare`.
+    fn step_null(&mut self, row: &[Cell], distinct: bool) {
+        if !(distinct && self.null_seen) {
+            self.loaded = self.row.is_none();
+        }
+        self.null_seen = true;
+        if !self.loaded {
+            return;
+        }
+        if self.row.is_some() {
+            self.unsure |= self.differs(row);
+        } else if self.ordered {
+            self.null_row = Some(row.to_vec());
         }
     }
 }

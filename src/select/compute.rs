@@ -74,6 +74,20 @@ impl<'t, 'a> Compute<'t, 'a> {
         }
     }
 
+    /// The limit of result rows of the database, when it has one.
+    pub(super) fn result_row_limit(&self) -> Option<usize> {
+        self.limits.as_ref()?.result_row_limit
+    }
+
+    /// The error of `result_rows` for the rows that a statement with a `LIMIT` holds after
+    /// its offset: `Rows::emit` in the module `tables` calls it, and only for a statement.
+    pub(super) fn held_rows(&self, rows: usize) -> Result<(), Error> {
+        match &self.limits {
+            Some(limits) => limits.result_rows(rows),
+            None => Ok(()),
+        }
+    }
+
     /// The value of the aggregate function at `at`, when the statement has a `FROM`.
     fn aggregated(&mut self, at: Id) -> Option<Option<Num>> {
         let found = self

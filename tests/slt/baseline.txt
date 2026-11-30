@@ -1,3 +1,4 @@
+index/random/1000/slt_good_4.test 0
 random/aggregates/slt_good_0.test 7579
 random/expr/slt_good_0.test 10012
 random/groupby/slt_good_0.test 12

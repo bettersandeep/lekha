@@ -207,6 +207,7 @@ Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.
 Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 Score: 7579 of 10012 records pass in `random/aggregates/slt_good_0.test`.
 Score: 12 of 10012 records pass in `random/groupby/slt_good_0.test`.
+Score: 0 of 1032 records pass in `index/random/1000/slt_good_4.test`.
 
 #### Test data
 
@@ -223,6 +224,9 @@ The sha256 of the file is `892136396d7de8e769775cacfef3c93a57f0bc961f0d7433ff5f1
 `tests/slt/random/groupby/slt_good_0.test` is the file `test/random/groupby/slt_good_0.test` from the same repository at the same commit.
 10,000 of its records fail today, each one because the engine has no `GROUP BY`.
 The sha256 of the file is `e7ee14a796828b90c09aa79d8b258950b38af6936679d69a29fbd8ea8d9dd876`.
+`tests/slt/index/random/1000/slt_good_4.test` is the file `test/index/random/1000/slt_good_4.test` from the same repository at the same commit.
+Its tables have a primary key, and columns for real numbers and for text. The engine cannot make these tables today, so no record of the file passes.
+The sha256 of the file is `33edf5431dfb42df5f8133e89a795592f3bbe6f5ca0c6c09b8fa1bce61b26c3d`.
 The licence of the files is in `tests/slt/COPYRIGHT.md`.
 The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 

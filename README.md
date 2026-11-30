@@ -10,7 +10,7 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 |---|---|
 | Score on expressions and tables | **20,024 of 20,024** records of two SQLite test files give the same answer as SQLite |
 | Score on aggregates and `GROUP BY`, in work | 19,940 of 20,024 records of two more SQLite test files |
-| A sample of each part of SQLite's test suite | 34,982 of 132,023 records, 26.5%, counted before aggregates, `GROUP BY` and `ORDER BY` were built. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
+| Score on SQLite's whole test suite | **5,744,429 of 5,939,879** records of the 622 files of SQLite's sqllogictest suite, 96.71%. 257 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
 | Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
 | Generated SQL compared with real SQLite | **2,659 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,116 are an error in lekha, and 10,225 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |
@@ -204,6 +204,16 @@ The number must not go down.
 
 `SLT_FAILURES=20 cargo test -- --nocapture` also prints the first 20 records that fail in each file.
 
+The database of each file has a limit of 2,000,000,000 row combinations, so that the run of each file ends.
+One query of `select5.test` reads 10 to the power 64 row combinations, and the limit makes it an error.
+
+`tests/slt/` has 49 of the 622 files of SQLite's whole sqllogictest suite.
+The whole suite is 1.1 GB, too large for the repo.
+`tests/slt/FULLSUITE.SHA256` lists the sha256 and the path of each of the 622 files.
+With `SLT_DIR=<folder>` the harness runs the files of that folder, and compares with the file that `SLT_BASELINE` names.
+`tests/slt/fullsuite.txt` holds the exact `<passed>` number of each of the 622 files.
+`docs/completeness.md` has the result and the command.
+
 Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.
 Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 Score: 9977 of 10012 records pass in `random/aggregates/slt_good_0.test`.
@@ -249,6 +259,84 @@ The sha256 of the file is `cf970e676632a167f7be2cd7d346a01e9802434412feb3bee8d81
 `tests/slt/index/view/10000/slt_good_0.test` is the file `test/index/view/10000/slt_good_0.test` from the same repository at the same commit.
 It makes views, and its queries have `UNION` and other compound forms.
 The sha256 of the file is `f823defdacd5170797b4f866981dbad64ecf89bc7c7815e9f8fad593fde8c42f`.
+`tests/slt/evidence/in1.test` is the file `test/evidence/in1.test` from the same repository at the same commit.
+The sha256 of the file is `83d8958a4f86de196a0756e548f24c71db6edf2679d70393d546d542c84fc2fd`.
+`tests/slt/evidence/in2.test` is the file `test/evidence/in2.test` from the same repository at the same commit.
+The sha256 of the file is `2002fcdee665882916dea3de6172ba0ae9b5aae704d661d8f7daa810e1222383`.
+`tests/slt/evidence/slt_lang_aggfunc.test` is the file `test/evidence/slt_lang_aggfunc.test` from the same repository at the same commit.
+The sha256 of the file is `2a9d602e33c76766cba21d2f9a0e6ffda286f76445950ab187b544276c37abc9`.
+`tests/slt/evidence/slt_lang_createtrigger.test` is the file `test/evidence/slt_lang_createtrigger.test` from the same repository at the same commit.
+The sha256 of the file is `9ec9d0b25990c213ba79cc75d21f7ecf8fd24978de72a747292fbeaa0463d18a`.
+`tests/slt/evidence/slt_lang_createview.test` is the file `test/evidence/slt_lang_createview.test` from the same repository at the same commit.
+The sha256 of the file is `027aa3ca2c07667f457e454a1a919e797eb4c9430b706cdac58e00795efdb42e`.
+`tests/slt/evidence/slt_lang_dropindex.test` is the file `test/evidence/slt_lang_dropindex.test` from the same repository at the same commit.
+The sha256 of the file is `a593521aabf323073d3c82d073ab4d0b3927f1d5eb3d6557831278737b6be44a`.
+`tests/slt/evidence/slt_lang_droptable.test` is the file `test/evidence/slt_lang_droptable.test` from the same repository at the same commit.
+The sha256 of the file is `4f4ecbc72c6a6d82b5cf54b2905431256ca8a901ff861c82d8d8b6a58ffef04b`.
+`tests/slt/evidence/slt_lang_droptrigger.test` is the file `test/evidence/slt_lang_droptrigger.test` from the same repository at the same commit.
+The sha256 of the file is `e0c3a8b2a796649ea4d4961345793338b3f593e117f10056104f17289f84f6c2`.
+`tests/slt/evidence/slt_lang_dropview.test` is the file `test/evidence/slt_lang_dropview.test` from the same repository at the same commit.
+The sha256 of the file is `b57fde4c9d87bda2aa71c52c0fc45c0484e6fea68aae112dafc213feaecdf087`.
+`tests/slt/evidence/slt_lang_reindex.test` is the file `test/evidence/slt_lang_reindex.test` from the same repository at the same commit.
+The sha256 of the file is `675a78909e606c372e5a5e33d4ae098fac2e9d1e87fde6d181fdf16e4a0e706b`.
+`tests/slt/evidence/slt_lang_replace.test` is the file `test/evidence/slt_lang_replace.test` from the same repository at the same commit.
+The sha256 of the file is `4c385d89f22e3e168a3f2e173d2fcd69faf13ca51942e9687e0d0207d0052ed9`.
+`tests/slt/evidence/slt_lang_update.test` is the file `test/evidence/slt_lang_update.test` from the same repository at the same commit.
+The sha256 of the file is `75c0dd5cc3ea56d33f584b7a8fdaa1fc362bb004deca9b0a519422decf5e2de2`.
+`tests/slt/index/between/1/slt_good_0.test` is the file `test/index/between/1/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `1303814093ce3643286131731bb8d88877959ef5d61832bec329273476809256`.
+`tests/slt/index/between/10/slt_good_5.test` is the file `test/index/between/10/slt_good_5.test` from the same repository at the same commit.
+The sha256 of the file is `11d593e1657c8b01be3408d4ed3ba5eae710ae0ac0f9d39c368f0c5cbfc86c7d`.
+`tests/slt/index/between/100/slt_good_3.test` is the file `test/index/between/100/slt_good_3.test` from the same repository at the same commit.
+The sha256 of the file is `7adad8e48f68c6e23f16934b439e1c6bebc41d02323709f06f71e99f4b60411f`.
+`tests/slt/index/between/1000/slt_good_0.test` is the file `test/index/between/1000/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `c7ba87eeaa0a8aa33de3bc3520e377c0a45f354f97496d87c5350f6e66da2a9b`.
+`tests/slt/index/commute/100/slt_good_1.test` is the file `test/index/commute/100/slt_good_1.test` from the same repository at the same commit.
+The sha256 of the file is `d288de845cbf6a4ae4a377cedbb31087246b600459f4c0ebc98faafb0ef0b90b`.
+`tests/slt/index/commute/1000/slt_good_0.test` is the file `test/index/commute/1000/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `6725861d1982dfd527480ec4c1f9d0e16c358ff8ccab9b2c437a87452e838f98`.
+`tests/slt/index/delete/10/slt_good_3.test` is the file `test/index/delete/10/slt_good_3.test` from the same repository at the same commit.
+The sha256 of the file is `352404ae22cc130138f3214835b966ac4724a0f9d95a90798f2ec51f7185f7fb`.
+`tests/slt/index/delete/100/slt_good_1.test` is the file `test/index/delete/100/slt_good_1.test` from the same repository at the same commit.
+The sha256 of the file is `3ac57df562b2c4bc783a808fca04603c0ed54fa41a42208c75da03d372ab5c7d`.
+`tests/slt/index/delete/1000/slt_good_1.test` is the file `test/index/delete/1000/slt_good_1.test` from the same repository at the same commit.
+The sha256 of the file is `3a0eb24ba385020e1c0cc87f1e09c551eceb33f9dbca566854ea98d0b003a89e`.
+`tests/slt/index/delete/10000/slt_good_0.test` is the file `test/index/delete/10000/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `5013d737050739ad2310020c60a3e8b9fbde7ce5f2074ca1ead8f31c7bfc51de`.
+`tests/slt/index/in/10/slt_good_5.test` is the file `test/index/in/10/slt_good_5.test` from the same repository at the same commit.
+The sha256 of the file is `21bc60ff0bcd4a6e32864995be52e95651bbcc7c4e9d8a02a24b089776a654e2`.
+`tests/slt/index/in/100/slt_good_0.test` is the file `test/index/in/100/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `15489251fbbab0e0e0a159eab1c6b65dcc7b95edf23e9566211f86705e765da5`.
+`tests/slt/index/in/1000/slt_good_0.test` is the file `test/index/in/1000/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `95ee3e599c60fadca35823ab652657ba674c15508683d59800fef0bbf9720ea7`.
+`tests/slt/index/orderby/10/slt_good_4.test` is the file `test/index/orderby/10/slt_good_4.test` from the same repository at the same commit.
+The sha256 of the file is `6ae37eef2a9c9255844356d8c4de1ff74158268dd2b52cbaff92b27e69422cdb`.
+`tests/slt/index/orderby/100/slt_good_2.test` is the file `test/index/orderby/100/slt_good_2.test` from the same repository at the same commit.
+The sha256 of the file is `946c2d52e07edd792e4d3fafef7130748254b1b5444895e87089506fc6b797a5`.
+`tests/slt/index/orderby/1000/slt_good_0.test` is the file `test/index/orderby/1000/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `9ca4cc67277dbd69eefd3668c35ecc41dc889aeadc6c9f7faf6f3cc9054aa9f3`.
+`tests/slt/index/orderby_nosort/100/slt_good_5.test` is the file `test/index/orderby_nosort/100/slt_good_5.test` from the same repository at the same commit.
+The sha256 of the file is `91c0a949ed8f538d0106b31c6453ea469101a5483f9336eda15651cd6b95a251`.
+`tests/slt/index/orderby_nosort/1000/slt_good_1.test` is the file `test/index/orderby_nosort/1000/slt_good_1.test` from the same repository at the same commit.
+The sha256 of the file is `63477cbb40d2fefa527e7cde4374cbe8d499b2591b0ab3091ca022bdef777eef`.
+`tests/slt/index/random/10/slt_good_5.test` is the file `test/index/random/10/slt_good_5.test` from the same repository at the same commit.
+The sha256 of the file is `be1ee64210c07acaa2224e964a1aa63b5194e4d845c14e58968a892418d50a1c`.
+`tests/slt/index/random/100/slt_good_0.test` is the file `test/index/random/100/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `059c932bbd3a3b91118c45065cee12f20f5617b4cf4f8a6479ec7df94eb4e216`.
+`tests/slt/index/view/10/slt_good_6.test` is the file `test/index/view/10/slt_good_6.test` from the same repository at the same commit.
+The sha256 of the file is `72965e47c445c4e2f157f972188729636497d13386fe95224335e74039c6ad88`.
+`tests/slt/index/view/100/slt_good_3.test` is the file `test/index/view/100/slt_good_3.test` from the same repository at the same commit.
+The sha256 of the file is `ca5cd19b85e04dd5964b76b463ac4076858b5afb0d81d1ca52b2a22bbca234ba`.
+`tests/slt/index/view/1000/slt_good_0.test` is the file `test/index/view/1000/slt_good_0.test` from the same repository at the same commit.
+The sha256 of the file is `04709463ba885de6de7ea174c19eac41c878b75d11739713a277ab9d81c720d3`.
+`tests/slt/select1.test` is the file `test/select1.test` from the same repository at the same commit.
+The sha256 of the file is `e93b83d64d06f78aee0e690455b6c604e86ad9a339f77d927a782cefb6b0e1d5`.
+`tests/slt/select3.test` is the file `test/select3.test` from the same repository at the same commit.
+The sha256 of the file is `d5c321683bfe903c9be95ebe80a8d23da4d8f4a39193b2087dbc34cb4e137623`.
+`tests/slt/select4.test` is the file `test/select4.test` from the same repository at the same commit.
+The sha256 of the file is `155ff6bb9bbf7c2dcf1e5659bb1688dec5dab58126f8dc66d23dcae6df43f59e`.
+`tests/slt/select5.test` is the file `test/select5.test` from the same repository at the same commit.
+The sha256 of the file is `049a5d0bf90999c56db2d5880ef28febdc88906526f87069cc96af9f84c99869`.
 The licence of the files is in `tests/slt/COPYRIGHT.md`.
 The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
@@ -686,7 +774,7 @@ The measure includes `yantra/`.
 `docs/compare.md` has the details.
 `tests/compare/baseline.txt` holds its exact `agree` and `wrong` numbers for each group.
 The measure includes `ci/compare/` and `tests/compare/`.
-`tests/compare/baseline.txt` is an exception, like `tests/slt/baseline.txt`, so an engine pull request can raise it.
+`tests/compare/baseline.txt` and `tests/slt/fullsuite.txt` are exceptions, like `tests/slt/baseline.txt`, so an engine pull request can raise them.
 
 ### The runner
 

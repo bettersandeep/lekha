@@ -107,7 +107,7 @@ It does not trust the report.
 
 - When you stop, Qodo reviews your changes before the runner commits them.
   If that review has findings, you get one more start with their file, before the commit.
-  The runner commits only when no such finding is open.
+  A finding that is still open after that start goes to a person, on the pull request.
 - A ticket has at most 2 fix rounds for failed checks and review findings together.
 - A later start can give you the path of a file with the output of a failed check, or with review findings.
 - The file with review findings has each open finding of Qodo that the runner must see fixed.

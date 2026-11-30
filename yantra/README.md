@@ -45,7 +45,7 @@ It changes nothing.
 
 `python3 yantra/runner.py run <N>` does these steps for issue `<N>`.
 
-1. It checks that `gh` and `qodo` are logged in, that Docker runs, that the three Docker images of the checks are on the machine, and that `claude` is on the PATH.
+1. It checks that `gh` and `qodo` are logged in, that Docker runs, that the Docker images of the checks are on the machine, and that `claude` is on the PATH.
    If not, it exits with code 2 and writes nothing to GitHub.
    For a tick, the issue keeps `agent-go`.
 2. It reads the issue.
@@ -54,7 +54,8 @@ It changes nothing.
 3. It makes a new clone in the run directory and a branch from `origin/main`.
    The branch name is the first four words of the ticket title and the ticket number, for example `case-expressions-in-select-24`.
    If the remote branch is there already, it stops.
-   It copies `ci/guard.sh` of `origin/main` into the run directory, and writes the command `yt` there.
+   It copies `ci/guard.sh` and the folder `ci/compare/` of `origin/main` into the run directory, and writes the command `yt` there.
+   It reads `tests/compare/baseline.txt` of `origin/main` for the check `compare with SQLite`.
 4. It records the old score from `tests/slt/baseline.txt`.
 5. It starts one agent in the clone with `claude -p`.
    The prompt is `yantra/brief.md` from the clone, the paths of the run, and the ticket.
@@ -71,11 +72,13 @@ It changes nothing.
    The five build checks pass in Docker with no network.
    The section "The build checks" below lists them.
    The score is not lower than the old score.
+   Then the check `compare with SQLite` runs in two containers: the Rust container builds lekha, and the Python container runs `ci/compare/compare.py` of `origin/main` on it.
+   The section "The comparison with SQLite" below has the rules.
 8. If a check fails, it starts the agent again with the name of the check, and with the output of the check in a file.
    When more than one build check fails, the agent gets each name and each output in that one round.
    Then steps 6 and 7 run again.
 9. It pushes the branch and opens the pull request.
-   The body has `Closes #<N>`, the criteria as a task list that is not ticked, the score, and the report of the agent as plain text.
+   The body has `Closes #<N>`, the criteria as a task list that is not ticked, the score, the line of the comparison with SQLite, and the report of the agent as plain text.
 10. It waits for CI and for the Qodo review of the head commit.
     It reads Qodo's review record with `qodo read pr-review-session findings`.
     The review is in when the record has the status `completed` for the full SHA of the head commit.
@@ -155,6 +158,36 @@ The list is `CHECKS` in `runner.py`.
 - The commands are in `runner.py` of the checkout of the runner and in `bin/yt` of the run directory, so a candidate cannot change them.
   Neither is in the clone.
 
+### The comparison with SQLite
+
+After the score, the runner runs one more check, `compare with SQLite`.
+It is not in `CHECKS`, because it needs two containers and more mounts than the clone.
+`yt check` runs it after the five build checks, also after a failure of one of them.
+
+1. The Rust container, `yantra-rust:1.96.1`, copies the clone to `/tmp/w` and runs `cargo build --release --locked --offline`.
+   It copies `target/release/lekha` to `lekha-bin/` of the run directory.
+   That folder is mounted for writing, and it holds nothing else.
+2. The Python container is `python:3.13-slim` with the digest that `.github/workflows/ci.yml` uses.
+   It mounts `lekha-bin/`, `compare/` of the run directory and the clone, each one read-only.
+   It runs `python3 /compare/compare.py --lekha /lekha/lekha --check /src/tests/compare/baseline.txt --show 20`.
+   It runs only when the build passed.
+
+- Where the code comes from: `compare/` is the copy of `ci/compare/` of `origin/main`, which the runner writes before the agent starts.
+  The check never runs `ci/compare/` of the clone.
+  The clone gives the code of lekha, and `tests/compare/baseline.txt` for `--check`.
+- The check passes when `compare.py` exits with 0, and when for each group `agree` is not lower and `wrong` is not higher than in `tests/compare/baseline.txt` of `origin/main`.
+  The runner reads the two numbers from the `compare:` lines of the output.
+  A `compare:` line that it cannot read, a group with no line in that baseline, and a line of that baseline with no group fail the check.
+  `yt check` and `yt compare <n>` check only the exit code of `compare.py`: `yt` does not have the baseline of `origin/main`.
+- A failure gives a fix round like each other check.
+  The file of the round has the reason and the report of `compare.py` with `--show 20`.
+- One failure gives no fix round: exit code 3 of `compare.py`, which says that the SQLite of the image is not its oracle.
+  The agent cannot fix that, so the run ends `needs-human`.
+  It happens when `ci/compare/compare.py` moves to a new SQLite and `COMPARE_IMAGE` of the runner does not.
+- The pull request body and the comment on the issue get one line: `Comparison with SQLite: agree <a> (main <a0>), wrong <w> (main <w0>), crash <c>`.
+  The numbers are the sums of the groups.
+- Each container has the time limit of 30 minutes.
+
 ## The local review
 
 The pull request review comes late: by then the commit is public.
@@ -228,7 +261,7 @@ A fix round for the local review is a dispute when both are true:
 Then the runner does this:
 
 1. It commits the snapshot that the last local review saw. The local review does not run again, because the tree is the same.
-2. It runs its own checks on that commit: scope, guard, build and score.
+2. It runs its own checks on that commit: scope, guard, build, score and the comparison with SQLite.
 3. When they pass, it pushes the branch and opens the pull request, or sets the new body when the pull request exists.
 4. It waits for CI and for the Qodo review of the head commit, as in a normal run, also with the one `/agentic_review`.
 5. It stops with `needs-human` on the issue and on the pull request. It never sets `ready-for-human` after a dispute, and it never merges.
@@ -322,6 +355,7 @@ The candidate must not change the checks that check it.
 - The build checks execute the candidate by design: `cargo fmt`, `cargo clippy` and `cargo test` run its code, its tests, `tests/slt.rs` and its cargo and toolchain files, for the engine crate, `server/` and `site/wasm/`.
   The Python tests of `site/` run the Python files of the candidate.
   The Python tests of `yantra/` run `yantra/test_runner.py` and `yantra/runner.py` of the candidate.
+  The comparison with SQLite runs the lekha binary of the candidate, and `ci/compare/` of `origin/main` reads its output.
   That happens in containers with no network and with the clone mounted read-only.
   The scope check runs before it, so each of those files is the file of `origin/main` unless the Scope of the ticket names it.
 - So a ticket with `yantra/` in its Scope can change the tests of the runner, and with them the result of the check `tests of the runner`.
@@ -397,12 +431,15 @@ The runner needs three Docker images. It never pulls an image itself, so make th
 docker build -t yantra-rust:1.96.1 -f yantra/rust.Dockerfile yantra
 docker pull golang:1.23
 docker pull python:3.13-slim
+docker pull python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
 ```
 
-`yantra-rust:1.96.1` runs the build checks of the three crates.
+`yantra-rust:1.96.1` runs the build checks of the three crates, and it builds lekha for the comparison with SQLite.
 `golang:1.23` runs the guard, because it has git and sha256sum.
 `python:3.13-slim` runs the Python tests of `site/` and of `yantra/`, and it is for `yt sqlite`.
-A run does not start when one of the three images is missing.
+The comparison with SQLite uses it with the digest of CI, so it is pulled by the tag and by the digest.
+A pull by the digest does not set the tag.
+A run does not start when one of the images is missing, also the digest of `python:3.13-slim`.
 A cleanup of unused Docker images removes them, and then they must be made again.
 
 ## Start and stop
@@ -469,6 +506,7 @@ With white space, a quote or a different special character in the real path, the
 - `runs/<branch>-<UTC time>/input/`: the files that the agent can read, which are the output of a failed check and the open findings of a Qodo review.
 - `runs/<branch>-<UTC time>/local-review-<k>.json` and `local-review-context.json`: the result of local review `<k>`, and its context file.
 - `runs/<branch>-<UTC time>/bin/yt` and `guard.sh`: the command of the agent, and the guard of `origin/main`.
+- `runs/<branch>-<UTC time>/compare/` and `lekha-bin/`: `ci/compare/` of `origin/main`, and the lekha binary of the last comparison.
 - `runs/<branch>-<UTC time>/HANDOFF_FAILED`: only when a last write to GitHub failed.
 - `runs/<branch>-<UTC time>/repo`: the clone.
 
@@ -486,12 +524,14 @@ The agent can:
 The agent calls it with its full path, and only that text is allowed.
 A Bash rule compares the text of the command, so a call with a relative path is denied: the agent could change its working directory to a folder where it can write a file with that name.
 `yt` does not depend on the working directory or on the PATH of the agent: the path of the clone and the PATH for `docker` and `git` are fixed in the script.
-It builds each Docker command itself: only the clone is mounted, read-only, with `--network none --pull never`.
+It builds each Docker command itself: the clone is mounted read-only, with `--network none --pull never`.
+The comparison with SQLite also mounts `lekha-bin/` and `compare/` of the run directory, outside the clone.
 
 | Command | What it does |
 |---|---|
-| `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, the Python tests of `site/`, and the Python tests of `yantra/`. See "The build checks". |
+| `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, the Python tests of `site/`, and the Python tests of `yantra/`. See "The build checks". Then the comparison with SQLite, as `yt compare 20`. |
 | `yt failures <n>` | The first `<n>` failing test records. `<n>` must be digits. |
+| `yt compare <n>` | The two containers of the comparison with SQLite, with `--show <n>`. `<n>` must be digits. See "The comparison with SQLite". |
 | `yt sqlite <file>` | Runs each line of `<file>` as one statement in the real SQLite, in one in-memory database. `<file>` must be a regular file inside the clone. |
 | `yt status` | `git status --porcelain` of the clone. |
 | `yt diff` | `git diff` of the clone. |

@@ -655,6 +655,24 @@ PYTHON_SCRIPT = (
     "{ python3 -m unittest discover -s yantra -p 'test_*.py'; } 2>&1 || failed=$((failed + 2)); "
     "exit $failed"
 )
+# The scripts of the comparison with SQLite, written out.
+BUILD_SCRIPT = "cp -r /src /tmp/w && cd /tmp/w && cargo build --release --locked --offline && cp target/release/lekha /out/lekha"
+COMPARE_SCRIPT = 'python3 /compare/compare.py --lekha /lekha/lekha --check /src/tests/compare/baseline.txt --show "$SHOW"'
+COMPARE_IMAGE = "python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50"
+# The form of the output of compare.py --check --show, from ci/compare/compare.py. The numbers are HAND-MADE.
+COMPARE_OUT = """compare: expr agree 284 wrong 0 lekha-error 1716 crash 0 of 2000
+compare: select agree 448 wrong 1 lekha-error 1500 crash 0 of 2000
+compare total: agree 732 wrong 1 lekha-error 3216 crash 0 skipped 51 of 4000
+compare info: 120 of 300 both-error statements have the same error text on both sides
+compare info: 0 panics or broken answers of lekha come after a difference, so they are skipped
+
+--- lekha-error: expr seed 1 case 0, statement 1
+> SELECT 1 compare: x
+  sqlite: ok 1 (1,)
+  lekha:  error not supported
+compare: the numbers are equal to the baseline
+"""
+COMPARE_BASE = {"expr": (284, 0), "select": (448, 1)}
 FAKE_DOCKER = """#!/bin/sh
 echo "docker $*" >> "$YT_TEST_LOG"
 if [ "$1" = image ]; then exit "${YT_TEST_NO_IMAGE:-0}"; fi
@@ -709,6 +727,38 @@ class YtTest(unittest.TestCase):
                 calls = f.read().splitlines()
         return done.returncode, done.stderr, calls
 
+    def compare_calls(self, show):
+        """The two docker calls of the comparison. The folders are in the run directory, outside the clone."""
+        box = "docker run --rm --network none --pull never -v %s:/src:ro " % self.clone
+        lekha = os.path.join(self.root, "lekha-bin")
+        build = box + "-v %s:/out yantra-rust:1.96.1 sh -c %s" % (lekha, BUILD_SCRIPT)
+        mounts = "-v %s:/lekha:ro -v %s:/compare:ro -e SHOW=%d " % (lekha, os.path.join(self.root, "compare"), show)
+        return [build, box + mounts + COMPARE_IMAGE + " sh -c " + COMPARE_SCRIPT]
+
+    def test_compare_runs_the_two_containers_of_the_check(self):
+        code, err, calls = self.yt("compare", "5")
+        self.assertEqual((code, err, calls), (0, "", self.compare_calls(5)))
+        self.assertNotIn(os.path.join(self.clone, "ci"), " ".join(calls))  # never ci/compare/ of the clone
+        self.assertIn("yt compare <n>", runner.YT_TEMPLATE.split("usage:")[1].split("\n")[0])
+
+    def test_check_runs_the_comparison_after_the_build_checks(self):
+        name = "compare with SQLite"
+        failed = ["yt check: FAILED: %s (exit code 1 of its container)" % name]
+        failed.append("yt check: not passed. Each check ran. The FAILED lines name each part that failed.")
+        # compare.py fails. The build checks before it passed.
+        code, err, calls = self.yt("check", YT_TEST_FAIL="/compare/compare.py")
+        self.assertEqual((code, err.splitlines(), calls[2:]), (1, failed, self.compare_calls(20)))
+        # The build of lekha fails: compare.py does not run.
+        code, err, calls = self.yt("check", YT_TEST_FAIL="cargo build --release")
+        self.assertEqual((code, err.splitlines(), calls[2:]), (1, failed, self.compare_calls(20)[:1]))
+        # A build check fails: the comparison still runs, and passes.
+        code, err, calls = self.yt("check", YT_TEST_FAIL="/src:ro yantra-rust", YT_TEST_CODE="1")
+        first = "yt check: FAILED: build of the engine crate (exit code 1 of its container)"
+        self.assertEqual((code, len(calls), err.splitlines()[0]), (1, 4, first))
+        code, err, calls = self.yt("check", YT_TEST_FAIL="/compare/compare.py", YT_TEST_CODE="125")
+        self.assertEqual((code, len(calls)), (125, 4))
+        self.assertIn("Docker could not start the check `%s`" % name, err)
+
     def test_the_wrapper_does_not_depend_on_the_agent(self):
         """Not on its working directory, and not on its PATH."""
         with open(os.path.join(self.root, "bin", "yt"), encoding="utf-8") as f:
@@ -724,7 +774,7 @@ class YtTest(unittest.TestCase):
             code, _, calls = self.yt("status", PATH=path)
             self.assertEqual((code, calls), (0, [git + "status --porcelain"]))
             code, _, calls = self.yt("check", PATH=path)
-            self.assertEqual((code, len(calls), calls[0].split()[0]), (0, 2, "docker"))
+            self.assertEqual((code, len(calls), calls[0].split()[0]), (0, 4, "docker"))
             code, _, calls = self.yt("sqlite", "q.sql", PATH=path)  # sub/q.sql, from the folder sub
             self.assertEqual((code, calls[-1].split()[-1]), (0, "/src/sub/q.sql"))
             self.assertNotIn("evil", calls)
@@ -741,7 +791,7 @@ class YtTest(unittest.TestCase):
         wanted = [
             box + "yantra-rust:1.96.1 sh -c " + RUST_SCRIPT,
             box + "python:3.13-slim sh -c " + PYTHON_SCRIPT,
-        ]
+        ] + self.compare_calls(20)
         self.assertEqual((code, err, calls), (0, "", wanted))
         code, _, calls = self.yt("failures", "20")
         self.assertEqual((code, calls), (0, [box + "-e SLT_FAILURES=20 yantra-rust:1.96.1 sh -c " + runner.FAILURES_SCRIPT]))
@@ -750,26 +800,28 @@ class YtTest(unittest.TestCase):
         """The exit code of the Rust container names each crate that failed. No failure stops `yt check`."""
         engine, server, wasm = "build of the engine crate", "build of the crate server/", "build of the crate site/wasm/"
         site, tests_of_runner = "tests of the site (Python tests of site/)", "tests of the runner (Python tests of yantra/)"
+        # Each part is only in the command line of the build checks, not in the two containers of the comparison.
+        rust, python = "/src:ro yantra-rust", "/src:ro python:3.13-slim"
         cases = (
-            ("yantra-rust", 1, [engine]),
-            ("yantra-rust", 2, [server]),
-            ("yantra-rust", 4, [wasm]),
-            ("yantra-rust", 5, [engine, wasm]),
-            ("yantra-rust", 7, [engine, server, wasm]),
-            ("yantra-rust", 64, ["build of the Rust crates"]),  # the copy failed: no crate is named
-            ("yantra-rust", 137, ["build of the Rust crates"]),  # a kill: no crate is named
+            (rust, 1, [engine]),
+            (rust, 2, [server]),
+            (rust, 4, [wasm]),
+            (rust, 5, [engine, wasm]),
+            (rust, 7, [engine, server, wasm]),
+            (rust, 64, ["build of the Rust crates"]),  # the copy failed: no crate is named
+            (rust, 137, ["build of the Rust crates"]),  # a kill: no crate is named
             # The exit code of the Python container names each of its two checks that failed.
-            ("python:3.13-slim", 1, [site]),
-            ("python:3.13-slim", 2, [tests_of_runner]),  # the new check has its own name
-            ("python:3.13-slim", 3, [site, tests_of_runner]),
-            ("python:3.13-slim", 64, ["tests in the Python container"]),  # the copy failed: no check is named
-            ("python:3.13-slim", 137, ["tests in the Python container"]),  # a kill: no check is named
-            ("--network none", 1, [engine, site]),  # both containers fail
-            ("--network none", 2, [server, tests_of_runner]),
+            (python, 1, [site]),
+            (python, 2, [tests_of_runner]),  # the new check has its own name
+            (python, 3, [site, tests_of_runner]),
+            (python, 64, ["tests in the Python container"]),  # the copy failed: no check is named
+            (python, 137, ["tests in the Python container"]),  # a kill: no check is named
+            ("|| exit 64", 1, [engine, site]),  # both containers fail
+            ("|| exit 64", 2, [server, tests_of_runner]),
         )
         for part, exit_code, names in cases:
             code, err, calls = self.yt("check", YT_TEST_FAIL=part, YT_TEST_CODE=str(exit_code))
-            self.assertEqual((code, len(calls)), (1, 2), names)  # each container ran, also after a failure
+            self.assertEqual((code, len(calls)), (1, 4), names)  # each container ran, also after a failure
             lines = ["yt check: FAILED: %s (exit code %d of its container)" % (name, exit_code) for name in names]
             lines.append("yt check: not passed. Each check ran. The FAILED lines name each part that failed.")
             self.assertEqual(err.splitlines(), lines)
@@ -811,6 +863,12 @@ class YtTest(unittest.TestCase):
             ["failures", "x"],
             ["failures", "3; id"],
             ["failures", "3", "4"],
+            ["compare"],
+            ["compare", ""],
+            ["compare", "x"],
+            ["compare", "3; id"],
+            ["compare", "-1"],
+            ["compare", "3", "4"],
             ["sqlite"],
             ["sqlite", "/etc/passwd"],
             ["sqlite", "../outside.sql"],
@@ -990,6 +1048,7 @@ class StartTest(unittest.TestCase):
         self.assertIn("docker image inspect " + runner.RUST_IMAGE, self.calls())
         self.assertIn("docker image inspect " + runner.GUARD_IMAGE, self.calls())
         self.assertIn("docker image inspect " + runner.PYTHON_IMAGE, self.calls())  # the tests of the site need it
+        self.assertIn("docker image inspect " + COMPARE_IMAGE, self.calls())  # the comparison with SQLite needs it
 
     def test_a_state_path_that_the_rule_cannot_hold_stops_the_run(self):
         self.addCleanup(setattr, runner, "STATE", runner.STATE)
@@ -1010,7 +1069,7 @@ class StartTest(unittest.TestCase):
             self.assertEqual(runner.preconditions(), [])
 
     def test_a_missing_image_stops_the_run_before_a_write(self):
-        for image in (runner.RUST_IMAGE, runner.GUARD_IMAGE, runner.PYTHON_IMAGE):
+        for image in (runner.RUST_IMAGE, runner.GUARD_IMAGE, runner.PYTHON_IMAGE, runner.COMPARE_IMAGE):
             os.environ["YT_TEST_MISSING"] = image
             if os.path.exists(self.log):
                 os.remove(self.log)
@@ -2030,7 +2089,7 @@ class ChecksTest(unittest.TestCase):
         "yantra check: start: build of the crate site/wasm/\nok\n"
     )
 
-    def checks(self, fail=None, code=101, rust_out=RUST_OUT):
+    def checks(self, fail=None, code=101, rust_out=RUST_OUT, compare_out=COMPARE_OUT):
         """fail: a part of the docker command line that fails, or a dict of such parts and their exit codes.
 
         Return (the result of Run.checks, the docker calls, run).
@@ -2045,6 +2104,7 @@ class ChecksTest(unittest.TestCase):
         with open(os.path.join(run.clone, "tests", "slt", "baseline.txt"), "w", encoding="utf-8") as f:
             f.write("a.test 5\n")
         run.old = 5
+        run.compare_old = COMPARE_BASE
         calls = []
 
         def sh(cmd, cwd=None, timeout=300, env=None):
@@ -2053,6 +2113,8 @@ class ChecksTest(unittest.TestCase):
             for part, exit_code in fails.items():
                 if part in line:
                     return exit_code, "the output\n", "the error\n"
+            if "/compare/compare.py" in line:
+                return 0, compare_out, ""
             return 0, rust_out if runner.RUST_IMAGE in line else "ok\n", ""
 
         run.sh = sh
@@ -2068,7 +2130,7 @@ class ChecksTest(unittest.TestCase):
             box + ["yantra-rust:1.96.1", "sh", "-c", RUST_SCRIPT],  # format, clippy and tests of the three crates
             box + ["python:3.13-slim", "sh", "-c", PYTHON_SCRIPT],  # the tests of site/, then the tests of yantra/
         ]
-        self.assertEqual([cmd for cmd, _ in calls[1:]], wanted)  # calls[0] is the guard
+        self.assertEqual([cmd for cmd, _ in calls[1:3]], wanted)  # calls[0] is the guard. The comparison comes after.
         self.assertEqual(calls[0][0][-4], runner.GUARD_IMAGE)
         self.assertEqual({timeout for _, timeout in calls}, {runner.CHECK_LIMIT_S})
         self.assertEqual(runner.RUST_SCRIPT, RUST_SCRIPT)
@@ -2295,6 +2357,169 @@ class ChecksTest(unittest.TestCase):
                 self.checks(fail=part, code=125)
             self.assertIn("Docker could not start the check `%s`: the error" % name, str(stop.exception))
 
+    def test_the_comparison_runs_the_copy_of_ci_compare_in_the_run_directory(self):
+        """Two containers after the score. The clone is mounted read-only, and its ci/compare/ never runs."""
+        failed, calls, run = self.checks()
+        self.assertEqual((failed, run.new), (None, 5))
+        self.assertEqual((runner.BUILD_SCRIPT, runner.COMPARE_SCRIPT, runner.COMPARE_IMAGE), (BUILD_SCRIPT, COMPARE_SCRIPT, COMPARE_IMAGE))
+        self.assertEqual((run.compare_dir, run.lekha_dir), (os.path.join(run.dir, "compare"), os.path.join(run.dir, "lekha-bin")))
+        box = ["docker", "run", "--rm", "--network", "none", "--pull", "never", "-v", run.clone + ":/src:ro"]
+        build = box + ["-v", run.lekha_dir + ":/out", "yantra-rust:1.96.1", "sh", "-c", BUILD_SCRIPT]
+        folders = ["-v", run.lekha_dir + ":/lekha:ro", "-v", run.compare_dir + ":/compare:ro", "-e", "SHOW=20"]
+        self.assertEqual([cmd for cmd, _ in calls[3:]], [build, box + folders + [COMPARE_IMAGE, "sh", "-c", COMPARE_SCRIPT]])
+        self.assertEqual({timeout for _, timeout in calls}, {runner.CHECK_LIMIT_S})
+        self.assertNotIn("/src/ci/compare", " ".join(" ".join(cmd) for cmd, _ in calls))
+        self.assertEqual(run.comparison, "Comparison with SQLite: agree 732 (main 732), wrong 1 (main 1), crash 0")
+        # agree goes up and wrong goes down: the check passes. The PR line has the numbers of main too.
+        better = COMPARE_OUT.replace("expr agree 284", "expr agree 290").replace("wrong 1 lekha", "wrong 0 lekha")
+        failed, calls, run = self.checks(compare_out=better)
+        self.assertEqual((failed, run.comparison), (None, "Comparison with SQLite: agree 738 (main 732), wrong 0 (main 1), crash 0"))
+
+    def test_a_failed_comparison_gives_a_fix_round_with_the_report(self):
+        name = runner.COMPARE_CHECK
+        self.assertEqual(name, "compare with SQLite")
+        # compare.py --check fails. The file of the fix round has its report.
+        failed, calls, run = self.checks(fail="/compare/compare.py", code=1)
+        report = "compare.py exited with 1. Its report:\n\nthe output\nthe error\n"
+        self.assertEqual((failed, len(calls), run.new), ((name, report), 5, None))
+        # The build of lekha fails: compare.py does not run.
+        failed, calls, run = self.checks(fail="cargo build --release", code=101)
+        self.assertEqual((failed[0], len(calls), run.new), (name, 4, None))
+        self.assertIn("the output\nthe error\n", failed[1])
+        # compare.py passes, and the rule of the runner fails: the reason, then the report with --show 20.
+        cases = (
+            ("expr agree 284", "expr agree 283", "expr: agree went down from 284 on origin/main to 283"),
+            ("select agree 448 wrong 1", "select agree 448 wrong 2", "select: wrong went up from 1 on origin/main to 2"),
+            ("compare: select", "compare: order", "the output of compare.py has no `compare:` line for the group select"),
+            ("compare: expr agree 284 wrong 0", "compare: expr agree 284 wrong -1", "the line is not a correct `compare:` line"),
+        )
+        for old, new, reason in cases:
+            failed, calls, run = self.checks(compare_out=COMPARE_OUT.replace(old, new))
+            self.assertEqual((failed[0], run.new, run.comparison), (name, None, None), reason)
+            self.assertTrue(failed[1].startswith(reason), failed[1])
+            self.assertIn("--- lekha-error: expr seed 1 case 0, statement 1\n", failed[1])
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            self.checks(fail="/compare/compare.py", code=125)
+        self.assertIn("Docker could not start the check `compare with SQLite`", str(stop.exception))
+        # Exit code 3 of compare.py is the wrong SQLite in the image. It is not a fix round for the agent.
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            self.checks(fail="/compare/compare.py", code=3)
+        self.assertIn("does not have the SQLite of compare.py: the error", str(stop.exception))
+
+    def test_a_failed_round_does_not_keep_the_comparison_of_an_earlier_round(self):
+        failed, calls, run = self.checks()
+        self.assertEqual((failed, run.comparison is None), (None, False))
+        # The next round fails at the scope, before the comparison.
+        run.git = lambda *args: (0, "LICENSE\n", "")
+        self.assertEqual((run.checks(["src/"])[0], run.comparison), ("scope", None))
+
+
+class CompareTest(unittest.TestCase):
+    """The `compare:` lines of compare.py and the rule of the runner: not lower and not higher than origin/main."""
+
+    def test_the_compare_lines(self):
+        self.assertEqual(runner.parse_compare(COMPARE_OUT), {"expr": (284, 0, 0), "select": (448, 1, 0)})
+        self.assertEqual(runner.parse_compare("compare: write agree 0 wrong 0 lekha-error 0 crash 3 of 2000\n"), {"write": (0, 0, 3)})
+
+    def test_a_line_that_cannot_be_read_fails_closed(self):
+        line = "compare: expr agree 284 wrong 0 lekha-error 1716 crash 0 of 2000\n"
+        for text in (
+            "",  # no line
+            "compare total: agree 1 wrong 0 lekha-error 0 crash 0 skipped 0 of 1\n",  # no line of a group
+            line + line,  # one group two times
+            line.replace("agree 284", "agree x"),
+            line.replace(" of 2000", ""),
+            line.replace("crash 0", "crash -1"),
+            "compare: expr agree is 283, but the baseline has 284. Write 283.\n" + line,  # a message of a failed --check
+            line + "compare: the numbers are equal to the baseline, and more\n",
+        ):
+            with self.assertRaises(ValueError, msg=text):
+                runner.parse_compare(text)
+
+    def test_not_lower_and_not_higher_than_main(self):
+        base = {"expr": (284, 0), "select": (448, 1)}
+        for groups in (
+            {"expr": (284, 0, 0), "select": (448, 1, 0)},  # equal
+            {"expr": (300, 0, 0), "select": (448, 0, 0)},  # agree up, wrong down
+        ):
+            self.assertIsNone(runner.check_compare(groups, base))
+        for groups, reason in (
+            ({"expr": (283, 0, 0), "select": (448, 1, 0)}, "expr: agree went down from 284 on origin/main to 283"),
+            ({"expr": (284, 0, 0), "select": (448, 2, 0)}, "select: wrong went up from 1 on origin/main to 2"),
+            ({"expr": (300, 1, 0), "select": (448, 1, 0)}, "expr: wrong went up from 0 on origin/main to 1"),
+        ):
+            with self.assertRaises(ValueError) as error:
+                runner.check_compare(groups, base)
+            self.assertEqual(str(error.exception), reason)
+
+    def test_a_missing_baseline_line_fails_closed(self):
+        base = {"expr": (284, 0)}
+        with self.assertRaises(ValueError) as error:
+            runner.check_compare({"expr": (284, 0, 0), "order": (0, 0, 0)}, base)
+        self.assertEqual(str(error.exception), "tests/compare/baseline.txt of origin/main has no line for the group order")
+        with self.assertRaises(ValueError) as error:
+            runner.check_compare({}, base)
+        self.assertEqual(str(error.exception), "the output of compare.py has no `compare:` line for the group expr")
+
+    def test_the_baseline_file(self):
+        with open(os.path.join(HERE, "..", "tests", "compare", "baseline.txt"), encoding="utf-8") as f:
+            base = runner.parse_compare_baseline(f.read())
+        self.assertIn("expr", base)  # the real file of the repo
+        self.assertEqual(runner.parse_compare_baseline("expr 284 0\n\nselect 448 1\n"), {"expr": (284, 0), "select": (448, 1)})
+        for text in ("", "expr 284\n", "expr 284 x\n", "expr 284 0 1\n", "expr -1 0\n", "expr 1 0\nexpr 2 0\n"):
+            with self.assertRaises(ValueError, msg=text):
+                runner.parse_compare_baseline(text)
+
+    def test_the_line_for_the_pull_request_and_the_comment(self):
+        groups = {"expr": (290, 0, 0), "select": (448, 1, 2)}
+        line = runner.compare_line(groups, {"expr": (284, 0), "select": (448, 1)})
+        self.assertEqual(line, "Comparison with SQLite: agree 738 (main 732), wrong 1 (main 1), crash 2")
+        body = runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"], comparison=line)
+        self.assertIn("\nScore: 1 -> 2 of 3\n\n" + line + "\n\n", body)
+        self.assertNotIn("Comparison", runner.build_pr_body(13, "u", ["first"], 1, 2, 3, ["r"]))
+
+
+class CloneTest(unittest.TestCase):
+    """make_clone, with gh and git replaced."""
+
+    def make(self, baseline):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.addCleanup(setattr, runner, "STATE", runner.STATE)
+        runner.STATE = state.name
+        run = runner.Run(issue())
+        os.makedirs(os.path.join(run.clone, ".git", "info"))
+        self.shown = []
+
+        def git(*args):
+            if args[0] == "ls-tree":
+                self.assertEqual(args[-2:], ("origin/main", "ci/compare/"))
+                return 0, "ci/compare/compare.py\nci/compare/gen.py\n", ""
+            if args[0] == "show":
+                self.shown.append(args[1])
+                return 0, baseline if args[1].endswith("tests/compare/baseline.txt") else "the text of %s\n" % args[1], ""
+            return 0, "", ""
+
+        run.git = git
+        run.must = lambda cmd, what, cwd=None, env=None: "x\n"
+        return run
+
+    def test_the_run_directory_gets_ci_compare_of_origin_main(self):
+        run = self.make("expr 284 0\nselect 448 1\n")
+        run.make_clone()
+        self.assertEqual(sorted(os.listdir(run.compare_dir)), ["compare.py", "gen.py"])
+        with open(os.path.join(run.compare_dir, "compare.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "the text of origin/main:ci/compare/compare.py\n")
+        self.assertFalse(run.compare_dir.startswith(run.clone + os.sep))  # the agent cannot write there
+        self.assertEqual(run.compare_old, {"expr": (284, 0), "select": (448, 1)})
+        self.assertIn("origin/main:tests/compare/baseline.txt", self.shown)
+        self.assertEqual([path for path in self.shown if not path.startswith("origin/main:")], [])
+
+    def test_a_baseline_of_main_that_cannot_be_read_needs_a_human(self):
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            self.make("expr 284\n").make_clone()
+        self.assertIn("origin/main has no correct tests/compare/baseline.txt", str(stop.exception))
+
 
 class FlowTest(unittest.TestCase):
     """The loop of Run.work, with each outside step replaced. No process starts."""
@@ -2440,6 +2665,19 @@ class FlowTest(unittest.TestCase):
         comment = self.comments[-1]
         self.assertIn("They are flagged, not fixed:\n\n```text\n- Only a note (informational, src/select.rs", comment)
         self.assertIn("They were closed without a fix:\n\n```text\n- Closed with no fix (action_required, no location)", comment)
+
+    def test_the_comment_has_the_line_of_the_comparison(self):
+        state, note, run = self.flow([self.CLEAN])
+        self.addCleanup(setattr, runner, "add_label", runner.add_label)
+        self.addCleanup(setattr, runner, "remove_label", runner.remove_label)
+        runner.add_label = runner.remove_label = lambda number, label: (0, "", "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.finish(True, note)
+        self.assertIn("\n- Comparison with SQLite: not measured\n", self.comments[-1])
+        run.comparison = "Comparison with SQLite: agree 738 (main 732), wrong 0 (main 0), crash 0"
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.finish(True, note)
+        self.assertIn("\n- Score: not measured\n- " + run.comparison + "\n", self.comments[-1])
 
     def test_no_change_in_the_first_round_needs_a_human(self):
         state, note, run = self.flow([], changes=[False])

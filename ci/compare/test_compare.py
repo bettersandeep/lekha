@@ -242,6 +242,17 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertRegex(output, r"compare total: agree \d+ wrong 0 lekha-error \d+ crash 0 ", output)
 
+    def test_sums_have_one_right_answer(self):
+        # sum, total and avg add values in the order of the rows. Their argument is a column, or a column with
+        # +, - or * and a column or a small table literal, so no order of the rows makes it overflow.
+        allowed = set(gen.TABLE_INTEGERS + gen.TABLE_REALS + ["+", "-", "*", "DISTINCT"])
+        for seed in range(1, 21):
+            for number in range(50):
+                for sql, _ in gen.case("aggregate", seed, number):
+                    for argument in re.findall(r"\b(?:sum|total|avg)\((.*?)\)", sql):
+                        for word in argument.split():
+                            self.assertTrue(word in allowed or re.fullmatch(r"(t\d|x\d)\.[a-d]", word), sql)
+
     def test_each_group_runs_on_sqlite(self):
         for group in gen.GROUPS:
             answers = []

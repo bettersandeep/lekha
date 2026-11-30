@@ -87,6 +87,7 @@ Each grammar makes SQL that SQLite runs in most cases, and some statements that 
 
 The generator does not write a query that has two right answers:
 
+- `sum`, `total` and `avg` read a column, or a column with `+`, `-` or `*` and a column or a small table literal. A large literal could overflow in one order of the rows and not in the other.
 - A real in a table is an exact binary fraction that is not a whole number. So a sum does not depend on the order of the rows, and an integer and a real in a column are never equal.
 - `group_concat` orders by its own column.
 - A scalar subquery has an aggregate, or `ORDER BY 1 LIMIT 1`.

@@ -278,8 +278,13 @@ def aggregate_call(rng, columns):
         return f"group_concat({distinct}{column}{separator} ORDER BY {column})"
     argument = column
     # min and max read a column only: of two equal values of two types, either one could be the answer.
-    if name not in ("min", "max") and rng.random() < 0.3:
+    # sum, total and avg add in the order of the rows. A large literal could overflow in one order and
+    # not in the other, and a division gives a real that rounds. So they get only small values and no division.
+    if name == "count" and rng.random() < 0.3:
         argument = expr(rng, columns, 1)
+    elif name in ("sum", "total", "avg") and rng.random() < 0.3:
+        other = rng.choice(columns + TABLE_INTEGERS + TABLE_REALS)
+        argument = f"{column} {rng.choice(['+', '-', '*'])} {other}"
     return f"{name}({distinct}{argument})"
 
 

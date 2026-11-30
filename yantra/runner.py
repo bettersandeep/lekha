@@ -1716,6 +1716,8 @@ class Run:
         Scope, guard, score and the comparison with SQLite stop at the first failure. The build checks all run,
         and the name has each part of them that failed, with `; ` between two names.
         """
+        # The numbers of an earlier round are not the numbers of this work.
+        self.comparison = None
         # --no-renames: a rename shows the old path and the new path. Without it the old path hides.
         diff = ["-c", "core.quotePath=false", "diff", "--no-renames", "origin/main...HEAD"]
         code, out, err = self.git(*(diff + ["--name-only"]))
@@ -1777,6 +1779,9 @@ class Run:
         folders = ["-v", self.lekha_dir + ":/lekha:ro", "-v", self.compare_dir + ":/compare:ro", "-e", "SHOW=20"]
         code, out, err = self.sh(mount + folders + [COMPARE_IMAGE, "sh", "-c", COMPARE_SCRIPT], timeout=CHECK_LIMIT_S)
         self.docker_ran(COMPARE_CHECK, code, err)
+        if code == 3:
+            # Exit code 3 of compare.py: the SQLite of the image is not its oracle. The agent cannot fix that.
+            raise NeedsHuman("the image `%s` does not have the SQLite of compare.py: %s" % (COMPARE_IMAGE, err.strip()[-300:]))
         if code != 0:
             return COMPARE_CHECK, "compare.py exited with %d. Its report:\n\n%s" % (code, out + err)
         try:

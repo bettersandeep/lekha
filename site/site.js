@@ -195,6 +195,8 @@ fetch("score.json")
 
 // The section "How the score grew".
 // journey.json comes from make_journey.py: the pass count after each merge of a pull request, oldest first.
+// It also has `files`, the number of test files of the measure, and `measure_changed` for each merge.
+// A file from before these two fields has none of them. Then no merge changed the measure.
 // challenges.json has the days of the hackathon, and the pull requests that the post of each day names.
 // Each text of the two files goes in as text, never as HTML.
 (() => {
@@ -215,7 +217,14 @@ fetch("score.json")
       Array.isArray(value.merges) &&
       value.merges.length > 0 &&
       value.merges.every(
-        (merge) => isObject(merge) && isPr(merge.pr) && typeof merge.title === "string" && isCount(merge.passed),
+        (merge) =>
+          isObject(merge) &&
+          isPr(merge.pr) &&
+          typeof merge.title === "string" &&
+          isCount(merge.passed) &&
+          // The two fields of the measure: a merge has the two of them, or none.
+          ((merge.files === undefined && merge.measure_changed === undefined) ||
+            (isCount(merge.files) && typeof merge.measure_changed === "boolean")),
       )
     );
   }
@@ -291,14 +300,30 @@ fetch("score.json")
     return merges.map((merge, i) => (i === 0 ? null : merge.passed - merges[i - 1].passed));
   }
 
+  // What each merge did to the measure: "" when it did not change it, and a text when it did.
+  // With a changed measure, a different pass count is not a gain or a loss of the engine.
+  // The text is for a merge with `measure_changed`. It says "took out" when the merge has fewer files than the one before.
+  function measures(merges) {
+    return merges.map((merge, i) => {
+      if (merge.measure_changed !== true) return "";
+      if (i > 0 && merges[i - 1].files !== undefined && merge.files < merges[i - 1].files) {
+        return "took a test file out of the measure";
+      }
+      return "added a test file to the measure";
+    });
+  }
+
   // The text of one merge, for the mouse and for a screen reader.
-  function describe(merge, change) {
+  // `measure` is the text of measures() for this merge.
+  function describe(merge, change, measure) {
     const title = merge.title === "" ? "" : `: ${merge.title}`;
     let tail = "";
     if (change !== null && change > 0) tail = `, ${count(change)} more than before`;
     else if (change === 0) tail = ", no change";
     else if (change !== null) tail = `, ${count(-change)} fewer than before`;
-    return `Pull request #${merge.pr}${title}. ${count(merge.passed)} records pass${tail}.`;
+    const records = measure.startsWith("added") ? "more records are" : "fewer records are";
+    const note = measure === "" ? "" : ` This merge ${measure}, so ${records} counted.`;
+    return `Pull request #${merge.pr}${title}. ${count(merge.passed)} records pass${tail}.${note}`;
   }
 
   // Draws the chart for a width in pixels. One unit of the SVG is one pixel, so the text keeps its size.
@@ -315,7 +340,10 @@ fetch("score.json")
     // When each count is 0, the line is at the bottom.
     const y = (passed) => fixed(top + (height - top - bottom) * (1 - passed / Math.max(1, most)));
     const delta = changes(merges);
-    const raised = delta.filter((change) => change !== null && change > 0).length;
+    const measure = measures(merges);
+    // A merge that changed the measure does not count as a merge that raised the score.
+    const raised = delta.filter((change, i) => change !== null && change > 0 && measure[i] === "").length;
+    const changed = measure.filter((text) => text !== "").length;
     const first = merges[0];
     const last = merges[merges.length - 1];
     const root = svg("svg", {
@@ -326,7 +354,8 @@ fetch("score.json")
       "aria-label":
         `Chart: the pass count after each of ${count(merges.length)} merged pull requests, in order. ` +
         `It starts at ${count(first.passed)} with pull request #${first.pr} and ends at ${count(last.passed)} with pull request #${last.pr}. ` +
-        `${count(raised)} of the merges raised the score.`,
+        `${count(raised)} of the merges raised the score.` +
+        (changed === 0 ? "" : ` ${count(changed)} of the merges changed the test files of the measure.`),
     });
 
     // The axes. The marks have the same numbers, so a screen reader does not need this part.
@@ -352,13 +381,16 @@ fetch("score.json")
 
     // One mark for each merge. The <title> is the text that the mouse shows.
     merges.forEach((merge, i) => {
-      const label = describe(merge, delta[i]);
+      const label = describe(merge, delta[i], measure[i]);
       const mark = svg("g", { role: "img", "aria-label": label });
       mark.append(
         svg("title", {}, label),
         svg("rect", { class: "hit", x: fixed(left + i * step), y: 0, width: fixed(step), height }),
       );
-      if (delta[i] !== null && delta[i] > 0) {
+      if (measure[i] !== "") {
+        // A full square, also when the sum went up: the measure changed, so this is not a gain of the engine.
+        mark.append(svg("path", { class: "measure", d: `M${x(i)} ${y(merge.passed)}m-5 -5h10v10h-10z` }));
+      } else if (delta[i] !== null && delta[i] > 0) {
         mark.append(svg("path", { class: "up", d: `M${x(i)} ${y(merge.passed)}m0 -6l6 6l-6 6l-6 -6z` }));
       } else {
         mark.append(svg("circle", { class: "flat", cx: x(i), cy: y(merge.passed), r: 2.5 }));
@@ -374,11 +406,24 @@ fetch("score.json")
     const holder = html("div");
     const first = merges[0];
     const last = merges[merges.length - 1];
+    // The text of the square is there only when the file has the fields of the measure.
+    // A square is also the mark of a merge that took a test file out. The text says so when the list has such a merge,
+    // so it never gives a square a different reason than the text of that mark and the list "All merges".
+    let square = "";
+    if (merges.some((merge) => merge.measure_changed !== undefined)) {
+      square = measures(merges).some((text) => text.startsWith("took"))
+        ? "■ A full square is a merge that changed the test files of the measure. " +
+          "It added a test file, so more records are counted, or it took a test file out, so fewer records are counted. " +
+          "The text of each square says which of the two. "
+        : "■ A full square is a merge that added a test file to the measure, so more records are counted. ";
+      square += "It does not count as a merge that raised the score. ";
+    }
     const caption = html(
       "figcaption",
       `One step for each merged pull request, in order, from #${first.pr} (${count(first.passed)}) to #${last.pr} (${count(last.passed)}). ` +
         "The height is the number of test records that pass after the merge. " +
         "◆ A large full diamond is a merge that raised the score. ○ A small open circle is a merge that did not. " +
+        square +
         'The list "All merges" below has the same numbers as text.',
     );
     figure.append(holder, caption);
@@ -437,6 +482,7 @@ fetch("score.json")
     details.append(html("summary", `All merges (${count(merges.length)})`));
     const { element, rows } = table([["Pull request"], ["Title"], ["Pass count", "number"], ["Change", "number"]]);
     const delta = changes(merges);
+    const measure = measures(merges);
     merges.forEach((merge, i) => {
       const row = rows.insertRow();
       row.insertCell().append(pullLink(merge.pr));
@@ -445,9 +491,16 @@ fetch("score.json")
       passed.className = "number";
       passed.textContent = count(merge.passed);
       const change = row.insertCell();
-      change.className = "number";
       // The change shows only when the count went up.
-      if (delta[i] !== null && delta[i] > 0) change.textContent = `+${count(delta[i])}`;
+      const up = delta[i] !== null && delta[i] > 0 ? `+${count(delta[i])}` : "";
+      if (measure[i] === "") {
+        change.className = "number";
+        change.textContent = up;
+      } else {
+        // The text says why the count is different: this is not a gain of the engine.
+        change.className = "measure";
+        change.textContent = up === "" ? measure[i] : `${up}, ${measure[i]}`;
+      }
     });
     details.append(scrollBox(element, "All merges, oldest first"));
     return details;

@@ -7,6 +7,8 @@ It follows the first-parent line of HEAD.
 A merge of a pull request is a commit with the subject "Merge pull request #<n> from <branch>".
 The first line of its body is the title of the pull request.
 The pass count is the sum of the counts of all lines of tests/slt/baseline.txt at that commit.
+"files" is the number of lines of that file, one line for each test file of the measure.
+"measure_changed" is true when "files" is not the same as for the merge before it.
 Writes journey.json next to this script.
 Python 3, standard library only.
 """
@@ -67,19 +69,32 @@ def journey(git):
         match = MERGE.match(subject)
         if not match:
             continue
-        # ls-tree prints nothing when the commit does not have the file. That is a pass count of 0.
+        # ls-tree prints nothing when the commit does not have the file.
+        # That is a pass count of 0, and 0 test files.
         count = 0
+        files = 0
         if git("ls-tree", "--full-tree", "--name-only", sha, "--", BASELINE).strip():
+            text = git("show", f"{sha}:{BASELINE}")
             try:
-                count = passed(git("show", f"{sha}:{BASELINE}"))
+                count = passed(text)
             except ValueError as error:
                 raise ValueError(f"commit {sha}: {error}") from None
+            # passed() took each line as the line of one test file.
+            files = len(text.splitlines())
         title = body.strip().split("\n", 1)[0].strip()
         merged_at = datetime.fromtimestamp(int(seconds), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        merges.append({"pr": int(match[1]), "title": title, "merged_at": merged_at, "passed": count})
+        entry = {"pr": int(match[1]), "title": title, "merged_at": merged_at, "passed": count, "files": files}
+        merges.append(entry)
     if not merges:
         raise NoMerges("the first-parent history of HEAD has no merge of a pull request")
     merges.reverse()  # git log gives the newest commit first.
+    # The measure changed when the number of test files is not the number of the merge before.
+    # A higher sum of such a merge is not a gain of the engine: more records are counted.
+    # Before the first merge of the list, the number is 0.
+    before = 0
+    for merge in merges:
+        merge["measure_changed"] = merge["files"] != before
+        before = merge["files"]
     return {"generated_from_commit": commit, "merges": merges}
 
 

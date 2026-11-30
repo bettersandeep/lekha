@@ -70,12 +70,80 @@ class MakeJourneyTest(unittest.TestCase):
             {
                 "generated_from_commit": HEAD,
                 "merges": [
-                    {"pr": 3, "title": "The harness", "merged_at": "2023-11-14T22:13:20Z", "passed": 0},
-                    {"pr": 4, "title": "The first capability", "merged_at": "2023-11-14T22:15:00Z", "passed": 4577},
-                    {"pr": 7, "title": "The rules", "merged_at": "2023-11-14T22:16:40Z", "passed": 4577},
-                    {"pr": 12, "title": "Two test files", "merged_at": "2023-11-14T22:18:20Z", "passed": 5021},
+                    {
+                        "pr": 3,
+                        "title": "The harness",
+                        "merged_at": "2023-11-14T22:13:20Z",
+                        "passed": 0,
+                        "files": 0,
+                        "measure_changed": False,
+                    },
+                    {
+                        "pr": 4,
+                        "title": "The first capability",
+                        "merged_at": "2023-11-14T22:15:00Z",
+                        "passed": 4577,
+                        "files": 1,
+                        "measure_changed": True,
+                    },
+                    {
+                        "pr": 7,
+                        "title": "The rules",
+                        "merged_at": "2023-11-14T22:16:40Z",
+                        "passed": 4577,
+                        "files": 1,
+                        "measure_changed": False,
+                    },
+                    {
+                        "pr": 12,
+                        "title": "Two test files",
+                        "merged_at": "2023-11-14T22:18:20Z",
+                        "passed": 5021,
+                        "files": 2,
+                        "measure_changed": True,
+                    },
                 ],
             },
+        )
+
+    def measure(self, baselines):
+        """Returns (passed, files, measure_changed) for each merge. `baselines` has the oldest merge first."""
+        commits = [
+            (f"{i:040x}", 1700000000 + i, f"Merge pull request #{i + 1} from o/b{i}", "T\n", baseline)
+            for i, baseline in enumerate(baselines)
+        ]
+        merges = journey(fake_git(commits[::-1]))["merges"]
+        self.assertEqual([merge["pr"] for merge in merges], list(range(1, len(baselines) + 1)))
+        return [(merge["passed"], merge["files"], merge["measure_changed"]) for merge in merges]
+
+    def test_a_merge_that_adds_a_line_with_a_count_above_0_changes_the_measure(self):
+        # The count of a.test is the same, so the higher sum comes only from the new test file.
+        self.assertEqual(
+            self.measure(["a.test 10\n", "a.test 10\nb.test 7\n"]),
+            [(10, 1, True), (17, 2, True)],
+        )
+
+    def test_a_merge_that_adds_a_line_with_the_count_0_changes_the_measure(self):
+        self.assertEqual(
+            self.measure(["a.test 10\n", "a.test 10\nb.test 0\n"]),
+            [(10, 1, True), (10, 2, True)],
+        )
+
+    def test_a_merge_that_changes_a_count_only_does_not_change_the_measure(self):
+        self.assertEqual(
+            self.measure(["a.test 10\nb.test 0\n", "a.test 12\nb.test 5\n", "a.test 12\nb.test 5\n"]),
+            [(10, 2, True), (17, 2, False), (17, 2, False)],
+        )
+
+    def test_a_history_with_no_baseline_file_yet_has_0_files(self):
+        self.assertEqual(self.measure([None, None]), [(0, 0, False), (0, 0, False)])
+        # An empty file has no line. The first line comes with the next merge.
+        self.assertEqual(self.measure([None, "", "a.test 0\n"]), [(0, 0, False), (0, 0, False), (0, 1, True)])
+
+    def test_a_merge_that_removes_a_line_changes_the_measure(self):
+        self.assertEqual(
+            self.measure(["a.test 10\nb.test 7\n", "a.test 10\n"]),
+            [(17, 2, True), (10, 1, True)],
         )
 
     def test_the_same_history_gives_the_same_text(self):
@@ -89,6 +157,8 @@ class MakeJourneyTest(unittest.TestCase):
         data = journey(fake_git(HISTORY[1:2]))
         self.assertEqual([merge["pr"] for merge in data["merges"]], [12])
         self.assertEqual(data["merges"][0]["passed"], 5021)
+        # The first merge of the list: the measure changed, because it has more than 0 files.
+        self.assertEqual((data["merges"][0]["files"], data["merges"][0]["measure_changed"]), (2, True))
 
     def test_a_merge_with_no_body_has_an_empty_title(self):
         data = journey(fake_git([("b" * 40, 1700000100, "Merge pull request #4 from o/first", "", None)]))

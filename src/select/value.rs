@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::lexer::Token;
 use crate::{Error, Value};
 
@@ -5,10 +7,19 @@ use crate::{Error, Value};
 /// `computed` has the rule.
 #[derive(Default)]
 pub(super) struct Deferred {
-    errors: Vec<Error>,
+    /// Each error, and true when it stays: `forget` does not remove it.
+    errors: Vec<(Error, bool)>,
 }
 
 impl Deferred {
+    /// The error for a text value in an expression. It stays: no `IN` removes it, so a text
+    /// value is an error in each expression. SQLite gives a value. The value here is NULL.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Cell`.
+    pub(super) fn text(&mut self) -> Option<Num> {
+        self.errors.push((text_in_expression(), true));
+        None
+    }
+
     /// The value of arithmetic. An error is kept here, and the value is then NULL.
     /// Each such error is a value that this engine does not compute and SQLite does: a real
     /// number after an integer overflow, or an infinity. The statement is an error when a
@@ -17,7 +28,7 @@ impl Deferred {
     /// Measurements: `docs/sqlite-measurements.md`, section `Deferred::computed`.
     pub(super) fn computed(&mut self, result: Result<Option<Num>, Error>) -> Option<Num> {
         result.unwrap_or_else(|error| {
-            self.errors.push(error);
+            self.errors.push((error, false));
             None
         })
     }
@@ -27,20 +38,73 @@ impl Deferred {
         self.errors.len()
     }
 
-    /// Removes each error that is after the mark `mark`.
+    /// Removes each error that is after the mark `mark`, but not an error of `text`.
     pub(super) fn forget(&mut self, mark: usize) {
-        self.errors.truncate(mark);
+        let mut at = 0;
+        self.errors.retain(|(_, stays)| {
+            at += 1;
+            at <= mark || *stays
+        });
     }
 
     /// Takes all errors out, and gives the first one in the order of the statement.
     pub(super) fn first(&mut self) -> Option<Error> {
-        self.errors.drain(..).next()
+        self.errors.drain(..).next().map(|(error, _)| error)
     }
 }
 
+/// One value of a row of a table, and one value of a result row.
+/// An expression computes with `Num`, which has no text: `text_in_expression` is the error
+/// for a text value there. The text is shared, so a copy of a row copies no text.
+/// Measurements: `docs/sqlite-measurements.md`, section `Cell`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Cell {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(Arc<str>),
+}
+
+impl Cell {
+    /// The value of an expression as a cell.
+    pub(super) fn of(value: Option<Num>) -> Cell {
+        match value {
+            None => Cell::Null,
+            Some(Num::Int(integer)) => Cell::Int(integer),
+            Some(Num::Real(real)) => Cell::Real(real),
+        }
+    }
+
+    /// A result value as a cell.
+    pub(super) fn from_value(value: Value) -> Cell {
+        match value {
+            Value::Null => Cell::Null,
+            Value::Integer(integer) => Cell::Int(integer),
+            Value::Real(real) => Cell::Real(real),
+            Value::Text(text) => Cell::Text(Arc::from(text)),
+        }
+    }
+
+    /// The result value of a statement.
+    pub(super) fn value(self) -> Value {
+        match self {
+            Cell::Null => Value::Null,
+            Cell::Int(integer) => Value::Integer(integer),
+            Cell::Real(real) => Value::Real(real),
+            Cell::Text(text) => Value::Text(text.to_string()),
+        }
+    }
+}
+
+/// The error for a text value in an expression. SQLite gives a value there.
+/// A text value is a result only as a whole item of a `SELECT`: `select_from` has the rule.
+pub(super) fn text_in_expression() -> Error {
+    Error("text in an expression is not supported".to_string())
+}
+
 /// A value that is not NULL: an integer or a real number.
-/// A real number comes only from `CAST ( ... AS REAL )`, from `AVG` and from arithmetic with a
-/// real operand. There is no real literal, and integer overflow is an error and not a real
+/// A real number comes from a real literal, from a column, from `CAST ( ... AS REAL )`, from
+/// `AVG` and from arithmetic with a real operand. Integer overflow is an error and not a real
 /// number (the decision of ticket #2). Each real number is finite: `finite` is the one place
 /// that makes a real result of arithmetic, and an infinity and a NaN are errors there.
 /// Measurements: `docs/sqlite-measurements.md`, section `Num`.

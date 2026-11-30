@@ -1,21 +1,25 @@
 //! Parses expressions, and runs statements and `SELECT` without `FROM`.
-//! The module `tables` has `CREATE TABLE`, `INSERT` and `SELECT` with `FROM`.
+//! The modules `tables`, `index` and `remove` have the statements that read or change a table.
 //!
 //! The parser reads the tokens of a statement one time and gives a tree: the module `tree`.
 //! It computes no value. The module `rules` checks a tree, and `compute` computes its value.
 //! Each function argument and each part of a `CASE` is computed, so an error in one of them
 //! is an error for the statement. SQLite does not compute each of them.
 //! A `CAST` is not a function call. Its supported target types are `INTEGER` and `REAL`.
-//! A value is an integer or a real number. `Num` has the rules for a real number.
+//! An expression has an integer or a real value: `Num`. A table also holds text: `Cell`.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod select`.
 
 use crate::lexer::{Token, is_blank, lex, lex_from};
 use crate::{Error, Value};
 
 mod compute;
+mod index;
 mod keywords;
+mod remove;
 mod rules;
 mod tables;
+#[cfg(test)]
+mod testing;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -25,7 +29,7 @@ use compute::Compute;
 use keywords::is_keyword;
 pub use tables::Table;
 use tree::{After, Expr, Function, Id, Start, Tree};
-use value::Num;
+use value::{Cell, Num};
 
 /// ponytail: a fixed limit on nested parentheses and unary operators.
 /// Deeper input is an error and not a stack overflow.
@@ -495,9 +499,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `+ unary`, `- unary`, `NOT equality`, an integer literal, `NULL`, `( expr )`, a `CASE`, a `CAST` or a function call.
+    /// `+ unary`, `- unary`, `NOT equality`, an integer literal, a real literal, `NULL`,
+    /// `( expr )`, a `CASE`, a `CAST` or a function call.
     /// Each recursion of the parser goes through this function.
-    /// There is no real literal: the lexer gives an error for `1.5`.
+    /// A string literal is an error here: `text in an expression is not supported`.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::unary`.
     fn unary(&mut self) -> Id {
         if self.depth == MAX_DEPTH {
@@ -522,6 +527,13 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.start(Start::Integer(v))
             }
+            Some(Token::Real(v)) => {
+                self.pos += 1;
+                self.start(Start::Real(v))
+            }
+            // A string literal is a value only as a whole value of the `VALUES` of an
+            // `INSERT`, and `Parser::value_lists` reads it there. SQLite gives a value here.
+            Some(Token::Text(_)) => return self.stop(Vec::new(), value::text_in_expression()),
             // `NOT` takes each operator of a higher row into its operand, and stops before
             // `AND` and `OR`. That is its row in the precedence table.
             // It is read here because SQLite accepts a `NOT` as the operand of each operator,
@@ -656,8 +668,9 @@ pub fn execute_one(
 
 /// Runs the statements of a script in order and returns the rows of the last one.
 /// The rules of a script are decisions of ticket #79, and they are not copied from SQLite.
-/// `Database::execute_script` has them. The text is cut at each `;`: this engine has no
-/// string literal and no comment, so a script with a `;` inside one of them is an error too.
+/// `Database::execute_script` has them. The text is cut at each `;`, also at a `;` inside a
+/// string literal: the statement then ends inside the literal, so such a script is an error.
+/// The engine has no comment, so a script with a `;` inside a comment is an error too.
 /// A byte number in an error text is the place in the whole script.
 /// Measurements: `docs/sqlite-measurements.md`, section `execute_script`.
 pub fn execute_script(
@@ -702,8 +715,8 @@ pub fn execute_script(
 }
 
 /// Runs the tokens of one statement and returns its result rows.
-/// `CREATE TABLE` and `INSERT` give no rows.
-/// A statement with the keyword `FROM` outside of parentheses is a `SELECT` with `FROM`.
+/// Only a `SELECT` gives rows. The first word says which statement it is.
+/// A `SELECT` with the keyword `FROM` outside of parentheses is a `SELECT` with `FROM`.
 /// No expression of this engine has that keyword, and there is no subquery.
 fn run(
     tables: &mut Vec<Table>,
@@ -714,13 +727,31 @@ fn run(
         Some(Token::Word(word)) => word.to_ascii_uppercase(),
         _ => String::new(),
     };
+    // `CREATE INDEX` and `CREATE UNIQUE INDEX` go to the module `index`.
+    let index = matches!(
+        tokens.get(1),
+        Some(Token::Word(word))
+            if word.eq_ignore_ascii_case("INDEX") || word.eq_ignore_ascii_case("UNIQUE")
+    );
     match first.as_str() {
+        "CREATE" if index => {
+            index::create_index(tables, tokens)?;
+            Ok(Vec::new())
+        }
         "CREATE" => {
             tables::create(tables, tokens)?;
             Ok(Vec::new())
         }
         "INSERT" => {
-            tables::insert(tables, tokens)?;
+            tables::insert(tables, limits, tokens)?;
+            Ok(Vec::new())
+        }
+        "DROP" => {
+            remove::drop(tables, tokens)?;
+            Ok(Vec::new())
+        }
+        "DELETE" => {
+            remove::delete(tables, tokens)?;
             Ok(Vec::new())
         }
         _ => match tables::from_at(&tokens) {
@@ -736,6 +767,27 @@ fn run(
     }
 }
 
+/// Runs the `SELECT` of an `INSERT` and gives its rows.
+/// It is each `SELECT` that the engine runs, and the two limits of the database count it.
+/// `columns` gets the number of result columns before a value is computed, a row is read or
+/// a limit is counted. Its error is the error of SQLite for a wrong number of values.
+/// Measurements: `docs/sqlite-measurements.md`, section `insert`.
+fn query<'a>(
+    tables: &'a [Table],
+    limits: &mut Limits,
+    tokens: Vec<Token<'a>>,
+    columns: &dyn Fn(usize) -> Result<(), Error>,
+) -> Result<Vec<Vec<Cell>>, Error> {
+    match tables::from_at(&tokens) {
+        Some(from_at) => tables::select_cells(tables, limits, tokens, from_at, columns),
+        None => {
+            let row = select_row_of(tokens, columns)?;
+            limits.result_rows(1)?;
+            Ok(vec![row.into_iter().map(Cell::from_value).collect()])
+        }
+    }
+}
+
 /// Runs a `SELECT` without `FROM`.
 #[cfg(test)]
 pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
@@ -746,6 +798,15 @@ pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
 /// An item is `<expr> [[AS] <alias>]`.
 /// Returns an error for each other statement.
 fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
+    select_row_of(tokens, &|_| Ok(()))
+}
+
+/// The work of `select_row`. `columns` gets the number of items after the statement is
+/// parsed to its end, and before a value is computed.
+fn select_row_of(
+    tokens: Vec<Token<'_>>,
+    columns: &dyn Fn(usize) -> Result<(), Error>,
+) -> Result<Vec<Value>, Error> {
     let mut parser = Parser::new(tokens);
     if !parser.keyword("SELECT") {
         return Err(parser.unexpected());
@@ -778,6 +839,7 @@ fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
     if parser.pos < parser.tokens.len() {
         return Err(parser.unexpected());
     }
+    columns(items.len())?;
     let mut compute = Compute::new(&parser.tree);
     let row = items
         .iter()

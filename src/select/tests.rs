@@ -903,14 +903,15 @@ fn real_values_that_stay_errors() {
         "SELECT AVG(4611686018427387904 * 2)",
         "SELECT CAST(1 AS REAL) + (9223372036854775807 + 1)",
         "SELECT - (-9223372036854775807 - 1) + CAST(1 AS REAL)",
-        // A real literal stays an error. SQLite gives a value.
-        "SELECT 1.5",
+        // A real literal of another form than `<digits>.<digits>` stays an error. SQLite
+        // gives a value.
+        "SELECT 1.5e3",
         "SELECT .5",
         "SELECT 1e5",
         "SELECT 1.",
-        "SELECT CAST(1.5 AS REAL)",
-        "SELECT AVG(1.5)",
-        "SELECT 1.0 + CAST(1 AS REAL)",
+        "SELECT CAST(1.5e3 AS REAL)",
+        "SELECT AVG(.5)",
+        "SELECT 1. + CAST(1 AS REAL)",
         // SQLite gives a real number for the next four type names.
         "SELECT CAST(1 AS FLOAT)",
         "SELECT CAST(1 AS DOUBLE)",
@@ -1663,7 +1664,7 @@ fn unsupported_input_is_an_error() {
         "SELECT 1; SELECT 2",
         "SELECT 1;",
         "SELECT 'a'",
-        "SELECT 1.5",
+        "SELECT 1.5e3",
         "SELECT 1e5",
         "SELECT 0x10",
         "SELECT a",

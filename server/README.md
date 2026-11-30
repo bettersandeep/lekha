@@ -79,7 +79,7 @@ curl --data-binary 'SELECT 7 / 2, 1 / 0' http://127.0.0.1:8080/query
 
 The answer is `{"ok":true,"rows":[["3",null]]}`.
 Each value is a JSON string or `null`.
-An integer is its decimal text.
+An integer is its decimal text, and a text value of a table is that text.
 When the engine returns an error, the status is still 200 and the body is `{"ok":false,"error":"..."}`.
 
 ```
@@ -93,7 +93,7 @@ The form of the JSON is the same for one statement and for more.
 - A body with no statement, and an empty statement between two `;`, are errors.
 - The script stops at the first statement that is an error. When the script has more than one statement, the error text starts with the number of that statement, from 1: `statement 2: no such column: b`. With one statement, the error text has no such start, as before the server ran scripts.
 - A statement that is not the last one runs, and its rows are not in the answer.
-- A `CREATE TABLE` or an `INSERT` as the last statement gives `{"ok":true,"rows":[]}`.
+- A last statement that is not a `SELECT` gives `{"ok":true,"rows":[]}`: a `CREATE TABLE`, a `CREATE INDEX`, an `INSERT`, a `DELETE`, a `DROP TABLE` or a `DROP INDEX`.
 - "Limits" below has the two limits on the `SELECT`s of a script.
 
 A real number is the text that SQLite gives for `CAST(<real> AS TEXT)`: `1.0`, `3.5`, `0.333333333333333`, `9.22337203685478e+18`.
@@ -140,10 +140,10 @@ The page has no icon. The policy has `default-src 'none'`, so the browser loads 
 - 2,000 bytes for the body, which is the whole script. More gives 413.
 - `Content-Length` is necessary on `POST`. A request without it, or with `Transfer-Encoding`, gets 411.
 - The body must be UTF-8. Other bytes give 400, and so does each malformed request.
-- 100,000 row combinations for one request. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables, also when its `WHERE` keeps few of them: 3 tables of 10 rows each are 1,000. The limit is one budget for all `SELECT`s of the script, not one for each `SELECT`. A `SELECT` that takes the count above it is an error before it reads a row, and the script stops there: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`. The status is 200.
+- 100,000 row combinations for one request. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables, also when its `WHERE` keeps few of them: 3 tables of 10 rows each are 1,000. The limit is one budget for all `SELECT`s of the script, not one for each `SELECT`. The `SELECT` of an `INSERT ... SELECT` is one of them, for this limit and for the next one. A `SELECT` that takes the count above it is an error before it reads a row, and the script stops there: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`. The status is 200.
 - 1,000 rows for an answer. A `SELECT` whose result has more rows is an error, `the result has more than 1000 rows`, and it stops at row 1,001. This holds for each `SELECT` of the script, also for one that is not the last statement, so the server never holds a larger result. The status is 200.
 - The two limits are settings of the engine (`Database::set_row_combination_limit` and `Database::set_result_row_limit`), and the constants `MAX_COMBINATIONS` and `MAX_ROWS` of `src/lib.rs` have the numbers. The page of `site/` has the same two numbers, so it gives the same answer for the same script.
-- No time limit for one request. The engine limits the nesting and the size of an expression, and the two limits above bound the work of the `SELECT`s. The engine reads the tokens of a statement one time and makes a tree for each expression. For each row combination it computes the value of each expression of the `SELECT` from its tree, and it does not read the tokens again. So the slowest script is one with 100,000 row combinations and long expressions.
+- No time limit for one request. The engine limits the nesting and the size of an expression, and the two limits above bound the work of the `SELECT`s. They also bound the rows of a table: a script adds rows with the lists of its `INSERT`s, which fit in the 2,000 bytes, and with the `SELECT` of an `INSERT`, which the limits count. A `DELETE` and a `CREATE UNIQUE INDEX` read each row of one table one time, and no limit counts that. The engine reads the tokens of a statement one time and makes a tree for each expression. For each row combination it computes the value of each expression of the `SELECT` from its tree, and it does not read the tokens again. So the slowest script is one with 100,000 row combinations and long expressions.
 - When the server refuses a request before it reads all of it, it closes the connection. A client that is still sending can see a reset connection and not the status.
 
 ## What it does not do

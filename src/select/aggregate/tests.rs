@@ -190,7 +190,7 @@ fn aggregate_function_in_another_place_is_an_error() {
         // SQLite gives a value of one row for the next five.
         ("SELECT a, COUNT(*) FROM t", column),
         ("SELECT a + COUNT(*) FROM t", column),
-        ("SELECT MAX(a), b FROM t", column),
+        ("SELECT SUM(a), b FROM t", column),
         ("SELECT *, COUNT(*) FROM t", column),
         ("SELECT a, COUNT(*) FROM emp", column),
         // SQLite gives "misuse of aggregate function MAX()" and "misuse of aggregate: COUNT()".
@@ -224,7 +224,7 @@ fn aggregate_function_in_another_place_is_an_error() {
             "error: no such column: nosuch",
         ),
         // SQLite gives a value for the rest: a real number after an integer overflow, the
-        // rows of the scalar `MAX`, 3 for `COUNT()`, and one row with `HAVING`.
+        // rows of the scalar `MAX`, 3 for `COUNT()`, and no row with `HAVING`.
         (
             "SELECT 9223372036854775807 + 1, MAX(a) FROM t",
             "error: integer overflow",
@@ -241,10 +241,7 @@ fn aggregate_function_in_another_place_is_an_error() {
             "SELECT COUNT() FROM t",
             "error: unsupported syntax at RightParen",
         ),
-        (
-            "SELECT COUNT(*) FROM t HAVING COUNT(*) > 1",
-            "error: unsupported syntax at Word(\"HAVING\")",
-        ),
+        ("SELECT COUNT(*) FROM t HAVING a > 1", column),
     ]);
     // A text value in the argument. SQLite gives 2 and `b`.
     check(&[

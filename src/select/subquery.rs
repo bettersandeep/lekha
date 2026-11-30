@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use super::aggregate::find;
 use super::compute::{Compute, truth_value};
 use super::rules::too_high;
-use super::tables::{Item, Key, Need, Plan, key, resolve};
+use super::tables::{Key, Need, Plan, key, resolve};
 use super::tree::{After, Expr, Id, Start};
 use super::value::{Cell, Num, text_in_expression};
 use super::{Error, MAX_DEPTH, MAX_EXPR_HEIGHT, Parser, too_deep};
@@ -133,19 +133,18 @@ fn one_column(columns: usize) -> Result<(), Error> {
     )))
 }
 
-/// The error for an aggregate function in an item of a subquery, when its argument names a
-/// column of the query around the subquery and no column of the subquery. SQLite computes
-/// such a function over the rows of the query around the subquery. That is not built.
+/// The error for an aggregate function in a subquery, when its argument names a column of
+/// the query around the subquery and no column of the subquery. SQLite computes such a
+/// function over the rows of the query around the subquery. That is not built.
+/// `roots` are the expressions of the subquery that can have an aggregate function: its
+/// items, its `HAVING` and the terms of its `ORDER BY`.
 /// Measurements: `docs/sqlite-measurements.md`, section `own_aggregates`.
-pub(super) fn own_aggregates(parser: &Parser<'_>, items: &[Item]) -> Result<(), Error> {
+pub(super) fn own_aggregates(parser: &Parser<'_>, roots: &[Id]) -> Result<(), Error> {
     if parser.outer_used.is_empty() {
         return Ok(());
     }
     let tree = &parser.tree;
-    for item in items {
-        let Item::Expr(id) = item else {
-            continue;
-        };
+    for id in roots {
         for aggregate in find(tree, *id).aggregates {
             // The expressions of the arguments, with no recursion.
             let mut todo = Vec::new();

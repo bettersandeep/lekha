@@ -1,190 +1,369 @@
-//! `GROUP BY <term> {, <term>} [HAVING <expr>]` in a `SELECT` with `FROM`.
+//! `GROUP BY <term> {, <term>}` and `HAVING <expr>` in a `SELECT`, and the groups of a
+//! `SELECT` with an aggregate function.
 //!
-//! A term is a column of a table of the `FROM`. The result has one row for each group: the
-//! row combinations that the `WHERE` keeps and that have the same values in each term.
+//! A term is the number of a result column, the alias of one, or an expression. The result has
+//! one row for each group: the row combinations that the `WHERE` keeps and that have the same
+//! values in each term. With no `GROUP BY`, an aggregate function makes all of them one group.
 //! Section 2.4 of https://www.sqlite.org/lang_select.html has the rules of SQLite.
-//! Errors here, where SQLite gives a value: a term that is a number, an alias or another
-//! expression, an item or a `HAVING` that names a column that is no term, an aggregate
-//! function in an item or in the `HAVING`, and a text value in a term.
+//! An expression of a group names the terms and aggregate functions: each other column is
+//! the rule of `Bare` in the module `aggregate`, or an error. SQLite gives a value.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod group`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::aggregate::find;
-use super::tables::{Item, Key, emit, key};
-use super::tree::{Expr, Id, Start, Tree};
+use super::aggregate::{Aggregates, Chosen, find, find_outside};
+use super::order::integer;
+use super::tables::{Item, Key, Output, Slot, emit, key, lookup};
+use super::tree::{Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Num, text_in_expression};
 use super::{Compute, Error, Parser};
 use crate::lexer::Token;
 
-/// The `GROUP BY` and the `HAVING` of one `SELECT`, as the parser read them.
+/// The `GROUP BY` and the `HAVING` of one `SELECT`, as the parser read them, and what
+/// `resolve` found in the expressions of the `SELECT`.
 pub(super) struct Grouping {
-    /// The column of each term, as an index of the row of all tables.
-    terms: Vec<usize>,
+    terms: Vec<Slot>,
+    /// True when the `SELECT` has a `GROUP BY`. With none, all rows are one group, and that
+    /// group is there with no row too.
+    by: bool,
     having: Option<Id>,
+    /// The aggregate functions of the items, the `HAVING` and the `ORDER BY`, from the left.
+    aggregates: Vec<Id>,
+    /// The columns that are no term and in no aggregate function, when the one aggregate
+    /// function of the `SELECT` is a `MIN` or a `MAX`: `Bare` in the module `aggregate`.
+    bare: Option<Vec<usize>>,
+    /// True when the `HAVING` has such a column.
+    having_bare: bool,
 }
 
 impl<'a> Parser<'a> {
-    /// Reads `GROUP BY <term> {, <term>} [HAVING <expr>]`, or nothing when the next token is
-    /// not `GROUP`. A term is `<column>` or `<table> . <column>`, with the rules of `resolve`.
-    /// The parser stops after the last term or after the `HAVING`.
+    /// Reads `[GROUP BY <term> {, <term>}] [HAVING <expr>]`. Gives `None` when the `SELECT`
+    /// has neither and `aggregate` is false: that is true when an item has an aggregate
+    /// function. A `HAVING` with no `GROUP BY` and no such item is an error, as in SQLite.
+    /// `outputs` are the result columns. The parser stops after the last part that it read.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::group_by`.
-    pub(super) fn group_by(&mut self) -> Result<Option<Grouping>, Error> {
-        if !self.keyword("GROUP") {
+    pub(super) fn group_by(
+        &mut self,
+        outputs: &[Output<'a>],
+        aggregate: bool,
+    ) -> Result<Option<Grouping>, Error> {
+        let by = self.keyword("GROUP");
+        let mut terms = Vec::new();
+        if by {
+            if !self.keyword("BY") {
+                return Err(self.unexpected());
+            }
+            loop {
+                let term = self.group_term(outputs, terms.len() + 1)?;
+                terms.push(term);
+                if self.peek() != Some(Token::Comma) {
+                    break;
+                }
+                self.pos += 1;
+            }
+        }
+        let having = self.having(by || aggregate)?;
+        if !by && !aggregate {
             return Ok(None);
         }
-        if !self.keyword("BY") {
+        Ok(Some(Grouping {
+            terms,
+            by,
+            having,
+            aggregates: Vec::new(),
+            bare: None,
+            having_bare: false,
+        }))
+    }
+
+    /// Reads `HAVING <expr>`, or nothing when the next token is not `HAVING`. `grouped` is
+    /// true for a `SELECT` with a `GROUP BY` or with an aggregate function in an item. For each
+    /// other `SELECT`, SQLite gives "HAVING clause on a non-aggregate query", and the error
+    /// here is the one for a token that the grammar does not permit.
+    pub(super) fn having(&mut self, grouped: bool) -> Result<Option<Id>, Error> {
+        if !self.at("HAVING") {
+            return Ok(None);
+        }
+        if !grouped {
             return Err(self.unexpected());
         }
-        let not_a_column =
-            || Error("a GROUP BY term that is not a column is not supported".to_string());
-        let mut terms = Vec::new();
-        loop {
-            let name = match self.peek() {
-                Some(Token::Word(name)) => name,
-                Some(_) => return Err(not_a_column()),
-                None => return Err(self.unexpected()),
-            };
-            let id = self.column(name);
-            match self.tree.get(id) {
-                Expr::Start(Start::Column { index, with_table }) => {
-                    terms.push(*index);
-                    // A term counts for the heights of a subquery: 1, or 2 with its table.
-                    let height = 1 + usize::from(*with_table);
-                    self.height = self.height.max(height);
-                    self.load = self.load.max(height);
-                }
-                Expr::Start(Start::Broken { error, .. }) => return Err(Error(error.clone())),
-                _ => return Err(not_a_column()),
-            }
-            match self.peek() {
-                Some(Token::Comma) => self.pos += 1,
-                // The end, `HAVING`, `ORDER`, or a word that the caller gives the error for.
-                None | Some(Token::Word(_)) => break,
-                // The term is the start of another expression, such as `a + 1`.
-                Some(_) => return Err(not_a_column()),
-            }
-        }
-        let having = if self.keyword("HAVING") {
-            Some(self.checked(false)?)
+        self.pos += 1;
+        Ok(Some(self.checked(false)?))
+    }
+
+    /// Reads one term of a `GROUP BY`: the term number `number`, from 1. A name that is a
+    /// column of the `FROM` is that column, and if not, the first result column with that
+    /// alias. An integer literal is the number of a result column, and each other expression
+    /// is the term. An aggregate function in the term is the error of SQLite.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::group_by`.
+    fn group_term(&mut self, outputs: &[Output<'a>], number: usize) -> Result<Slot, Error> {
+        let alias = self
+            .lone_name(&["HAVING", "ORDER", "LIMIT"])
+            .filter(|(name, _)| matches!(lookup(&self.sources, None, name), Ok(None)))
+            .and_then(|(name, tokens)| Some((Output::named(outputs, name)?, tokens)));
+        let slot = if let Some((output, tokens)) = alias {
+            self.pos += tokens;
+            outputs[output].slot
         } else {
-            None
+            let id = self.checked(false)?;
+            match integer(&self.tree, id) {
+                None => Slot::of(&self.tree, id),
+                Some(written) => {
+                    let column = usize::try_from(written)
+                        .ok()
+                        .filter(|column| (1..=outputs.len()).contains(column));
+                    let Some(column) = column else {
+                        return Err(Error(format!(
+                            "GROUP BY term {number} out of range - should be between 1 and {}",
+                            outputs.len()
+                        )));
+                    };
+                    outputs[column - 1].slot
+                }
+            }
         };
-        Ok(Some(Grouping { terms, having }))
+        if let Slot::Expr(id) = slot
+            && !find(&self.tree, id).aggregates.is_empty()
+        {
+            let error = "aggregate functions are not allowed in the GROUP BY clause";
+            return Err(Error(error.to_string()));
+        }
+        Ok(slot)
     }
 }
 
 impl Grouping {
-    /// The error for an expression of a `SELECT` with `GROUP BY` that has an aggregate
-    /// function, or that names a column that is no term. SQLite gives a value for both.
-    fn check(&self, tree: &Tree<'_>, id: Id) -> Result<(), Error> {
-        let found = find(tree, id);
-        if !found.aggregates.is_empty() {
-            return Err(Error(
-                "an aggregate function in a SELECT with GROUP BY is not supported".to_string(),
-            ));
-        }
-        self.only_terms(&found.columns)
+    /// True when the `SELECT` has a `GROUP BY`.
+    pub(super) fn by(&self) -> bool {
+        self.by
     }
 
-    fn only_terms(&self, columns: &[usize]) -> Result<(), Error> {
-        if columns.iter().all(|column| self.terms.contains(column)) {
-            return Ok(());
-        }
-        Err(Error(
-            "a column that is not in the GROUP BY is not supported".to_string(),
-        ))
+    /// The `HAVING`.
+    pub(super) fn having_expr(&self) -> Option<Id> {
+        self.having
     }
 
-    /// The empty groups of a `SELECT` with these items. `width` is the number of columns of
-    /// the row of all tables. Each item and the `HAVING` are checked here, before a row is read.
-    /// `Plan::prepare` calls it for these errors, and `Plan::run` for the groups of one run.
-    pub(super) fn groups(
-        &self,
+    /// Finds the aggregate functions of the items, of the `HAVING` and of `hidden`, which are
+    /// the `ORDER BY` terms that are no result column. A column that is no term and in no
+    /// aggregate function is an error, but for the rule of `Bare` in the module `aggregate`.
+    /// `Plan::prepare` calls it before a row is read.
+    /// Measurements: `docs/sqlite-measurements.md`, sections `mod group` and `Bare`.
+    pub(super) fn resolve(
+        &mut self,
         tree: &Tree<'_>,
         items: &[Item],
-        width: usize,
-    ) -> Result<Groups, Error> {
+        hidden: &[Slot],
+    ) -> Result<(), Error> {
+        let terms = &self.terms;
+        let is_term = |column: &usize| terms.contains(&Slot::Column(*column));
+        // An expression that is a term has the same value in each row of a group.
+        let covered = |id: Id| {
+            let slot = Slot::of(tree, id);
+            terms.iter().any(|term| term.same(slot, tree))
+        };
+        let mut aggregates = Vec::new();
+        let mut bare: Vec<usize> = Vec::new();
+        let mut scan = |id: Id, bare: &mut Vec<usize>| {
+            let found = find_outside(tree, id, &covered);
+            aggregates.extend(found.aggregates);
+            bare.extend(found.columns.iter().filter(|column| !is_term(column)));
+        };
         for item in items {
             match item {
-                Item::Columns(columns) => self.only_terms(columns)?,
-                Item::Expr(id) => self.check(tree, *id)?,
+                Item::Columns(columns) => {
+                    bare.extend(columns.iter().filter(|column| !is_term(column)));
+                }
+                Item::Expr(id) => scan(*id, &mut bare),
             }
         }
+        let before = bare.len();
         if let Some(having) = self.having {
-            self.check(tree, having)?;
+            scan(having, &mut bare);
         }
-        Ok(Groups {
-            terms: self.terms.clone(),
-            having: self.having,
+        let having_bare = bare.len() > before;
+        for slot in hidden {
+            match slot {
+                Slot::Column(column) if is_term(column) => {}
+                Slot::Column(column) => bare.push(*column),
+                Slot::Expr(id) => scan(*id, &mut bare),
+            }
+        }
+        self.bare = None;
+        if !bare.is_empty() {
+            let one = match aggregates[..] {
+                [only] => matches!(
+                    tree.get(only),
+                    Expr::Start(Start::Call {
+                        function: Function::Min | Function::Max,
+                        ..
+                    })
+                ),
+                _ => false,
+            };
+            if !one {
+                return Err(Error(if self.by {
+                    "a column that is not in the GROUP BY is not supported".to_string()
+                } else {
+                    "a column outside an aggregate function is not supported in a SELECT \
+                     with an aggregate function"
+                        .to_string()
+                }));
+            }
+            bare.sort_unstable();
+            bare.dedup();
+            self.bare = Some(bare);
+        }
+        self.aggregates = aggregates;
+        self.having_bare = having_bare;
+        Ok(())
+    }
+
+    /// The empty groups of one run of the `SELECT`. `width` is the number of columns of the
+    /// row of all tables. `ordered` is true when the engine and SQLite read the row
+    /// combinations in the same order: `insert_order` in the module `tables`.
+    pub(super) fn groups<'g>(&'g self, tree: &Tree<'_>, width: usize, ordered: bool) -> Groups<'g> {
+        Groups {
+            grouping: self,
+            template: Aggregates::new(tree, &self.aggregates, self.bare.as_deref(), ordered),
             width,
-            keys: HashSet::new(),
-            rows: Vec::new(),
-        })
+            ordered,
+            index: HashMap::new(),
+            list: Vec::new(),
+        }
     }
 }
 
-/// The groups of one `SELECT`: one entry for each group, and no row combination.
-/// Two row combinations are in one group when the keys of their terms are equal: `Key` has
-/// the rule, so NULL is one group, and so are an integer and a real number with the same
-/// value. The entry has the values of the first row combination of the group, as in SQLite.
-/// Measurements: `docs/sqlite-measurements.md`, section `Groups`.
-pub(super) struct Groups {
-    terms: Vec<usize>,
-    having: Option<Id>,
-    width: usize,
-    keys: HashSet<Vec<Key>>,
-    /// The values of the terms of each group, in the order of the first row of each group.
-    rows: Vec<Vec<Cell>>,
+/// One group: its first row combination, the values of its terms in that row combination,
+/// the number of its row combinations, and its aggregate functions.
+struct Group {
+    first: Vec<Cell>,
+    keys: Vec<Cell>,
+    rows: u64,
+    aggregates: Aggregates,
 }
 
-impl Groups {
-    /// Puts one row combination that the `WHERE` keeps into its group.
-    pub(super) fn add(&mut self, row: &[Cell]) -> Result<(), Error> {
-        let mut cells = Vec::with_capacity(self.terms.len());
-        for term in &self.terms {
-            match row.get(*term) {
-                // SQLite compares the text of two rows. That is not built.
-                Some(Cell::Text(_)) => return Err(text_in_expression()),
-                Some(cell) => cells.push(cell.clone()),
-                None => return Err(Error(format!("the row has no column {term}"))),
+/// The groups of one `SELECT`: one entry for each group, with one row combination.
+/// Two row combinations are in one group when the keys of their terms are equal: `Key` has
+/// the rule, so NULL is one group, and so are an integer and a real number with the same
+/// value. An expression of a group has its value from the first row combination of the
+/// group, as in SQLite. Measurements: `docs/sqlite-measurements.md`, section `Groups`.
+pub(super) struct Groups<'g> {
+    grouping: &'g Grouping,
+    /// The empty aggregate functions of a new group.
+    template: Aggregates,
+    width: usize,
+    ordered: bool,
+    /// The place of each group in `list`.
+    index: HashMap<Vec<Key>, usize>,
+    /// The groups in the order of the first row combination of each one.
+    list: Vec<Group>,
+}
+
+impl Groups<'_> {
+    /// Puts the row combination of `compute`, which the `WHERE` keeps, into its group.
+    /// A text value in a term is an error: SQLite compares the text of two rows. An integer
+    /// and a real number with the same value in one group are an error when the first row
+    /// combination of the group is not sure: `Grouping::groups` has `ordered`.
+    pub(super) fn add(&mut self, compute: &mut Compute<'_, '_>) -> Result<(), Error> {
+        let mut keys = Vec::with_capacity(self.grouping.terms.len());
+        for term in &self.grouping.terms {
+            keys.push(match term {
+                Slot::Column(column) => match compute.row.get(*column) {
+                    Some(Cell::Text(_)) => return Err(text_in_expression()),
+                    Some(cell) => cell.clone(),
+                    None => return Err(Error(format!("the row has no column {column}"))),
+                },
+                Slot::Expr(id) => Cell::of(compute.needed(*id)?),
+            });
+        }
+        let next = self.list.len();
+        let at = *self
+            .index
+            .entry(keys.iter().map(key).collect())
+            .or_insert(next);
+        if at == next {
+            self.list.push(Group {
+                first: compute.row.clone(),
+                keys,
+                rows: 0,
+                aggregates: self.template.fresh(),
+            });
+        } else if !self.ordered {
+            let mut pairs = keys.iter().zip(&self.list[at].keys);
+            if pairs.any(|(new, old)| !new.identical(old)) {
+                return Err(Error(
+                    "a group with an integer and a real number of the same value in a GROUP \
+                     BY term is not supported"
+                        .to_string(),
+                ));
             }
         }
-        if self.keys.insert(cells.iter().map(key).collect()) {
-            self.rows.push(cells);
-        }
-        Ok(())
+        let group = &mut self.list[at];
+        group.rows = group.rows.saturating_add(1);
+        group.aggregates.add(compute)
     }
 
     /// The result rows: one for each group that the `HAVING` keeps, in the order of the
     /// first row combination of each group. SQLite makes no promise about that order.
-    /// `seen` is the set of a `DISTINCT`, which removes equal rows after the groups are made.
+    /// `hidden` and `seen` are those of `emit`: `DISTINCT` is after the groups.
     /// `presence` is for an `EXISTS`: a row then has no value, and the `HAVING` of each group
     /// is computed and no item. Measurements: `docs/sqlite-measurements.md`, section `Plan::run`.
     pub(super) fn rows(
-        self,
+        mut self,
         compute: &mut Compute<'_, '_>,
         items: &[Item],
+        hidden: &[Slot],
         mut seen: Option<HashSet<Vec<Key>>>,
         presence: bool,
     ) -> Result<Vec<Vec<Cell>>, Error> {
+        // With no `GROUP BY`, the one group is there with no row combination too.
+        if !self.grouping.by && self.list.is_empty() {
+            self.list.push(Group {
+                first: vec![Cell::Null; self.width],
+                keys: Vec::new(),
+                rows: 0,
+                aggregates: self.template.fresh(),
+            });
+        }
         let mut result = Vec::new();
-        for cells in self.rows {
-            // The row of the group has a value only in the columns of the terms. No item
-            // and no `HAVING` reads another column: `Grouping::groups` checked that.
-            compute.row.clear();
-            compute.row.resize(self.width, Cell::Null);
-            for (term, cell) in self.terms.iter().zip(cells) {
-                compute.row[*term] = cell;
+        for group in self.list {
+            compute.aggregates = Some(group.aggregates.values()?);
+            // The row of the group: the row of the one `MIN` or `MAX` for the columns of
+            // `Bare`, and the first one if not. `unsure` is the error for a row of `Bare`
+            // that the engine does not know. It is an error when an expression reads the row.
+            let mut unsure = None;
+            compute.row = match group.aggregates.chosen() {
+                Chosen::Row(row) => row.to_vec(),
+                _ if self.grouping.bare.is_none() || group.rows <= 1 => group.first,
+                Chosen::Unsure => {
+                    unsure = Some(
+                        "a column outside the MIN or MAX, with two rows that have the minimum \
+                         or the maximum, is not supported",
+                    );
+                    group.first
+                }
+                Chosen::NoValue => {
+                    unsure = Some("a column outside a MIN or MAX with no value is not supported");
+                    group.first
+                }
+            };
+            let mut unsure = unsure.map(|text: &str| Error(text.to_string()));
+            if self.grouping.having_bare
+                && let Some(error) = unsure.take()
+            {
+                return Err(error);
             }
-            let keep = match self.having {
+            let keep = match self.grouping.having {
                 Some(having) => compute.needed(having)?.is_some_and(Num::truth),
                 None => true,
             };
             if keep && presence {
                 result.push(Vec::new());
             } else if keep {
-                emit(compute, items, seen.as_mut(), &mut result)?;
+                if let Some(error) = unsure {
+                    return Err(error);
+                }
+                emit(compute, items, hidden, seen.as_mut(), &mut result)?;
             }
         }
         Ok(result)

@@ -1,17 +1,19 @@
 # How complete is lekha, against SQLite's whole test suite
 
-Measured on 30 Nov 2026, on the engine at commit `bf8c970`.
+Measured on 30 Nov 2026, on the engine at commit `bfd266d`.
 
 SQLite's sqllogictest suite has 622 test files in 14 parts, 1.1 GB in total.
-This file is the measure for all of it: each of the 622 files, with the harness that makes the score.
+This file is the measure for 618 of them, with the harness that makes the score.
+The other four are the files that no agent sees: `random/expr/slt_good_1.test`, `random/expr/slt_good_2.test`, `random/select/slt_good_1.test` and `random/select/slt_good_2.test`.
+They are not in this run, because the run gives its files to the code of the agents.
 `tests/slt/fullsuite.txt` holds the count of each file, and the runner checks it on each ticket.
 
 ## The result
 
 | Part of the suite | Files | Files that pass in full | Records that pass | Of | Percent |
 |---|---|---|---|---|---|
-| `random/expr` | 120 | 120 | 1,200,366 | 1,200,366 | 100.00 |
-| `random/select` | 127 | 116 | 1,244,311 | 1,244,323 | 99.99 |
+| `random/expr` | 118 | 118 | 1,180,342 | 1,180,342 | 100.00 |
+| `random/select` | 125 | 114 | 1,224,287 | 1,224,299 | 99.99 |
 | `random/aggregates` | 130 | 0 | 1,288,413 | 1,292,350 | 99.70 |
 | `random/groupby` | 14 | 0 | 129,552 | 133,338 | 97.16 |
 | `select1` to `select5` | 5 | 3 | 7,534 | 10,706 | 70.37 |
@@ -24,7 +26,7 @@ This file is the measure for all of it: each of the 622 files, with the harness 
 | `index/orderby_nosort` | 49 | 49 | 495,167 | 495,167 | 100.00 |
 | `index/random` | 26 | 4 | 199,498 | 208,168 | 95.84 |
 | `index/view` | 16 | 1 | 26,609 | 109,229 | 24.36 |
-| **All 14 parts** | 622 | 417 | **5,837,389** | **5,939,879** | **98.27** |
+| **All 14 parts** | 618 | 413 | **5,797,341** | **5,899,831** | **98.26** |
 
 Each file parses.
 1 file has no record that applies to SQLite: `index/view/10/slt_good_0.test`.
@@ -74,10 +76,12 @@ One missing part can hide the next one: a table that the engine cannot make stop
 "A different result" is a value or a number of rows that is not the expected one.
 There are 28 such records, in `evidence/in1.test`, `evidence/slt_lang_aggfunc.test`, `evidence/slt_lang_replace.test`, `evidence/slt_lang_update.test`.
 28 of them come after a `statement ok` record of the same file that failed.
+Such a record reads a table that the failed statement would have made or filled, so the value is correct for the table that the engine holds.
+A record with a different result and no failed statement before it would be a wrong value. A wrong value is always a bug.
 
 ## How it was measured
 
-- The files are from https://github.com/gregrahn/sqllogictest at commit `c93ac416f05635ff5cc490009add936d9753d01d`, the 622 files below `test/`.
+- The files are from https://github.com/gregrahn/sqllogictest at commit `c93ac416f05635ff5cc490009add936d9753d01d`, 618 of the 622 files below `test/`.
   `tests/slt/FULLSUITE.SHA256` has the sha256 of each one.
 - The harness is `tests/slt.rs` with `SLT_DIR`.
   Each file gets a new database with a limit of 2,000,000,000 row combinations.
@@ -85,7 +89,7 @@ There are 28 such records, in `evidence/in1.test`, `evidence/slt_lang_aggfunc.te
 
 ## How to repeat it
 
-1. Put the 622 files in a folder, with their paths below `test/` of the source, for example `<folder>/select1.test`.
+1. Put the 618 files of `tests/slt/FULLSUITE.SHA256` in a folder, with their paths below `test/` of the source, for example `<folder>/select1.test`.
    Check them with `sha256sum -c tests/slt/FULLSUITE.SHA256` in that folder.
 2. In the repo, run `SLT_DIR=<folder> SLT_BASELINE=tests/slt/fullsuite.txt cargo test --release --locked --test slt -- --exact slt --nocapture`.
    It prints the line `slt: <file> <passed>/<applicable>` for each file and `slt total: <passed>/<applicable>`, and fails when a count is not equal to `tests/slt/fullsuite.txt`.

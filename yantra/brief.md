@@ -68,6 +68,7 @@ The paths of this run and the ticket are below this brief.
   The runner keeps the files outside the clone and mounts them read-only.
   It prints the line `slt: <file> <passed>/<applicable>` of each file and the line `slt total: <passed>/<applicable>`.
   It fails when a count is not equal to the line of that file in `tests/slt/fullsuite.txt`.
+  One run took 587 seconds on 30 Nov 2026, so start it in the background and wait for its end.
 - `yt sqlite <file>`: asks the real SQLite.
   `<file>` is a file in the clone, for example `.yt/q.sql`.
   Each line of the file is one SQL statement.

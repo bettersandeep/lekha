@@ -237,18 +237,26 @@ mod tests {
                 .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
                 .collect()
         };
-        assert_eq!(examples(works).len(), 12);
+        assert_eq!(examples(works).len(), 14);
         for sql in examples(works) {
             assert!(answer(sql.as_bytes()).starts_with(r#"{"ok":true"#), "{sql}");
         }
-        // The two examples with a table: the first one and the last one.
-        // The rows are the answer of SQLite 3.46.1.
+        // The three examples with a table: the first one, the one with `ORDER BY` and the
+        // last one. The rows are the answer of SQLite 3.46.1, and so is the 5 of `abs`.
         assert_eq!(
-            [&examples(works)[0], &examples(works)[11]],
+            [
+                &examples(works)[0],
+                &examples(works)[11],
+                &examples(works)[12],
+                &examples(works)[13]
+            ],
             [
                 "CREATE TABLE t(a INTEGER, b INTEGER); \
                  INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
                  SELECT a, b FROM t WHERE b > 10",
+                "SELECT abs(-5)",
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); \
+                 SELECT a FROM t ORDER BY 1",
                 "CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); \
                  INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); \
                  SELECT a, b FROM t CROSS JOIN u"
@@ -260,6 +268,14 @@ mod tests {
         );
         assert_eq!(
             answer(examples(works)[11].as_bytes()),
+            r#"{"ok":true,"rows":[["5"]]}"#
+        );
+        assert_eq!(
+            answer(examples(works)[12].as_bytes()),
+            r#"{"ok":true,"rows":[["1"],["2"]]}"#
+        );
+        assert_eq!(
+            answer(examples(works)[13].as_bytes()),
             r#"{"ok":true,"rows":[["1","10"],["1","20"],["2","10"],["2","20"]]}"#
         );
         // On load, the box holds the first example that works.
@@ -267,11 +283,11 @@ mod tests {
             between(page, "autocomplete=\"off\">", "</textarea>"),
             between(works, "<li><button type=\"button\">", "</button>")[..1]
         );
-        // SQLite 3.46.1 gives 5 for the first one, and the row 2 for the second one.
+        // SQLite 3.46.1 gives 4 for the first one, and the row 2 for the second one.
         assert_eq!(
             examples(not_built),
             [
-                "SELECT abs(-5)",
+                "SELECT 1 << 2",
                 "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
                  UPDATE t SET a = 2; SELECT a FROM t"
             ]

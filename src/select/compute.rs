@@ -7,6 +7,8 @@
 //! The comment of each parse function of `Parser` names the section of
 //! `docs/sqlite-measurements.md` with the measurements of the values of its expression.
 
+use super::Limits;
+use super::subquery::Subquery;
 use super::tree::{After, Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Deferred, Num, apply, compare, equal, overflow};
 use crate::Error;
@@ -26,6 +28,13 @@ pub(super) struct Compute<'t, 'a> {
     /// In a `SELECT` with `FROM` it has the value of each aggregate function that the module
     /// `aggregate` computed, and an aggregate function with no value here is an error.
     pub(super) aggregates: Option<Vec<(Id, Option<Num>)>>,
+    /// The limits of the database. `None` in a statement that is not a `SELECT`: it counts
+    /// no row combination and no result row, and a subquery is an error there.
+    pub(super) limits: Option<&'t mut Limits>,
+    /// The subqueries of the statement: the list of its parser.
+    pub(super) subqueries: &'t [Subquery<'a>],
+    /// The row of the query around this one, when this one is a subquery.
+    pub(super) outer: &'t [Cell],
 }
 
 impl<'t, 'a> Compute<'t, 'a> {
@@ -36,6 +45,25 @@ impl<'t, 'a> Compute<'t, 'a> {
             deferred: Deferred::default(),
             chain: Vec::new(),
             aggregates: None,
+            limits: None,
+            subqueries: &[],
+            outer: &[],
+        }
+    }
+
+    /// Counts the row combinations of one run of a `SELECT`: `Limits::count` has the rules.
+    pub(super) fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
+        match &mut self.limits {
+            Some(limits) => limits.count(combinations),
+            None => Ok(()),
+        }
+    }
+
+    /// The error for a result of `rows` rows that is above the limit of the database.
+    pub(super) fn result_rows(&self, rows: usize) -> Result<(), Error> {
+        match &self.limits {
+            Some(limits) => limits.result_rows(rows),
+            None => Ok(()),
         }
     }
 
@@ -113,6 +141,18 @@ impl<'t, 'a> Compute<'t, 'a> {
                     self.deferred.computed(Err(error))
                 }
             },
+            // A column of the query around this subquery, with the rules of a column.
+            Start::Outer { index, .. } => match self.outer.get(*index) {
+                Some(Cell::Null) => None,
+                Some(Cell::Int(integer)) => Some(Num::Int(*integer)),
+                Some(Cell::Real(real)) => Some(Num::Real(*real)),
+                Some(Cell::Text(_)) => self.deferred.text(),
+                None => {
+                    let error = Error(format!("the outer row has no column {index}"));
+                    self.deferred.stays(Err(error))
+                }
+            },
+            Start::Subquery { index, exists, .. } => self.subquery(*index, *exists),
             Start::Plus(operand) => self.value(*operand),
             // A real value stays real.
             // Measurements: `docs/sqlite-measurements.md`, section `Parser::unary`.
@@ -143,7 +183,13 @@ impl<'t, 'a> Compute<'t, 'a> {
                     return value;
                 }
                 let args: Vec<_> = args.iter().map(|arg| self.value(*arg)).collect();
-                self.deferred.computed(call(name, *function, &args))
+                let result = call(name, *function, &args);
+                // The overflow of `abs` is an error in SQLite too, so no `IN` removes it.
+                if *function == Function::Abs {
+                    self.deferred.stays(result)
+                } else {
+                    self.deferred.computed(result)
+                }
             }
             // `Num::integer` has the rule for a cast of a real number to INTEGER.
             Start::Cast { operand, to_real } => self.value(*operand).map(|value| {
@@ -219,6 +265,7 @@ impl<'t, 'a> Compute<'t, 'a> {
                 truth_value(and(above_low.map(Num::truth), below_high.map(Num::truth)))
             }
             After::In { list } => self.in_list(left, list),
+            After::InSelect { index, .. } => self.in_select(left, *index, start),
             // An empty list does not need its left operand, so the errors of it are removed.
             After::EmptyIn { not } => {
                 self.deferred.forget(start);
@@ -265,6 +312,9 @@ impl<'t, 'a> Compute<'t, 'a> {
     }
 }
 
+#[cfg(test)]
+mod tests;
+
 /// The three-valued `AND` of two truth values. `None` is NULL.
 fn and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
     match (left, right) {
@@ -275,13 +325,27 @@ fn and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
 }
 
 /// A truth value as the integer 1 or 0, or NULL.
-fn truth_value(truth: Option<bool>) -> Option<Num> {
+pub(super) fn truth_value(truth: Option<bool>) -> Option<Num> {
     truth.map(|truth| Num::Int(i64::from(truth)))
 }
 
 /// `NOT NULL` is NULL, `NOT 0` is 1, and `NOT` of each other value is 0.
 fn not(value: Option<Num>) -> Option<Num> {
     value.map(|value| Num::Int(i64::from(!value.truth())))
+}
+
+/// The value of `abs ( arg )`, the function of https://www.sqlite.org/lang_corefunc.html#abs:
+/// the absolute value of an integer as an integer and of a real number as a real number, and
+/// NULL for NULL. The integer -9223372036854775808 is the error `integer overflow`, as in
+/// SQLite. The negative zero stays the negative zero, as in SQLite.
+/// Measurements: `docs/sqlite-measurements.md`, section `abs`.
+fn abs(arg: Option<Num>) -> Result<Option<Num>, Error> {
+    Ok(match arg {
+        None => None,
+        Some(Num::Int(integer)) => Some(Num::Int(integer.checked_abs().ok_or_else(overflow)?)),
+        Some(Num::Real(real)) if real < 0.0 => Some(Num::Real(-real)),
+        Some(Num::Real(real)) => Some(Num::Real(real)),
+    })
 }
 
 /// The value of a function call. `name` is the name as written.
@@ -299,6 +363,7 @@ fn call(name: &str, function: Function, args: &[Option<Num>]) -> Result<Option<N
             (Some(x), Some(y)) if equal(*x, *y) => None,
             _ => *a,
         },
+        (Function::Abs, [arg]) => abs(*arg)?,
         // The number of values that are not NULL.
         (Function::Count, [arg]) => Some(Num::Int(i64::from(arg.is_some()))),
         // The minimum, the maximum and the sum of one value are that value.

@@ -1,5 +1,5 @@
-//! Parses expressions, and runs statements and `SELECT` without `FROM`.
-//! The modules `tables`, `index` and `remove` have the statements that read or change a table.
+//! Parses expressions, runs statements, and reads a `SELECT` without `FROM`.
+//! The modules `tables`, `index`, `remove` and `subquery` have the rest of the statements.
 //!
 //! The parser reads the tokens of a statement one time and gives a tree: the module `tree`.
 //! It computes no value. The module `rules` checks a tree, and `compute` computes its value.
@@ -20,6 +20,7 @@ mod keywords;
 mod order;
 mod remove;
 mod rules;
+mod subquery;
 mod tables;
 #[cfg(test)]
 mod testing;
@@ -71,6 +72,21 @@ struct Parser<'a> {
     /// The tables of the `FROM`. It is empty when the statement has no `FROM`, and a name
     /// is then no column.
     sources: Vec<tables::Source<'a>>,
+    /// The tables of the database, for the `FROM` of a subquery. `None` in a statement
+    /// where a subquery is an error: each statement that is not a `SELECT`.
+    database: Option<&'a [Table]>,
+    /// The subqueries of the expressions, in the order of the tokens.
+    subqueries: Vec<subquery::Subquery<'a>>,
+    /// In a subquery that can name a column of the query around it: the tables of the
+    /// `FROM` of that query. `outer_used` has the columns of them that this query names.
+    outer: Vec<tables::Source<'a>>,
+    outer_used: Vec<usize>,
+    /// The height of the highest expression that `checked` read, and the highest sum of
+    /// such a height and `inside`. The module `subquery` has the rule of SQLite for them.
+    height: usize,
+    load: usize,
+    /// The highest `load` of the subqueries of the expression that `checked` reads now.
+    inside: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -81,6 +97,13 @@ impl<'a> Parser<'a> {
             depth: 0,
             tree: Tree::default(),
             sources: Vec::new(),
+            database: None,
+            subqueries: Vec::new(),
+            outer: Vec::new(),
+            outer_used: Vec::new(),
+            height: 0,
+            load: 0,
+            inside: 0,
         }
     }
 
@@ -142,8 +165,10 @@ impl<'a> Parser<'a> {
     /// The error is the first one of the expression in the order of the tokens.
     /// `no_aggregates` is true when an aggregate function is an error: `rules::check` has it.
     fn checked(&mut self, no_aggregates: bool) -> Result<Id, Error> {
+        self.inside = 0;
         let id = self.expr();
-        rules::check(&self.tree, id, no_aggregates)?;
+        let height = rules::check(&self.tree, id, no_aggregates)?;
+        self.measured(height)?;
         Ok(id)
     }
 
@@ -178,7 +203,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `comparison {(= | == | <> | !=) comparison | IS [NOT] NULL
-    /// | [NOT] BETWEEN equality AND comparison | [NOT] IN ( [expr {, expr}] )}`
+    /// | [NOT] BETWEEN equality AND comparison | [NOT] IN ( [expr {, expr}] | select )}`
     /// `IS`, `BETWEEN` and `IN` are in the row of `=`, and the row groups from left to right.
     /// `IS NULL` and `IS NOT NULL` give 1 or 0, and never NULL. Each other right side of `IS`
     /// is an error here, also a `NULL` with an operator of a higher row after it.
@@ -289,7 +314,7 @@ impl<'a> Parser<'a> {
 
     /// The rest of `x [NOT] IN ( [expr {, expr}] )`. The parser is after `IN`.
     /// The result is the matrix of section 8 of https://www.sqlite.org/lang_expr.html.
-    /// Only a list in parentheses is supported.
+    /// A list in parentheses and a subquery are supported: `Parser::in_select` has the subquery.
     /// An empty list does not need its left operand, and an element that is equal decides:
     /// `Compute::in_list` removes the errors of arithmetic that the result does not need.
     /// Measurements and the heights: `docs/sqlite-measurements.md`, section `Parser::in_list`.
@@ -299,6 +324,9 @@ impl<'a> Parser<'a> {
             return self.stop(vec![x], Error(error.to_string()));
         }
         self.pos += 1;
+        if self.at("SELECT") {
+            return self.in_select(x, not);
+        }
         if self.peek() == Some(Token::RightParen) {
             self.pos += 1;
             return self.after(x, After::EmptyIn { not });
@@ -316,7 +344,15 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos += 1;
-        let inside = self.after(x, After::In { list });
+        // SQLite reads a list of one subquery as that subquery: `x IN ( ( <select> ) )`.
+        let one = match list[..] {
+            [only] => self.in_one_subquery(x, only),
+            _ => None,
+        };
+        let inside = match one {
+            Some(inside) => inside,
+            None => self.after(x, After::In { list }),
+        };
         if not {
             self.after(inside, After::Not)
         } else {
@@ -377,8 +413,8 @@ impl<'a> Parser<'a> {
     }
 
     /// A function call. The parser is at the name, and the next token is `(`.
-    /// `COALESCE ( expr , expr {, expr} )` and `NULLIF ( expr , expr )` are from
-    /// https://www.sqlite.org/lang_corefunc.html.
+    /// `COALESCE ( expr , expr {, expr} )`, `NULLIF ( expr , expr )` and
+    /// `ABS ( [ALL | DISTINCT] expr )` are from https://www.sqlite.org/lang_corefunc.html.
     /// `COUNT ( * )` and `(COUNT | MIN | MAX | SUM | AVG) ( [ALL | DISTINCT] expr )` are from
     /// https://www.sqlite.org/lang_aggfunc.html. Without FROM, each aggregate sees one value.
     /// With FROM, the module `aggregate` computes them over the row combinations.
@@ -400,6 +436,21 @@ impl<'a> Parser<'a> {
             // Without FROM, one value has no duplicates, so DISTINCT changes nothing there.
             if !self.keyword("ALL") {
                 distinct = self.keyword("DISTINCT");
+            }
+        } else if function == Function::Abs {
+            // `abs()` is a call with no argument, and `rules` has its error.
+            if self.peek() == Some(Token::RightParen) {
+                self.pos += 1;
+                return self.start(Start::Call {
+                    name,
+                    function,
+                    args: Vec::new(),
+                    distinct,
+                });
+            }
+            // SQLite reads `ALL` and `DISTINCT` in front of the argument, with no effect.
+            if !self.keyword("ALL") {
+                self.keyword("DISTINCT");
             }
         }
         // `rules` has the errors for the number of arguments, and for an aggregate function
@@ -506,7 +557,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `+ unary`, `- unary`, `NOT equality`, an integer literal, a real literal, `NULL`,
-    /// `( expr )`, a `CASE`, a `CAST` or a function call.
+    /// `( expr )`, a `CASE`, a `CAST`, a function call, `( select )` or `EXISTS ( select )`.
     /// Each recursion of the parser goes through this function.
     /// A string literal is an error here: `text in an expression is not supported`.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::unary`.
@@ -563,6 +614,8 @@ impl<'a> Parser<'a> {
             }
             // This arm is before the function call, because `CASE (1) WHEN ...` is not a call.
             Some(Token::Word(word)) if word.eq_ignore_ascii_case("CASE") => self.case(),
+            // `EXISTS ( <select> )` is not a call. The module `subquery` has it.
+            Some(Token::Word(word)) if word.eq_ignore_ascii_case("EXISTS") => self.exists(),
             Some(Token::Word(name)) if self.tokens.get(self.pos + 1) == Some(&Token::LeftParen) => {
                 if name.eq_ignore_ascii_case("CAST") {
                     self.cast()
@@ -570,8 +623,16 @@ impl<'a> Parser<'a> {
                     self.call(name)
                 }
             }
-            // A column of a table of the `FROM`. `column` in the module `tables` has the rules.
-            Some(Token::Word(name)) if !self.sources.is_empty() => self.column(name),
+            // A column of a table of the `FROM`, or of the `FROM` of the query around a
+            // subquery. `column` in the module `tables` has the rules.
+            Some(Token::Word(name)) if !self.sources.is_empty() || !self.outer.is_empty() => {
+                self.column(name)
+            }
+            // A subquery as an operand: `( <select> )`. The module `subquery` has it.
+            Some(Token::LeftParen) if self.word_at(1, "SELECT") => {
+                self.pos += 1;
+                self.operand_select()
+            }
             // Parentheses are not in the tree: they add no height, and `(0)` is still the
             // literal 0.
             Some(Token::LeftParen) => {
@@ -723,7 +784,7 @@ pub fn execute_script(
 /// Runs the tokens of one statement and returns its result rows.
 /// Only a `SELECT` gives rows. The first word says which statement it is.
 /// A `SELECT` with the keyword `FROM` outside of parentheses is a `SELECT` with `FROM`.
-/// No expression of this engine has that keyword, and there is no subquery.
+/// No expression of this engine has that keyword outside of the parentheses of a subquery.
 fn run(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
@@ -760,16 +821,9 @@ fn run(
             remove::delete(tables, tokens)?;
             Ok(Vec::new())
         }
-        _ => match tables::from_at(&tokens) {
-            Some(from_at) => tables::select_from(tables, limits, tokens, from_at),
-            None => {
-                let row = select_row(tokens)?;
-                // A `SELECT` without `FROM` reads no table, so it adds nothing to the count
-                // of row combinations. Its result has one row.
-                limits.result_rows(1)?;
-                Ok(vec![row])
-            }
-        },
+        // A `SELECT` without `FROM` reads no table, so it adds nothing to the count of row
+        // combinations. Its result has one row.
+        _ => tables::select_from(tables, limits, tokens),
     }
 }
 
@@ -784,79 +838,62 @@ fn query<'a>(
     tokens: Vec<Token<'a>>,
     columns: &dyn Fn(usize) -> Result<(), Error>,
 ) -> Result<Vec<Vec<Cell>>, Error> {
-    match tables::from_at(&tokens) {
-        Some(from_at) => tables::select_cells(tables, limits, tokens, from_at, columns),
-        None => {
-            let row = select_row_of(tokens, columns)?;
-            limits.result_rows(1)?;
-            Ok(vec![row.into_iter().map(Cell::from_value).collect()])
-        }
-    }
+    tables::select_cells(tables, limits, tokens, columns)
 }
 
-/// Runs a `SELECT` without `FROM`.
+/// Runs a `SELECT` without `FROM` on a database with no table, and gives its one row.
 #[cfg(test)]
 pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
-    select_row(lex(sql)?)
+    let rows = tables::select_from(&[], &mut Limits::default(), lex(sql)?)?;
+    let none = || Error("the SELECT gave no row".to_string());
+    rows.into_iter().next().ok_or_else(none)
 }
 
-/// Runs `SELECT [ALL | DISTINCT] <item> {, <item>} [ORDER BY <terms>]` and returns its one
-/// row. An item is `<expr> [[AS] <alias>]`, and the module `order` has the terms.
-/// Returns an error for each other statement.
-fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
-    select_row_of(tokens, &|_| Ok(()))
-}
-
-/// The work of `select_row`. `columns` gets the number of items after the statement is
-/// parsed to its end, and before a value is computed.
-fn select_row_of(
-    tokens: Vec<Token<'_>>,
-    columns: &dyn Fn(usize) -> Result<(), Error>,
-) -> Result<Vec<Value>, Error> {
-    let mut parser = Parser::new(tokens);
-    if !parser.keyword("SELECT") {
-        return Err(parser.unexpected());
-    }
-    // One row has no duplicates, so DISTINCT changes nothing.
-    if !parser.keyword("ALL") {
-        parser.keyword("DISTINCT");
-    }
-    let mut items = Vec::new();
-    loop {
-        items.push(parser.checked(false)?);
-        // The source of the limit is at `MAX_COLUMNS`.
-        if items.len() > MAX_COLUMNS {
-            return Err(Error("too many columns in result set".to_string()));
+impl<'a> Parser<'a> {
+    /// Reads the items of `SELECT [ALL | DISTINCT] <item> {, <item>} [ORDER BY <terms>]`,
+    /// a `SELECT` without `FROM`, to the end of the statement. An item is
+    /// `<expr> [[AS] <alias>]`, and the module `order` has the terms.
+    /// `columns` gets the number of items after the statement is parsed to its end.
+    /// Returns an error for each other statement.
+    fn items_without_from(
+        &mut self,
+        columns: &dyn Fn(usize) -> Result<(), Error>,
+    ) -> Result<Vec<Id>, Error> {
+        if !self.keyword("SELECT") {
+            return Err(self.unexpected());
         }
-        // The alias has no effect on the result.
-        let has_as = parser.keyword("AS");
-        match parser.peek() {
-            Some(Token::Word(word)) if !is_keyword(word) => {
-                parser.pos += 1;
+        // One row has no duplicates, so DISTINCT changes nothing.
+        if !self.keyword("ALL") {
+            self.keyword("DISTINCT");
+        }
+        let mut items = Vec::new();
+        loop {
+            items.push(self.checked(false)?);
+            // The source of the limit is at `MAX_COLUMNS`.
+            if items.len() > MAX_COLUMNS {
+                return Err(Error("too many columns in result set".to_string()));
             }
-            _ if has_as => return Err(parser.unexpected()),
-            _ => {}
+            // The alias has no effect on the result.
+            let has_as = self.keyword("AS");
+            match self.peek() {
+                Some(Token::Word(word)) if !is_keyword(word) => {
+                    self.pos += 1;
+                }
+                _ if has_as => return Err(self.unexpected()),
+                _ => {}
+            }
+            if self.peek() != Some(Token::Comma) {
+                break;
+            }
+            self.pos += 1;
         }
-        if parser.peek() != Some(Token::Comma) {
-            break;
+        // The result has one row, so an `ORDER BY` changes no result. Its terms are checked.
+        let order = self.order_by()?;
+        if self.pos < self.tokens.len() {
+            return Err(self.unexpected());
         }
-        parser.pos += 1;
+        columns(items.len())?;
+        order::terms(&order, items.len())?;
+        Ok(items)
     }
-    // The result has one row, so an `ORDER BY` changes no result. Its terms are checked.
-    let order = parser.order_by()?;
-    if parser.pos < parser.tokens.len() {
-        return Err(parser.unexpected());
-    }
-    columns(items.len())?;
-    order::terms(&order, items.len())?;
-    let mut compute = Compute::new(&parser.tree);
-    let row = items
-        .iter()
-        .map(|item| compute.value(*item).map_or(Value::Null, Num::value))
-        .collect();
-    // A result needed a value that the engine did not compute.
-    if let Some(error) = compute.deferred.first() {
-        return Err(error);
-    }
-    Ok(row)
 }

@@ -2,7 +2,7 @@
 //!
 //! The functions are those of https://www.sqlite.org/lang_aggfunc.html: `COUNT(*)`, `COUNT`,
 //! `SUM`, `MIN`, `MAX` and `AVG`, each with `ALL` or `DISTINCT`. The result is one row.
-//! Each aggregate function has one `Accumulator`. `select_cells` gives it each row combination
+//! Each aggregate function has one `Accumulator`. `Plan::run` gives it each row combination
 //! that the `WHERE` keeps, one time, and it keeps no row combination.
 //! A column outside an aggregate function is an error here. SQLite gives a value of one row.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod aggregate`.
@@ -38,6 +38,8 @@ pub(super) fn find(tree: &Tree<'_>, id: Id) -> Found {
                 found.aggregates.push(id);
             }
             Expr::Start(Start::Column { index, .. }) => found.columns.push(*index),
+            // A subquery reads the columns of this query that it names.
+            Expr::Start(Start::Subquery { outer, .. }) => found.columns.extend(outer),
             _ => {
                 // `todo` gives its last entry first, so the parts go in from the right.
                 let from = todo.len();
@@ -246,7 +248,7 @@ impl Aggregates {
                             aggregate.best = Some(value);
                         }
                     }
-                    Function::Count | Function::Coalesce | Function::Nullif => {}
+                    Function::Count | Function::Coalesce | Function::Nullif | Function::Abs => {}
                 }
             }
             aggregate.count = aggregate.count.checked_add(1).ok_or_else(overflow)?;
@@ -265,7 +267,7 @@ impl Aggregates {
                 Function::Sum => aggregate.sum.total()?,
                 Function::Avg => finite(aggregate.sum.as_real() / aggregate.count as f64)?,
                 Function::Min | Function::Max => aggregate.best,
-                Function::Coalesce | Function::Nullif => {
+                Function::Coalesce | Function::Nullif | Function::Abs => {
                     return Err(Error("not an aggregate function".to_string()));
                 }
             };

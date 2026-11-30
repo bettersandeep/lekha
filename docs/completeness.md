@@ -60,6 +60,49 @@ The 751 records with a wrong number of rows are all in two files where the `INSE
 - The harness is `tests/slt.rs` with one change for this measure: a limit of 2,000,000,000 row combinations for one file, so that a join of many tables is an error and not a run with no end.
 - The run was in a container with no network.
 
+## How to repeat it
+
+1. Take the 31 files below from the source above, and put them under `tests/slt/` in a copy of this repo.
+2. Add one line for each file to `tests/slt/baseline.txt` in that copy, with the count 0.
+3. In `tests/slt.rs` of that copy, add this line after the line `let mut db = Database::new();` of the function that runs each file: `db.set_row_combination_limit(2_000_000_000);`
+4. Run `SLT_FAILURES=100000000 cargo test --release --locked --test slt -- --nocapture`. The test fails, because the baseline has the count 0. Its output has one line `slt: <file> <passed>/<applicable>` for each file, and each record that fails with what the engine gave.
+
+The repo does not have these files or that line: the copy is only for this measure.
+
+The 31 files, as paths below `test/` of the source:
+
+- `evidence/slt_lang_dropindex.test`
+- `evidence/slt_lang_droptrigger.test`
+- `evidence/slt_lang_droptable.test`
+- `evidence/slt_lang_dropview.test`
+- `evidence/slt_lang_replace.test`
+- `evidence/slt_lang_reindex.test`
+- `evidence/slt_lang_createview.test`
+- `evidence/in2.test`
+- `evidence/slt_lang_update.test`
+- `evidence/slt_lang_createtrigger.test`
+- `evidence/slt_lang_aggfunc.test`
+- `evidence/in1.test`
+- `index/between/1000/slt_good_0.test`
+- `index/commute/10/slt_good_10.test`
+- `index/delete/1/slt_good_0.test`
+- `index/in/10/slt_good_5.test`
+- `index/orderby/10/slt_good_4.test`
+- `index/orderby_nosort/10/slt_good_14.test`
+- `index/random/1000/slt_good_4.test`
+- `index/view/10000/slt_good_0.test`
+- `random/aggregates/slt_good_0.test`
+- `random/aggregates/slt_good_1.test`
+- `random/expr/slt_good_5.test`
+- `random/groupby/slt_good_0.test`
+- `random/groupby/slt_good_1.test`
+- `random/select/slt_good_5.test`
+- `select2.test`
+- `select1.test`
+- `select5.test`
+- `select3.test`
+- `select4.test`
+
 ## Limits of this measure
 
 - It is a sample of 31 of 622 files.

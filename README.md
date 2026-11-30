@@ -216,10 +216,11 @@ The sha256 of the file is `90af1bebe0f8320c0221907bd7bcf1942c5bdf9ba9cf95642fe85
 Each of its queries reads from a table, and 1,297 of them read from two or more tables.
 The sha256 of the file is `ac3221c9a510007545b561ce2fe625b982c43df4d9d305d2e1d8d2f0048834c3`.
 `tests/slt/random/aggregates/slt_good_0.test` is the file `test/random/aggregates/slt_good_0.test` from the same repository at the same commit.
-Each of its queries has an aggregate function, and 2,433 of them fail today because the engine computes no aggregate over the rows of a table.
+Many of its queries have an aggregate function over the rows of a table.
+2,433 of its records fail today, and 2,398 of them fail because the engine computes no aggregate over the rows of a table.
 The sha256 of the file is `892136396d7de8e769775cacfef3c93a57f0bc961f0d7433ff5f1ba9050470f2`.
 `tests/slt/random/groupby/slt_good_0.test` is the file `test/random/groupby/slt_good_0.test` from the same repository at the same commit.
-Each of its queries has a `GROUP BY`, which the engine does not have.
+10,000 of its records fail today, each one because the engine has no `GROUP BY`.
 The sha256 of the file is `e7ee14a796828b90c09aa79d8b258950b38af6936679d69a29fbd8ea8d9dd876`.
 The licence of the files is in `tests/slt/COPYRIGHT.md`.
 The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.

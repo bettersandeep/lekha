@@ -658,6 +658,60 @@ fn limit_between_rows_with_equal_sort_keys_keeps_the_order_of_the_rows() {
     ]);
 }
 
+// Ticket #205, the review of its pull request. A `GROUP BY` with a term that is an `INTEGER
+// PRIMARY KEY`: SQLite reads the table in the order of the key and makes no sort, so the
+// groups come in that order, also with a `DESC` in the `ORDER BY`. Section
+// `Grouping::directions`.
+#[test]
+fn limit_on_groups_of_a_primary_key_reads_the_groups_in_the_order_of_the_key() {
+    on_tables_205(&[
+        (
+            "SELECT id, count(*) FROM p GROUP BY id ORDER BY count(*) DESC LIMIT 1",
+            "1,1",
+        ),
+        (
+            "SELECT id, count(*) FROM q GROUP BY id ORDER BY count(*) DESC LIMIT 2 OFFSET 1",
+            "0,1 | 2,1",
+        ),
+        (
+            "SELECT v, id FROM q GROUP BY v, id LIMIT 3",
+            "NULL,-3 | 3,0 | 2,2",
+        ),
+        (
+            "SELECT id, v FROM q GROUP BY id, v ORDER BY count(*) DESC, max(v) DESC LIMIT 3",
+            "0,3 | 2,2 | 7,2",
+        ),
+        (
+            "SELECT id FROM q WHERE v > 0 GROUP BY id ORDER BY sum(v) DESC LIMIT 2",
+            "0 | 2",
+        ),
+        (
+            "SELECT q.id, count(*) FROM g, q GROUP BY q.id ORDER BY count(*) DESC LIMIT 2",
+            "-3,8 | 0,8",
+        ),
+        (
+            "SELECT v, id FROM q GROUP BY v, id ORDER BY count(*), max(v) DESC LIMIT 2",
+            "3,0 | 2,2",
+        ),
+        // An expression of the key is no key: the rule of the `DESC`.
+        (
+            "SELECT id + 0, count(*) FROM q GROUP BY id + 0 ORDER BY count(*) DESC LIMIT 2",
+            "9,1 | 7,1",
+        ),
+        // A key next to another term of a second table, with a `DESC`: not measured, so a
+        // cut that is not sure is the error. SQLite gives `(1, 9, 2)`.
+        (
+            "SELECT g.a, q.id, count(*) FROM g, q GROUP BY g.a, q.id ORDER BY count(*) DESC, \
+             max(g.c) DESC LIMIT 1",
+            UNSURE,
+        ),
+        (
+            "SELECT g.a, q.id, count(*) FROM g, q GROUP BY g.a, q.id LIMIT 2",
+            "NULL,-3,2 | NULL,0,2",
+        ),
+    ]);
+}
+
 // Ticket #205. Two tables or more with no `ORDER BY` and no `WHERE`: the first table of the
 // `FROM` is the outer loop. With a `WHERE`, SQLite picks the order of the loops, so the
 // error stays: it gives `(5, 0)`, `(1, 0)`, `(7, 0)`, then `(3, -3)`, `(5, -3)`, `(6, -3)`.

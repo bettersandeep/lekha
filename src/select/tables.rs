@@ -9,6 +9,7 @@
 //! for each expression. A `SELECT` with `FROM` computes the trees of its items and of its
 //! `WHERE` for each row combination, with the module `compute`.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -931,6 +932,10 @@ pub(super) struct Plan<'a> {
     distinct: bool,
     /// The number of result columns.
     width: usize,
+    /// The rows of each table of `picked` in the order of its `INTEGER PRIMARY KEY`, of
+    /// `key_order`. The first run with a `LIMIT` makes it, and each other run of a subquery
+    /// reads it: the tables do not change while the statement runs.
+    keyed: OnceCell<Vec<Option<Vec<usize>>>>,
 }
 
 impl<'a> Plan<'a> {
@@ -960,6 +965,7 @@ impl<'a> Plan<'a> {
                 limit,
                 distinct: false,
                 width,
+                keyed: OnceCell::new(),
             });
         };
         let end = parser.tokens.len();
@@ -1032,7 +1038,22 @@ impl<'a> Plan<'a> {
             limit,
             distinct,
             width,
+            keyed: OnceCell::new(),
         })
+    }
+
+    /// The rows of each table of `picked` in the order of its `INTEGER PRIMARY KEY`, as
+    /// `key_order` gives them. A correlated subquery runs its plan once for each row of the
+    /// query around it, and the sort is made in the first run only.
+    fn key_orders(&self, picked: &[&Table]) -> Result<&[Option<Vec<usize>>], Error> {
+        if let Some(orders) = self.keyed.get() {
+            return Ok(orders);
+        }
+        let mut orders = Vec::with_capacity(picked.len());
+        for table in picked {
+            orders.push(key_order(table)?);
+        }
+        Ok(self.keyed.get_or_init(|| orders))
     }
 
     /// The one row of a `SELECT` without `FROM`, when its `HAVING` and its `LIMIT` keep it.
@@ -1125,21 +1146,26 @@ impl<'a> Plan<'a> {
         }
         // With a `LIMIT`, the engine reads a table with an `INTEGER PRIMARY KEY` in the order
         // of the key, as SQLite does: `keyed` has the rows of each such table in that order.
-        let mut keyed: Vec<Option<Vec<usize>>> = Vec::new();
-        if cut.is_some() {
-            for table in picked {
-                keyed.push(key_order(table)?);
-            }
-        }
+        let keyed: &[Option<Vec<usize>>] = match cut {
+            Some(_) => self.key_orders(picked)?,
+            None => &[],
+        };
         // `known`: the engine and SQLite read the row combinations in the same order.
         // `inserted` is the rule of before ticket #205, for a `SELECT` with no `LIMIT`.
         let known = same_order(picked, self.filter.is_some(), cut.is_some());
         let inserted = insert_order(picked);
         let by = self.grouping.as_ref().is_some_and(Grouping::by);
-        // The order of the groups of SQLite, for a `LIMIT` on them.
+        // The order of the groups of SQLite, for a `LIMIT` on them. `keys` are the columns of
+        // the row that are an `INTEGER PRIMARY KEY`.
         let directions = match &self.grouping {
             Some(grouping) if by && known && cut.is_some() => {
-                grouping.directions(tree, &self.order)
+                let mut keys = Vec::new();
+                let mut start = 0;
+                for table in picked {
+                    keys.extend(table.primary_key.map(|column| start + column));
+                    start += table.columns.len();
+                }
+                grouping.directions(tree, &self.order, &keys, picked.len())
             }
             _ => None,
         };
@@ -1259,7 +1285,7 @@ impl<'a> Plan<'a> {
                 hidden,
                 &mut rows,
                 presence,
-                directions.as_deref(),
+                directions.as_ref(),
             )?;
         }
         // The sort is after `DISTINCT`, `GROUP BY` and `HAVING`, and the `LIMIT` is after it.
@@ -1314,7 +1340,8 @@ fn same_order(picked: &[&Table], filtered: bool, key_order: bool) -> bool {
 
 /// The rows of a table with an `INTEGER PRIMARY KEY` in the order of the key, as indexes of
 /// `Table::rows`, and `None` for a table with no such key. SQLite 3.46.1 reads such a table
-/// in that order. Measurements: `docs/sqlite-measurements.md`, section `same_order`.
+/// in that order. `Plan::key_orders` calls it one time for a plan.
+/// Measurements: `docs/sqlite-measurements.md`, section `same_order`.
 fn key_order(table: &Table) -> Result<Option<Vec<usize>>, Error> {
     let Some(column) = table.primary_key else {
         return Ok(None);

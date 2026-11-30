@@ -2184,6 +2184,33 @@ a group on a table with a primary key stays the error, and SQLite gives a value.
 with two tables of ticket #154 above gives the rows of SQLite now, in the order of the
 engine: `1`, `2.0`, `NULL`.
 
+The review of the pull request of ticket #205 found that the error is there also when no
+expression shows the value of the key. Measured with `yt sqlite` on 30 Nov 2026, file
+`.yt/f5.sql`, start 17:48:36 UTC, before the code, on `e` and `e2` above:
+- `SELECT max(f) FROM e GROUP BY Z` gives `1, 1, 1, 1`, `SELECT count(*), max(f) FROM e GROUP
+  BY Z` gives `(2, 1)`, `(2, 1)`, `(4, 1)`, `(4, 1)`, and `SELECT min(f), sum(k) FROM e GROUP BY
+  Z0` gives `(0, 2)`, `(0, 4)`, `(0, 12)`, `(0, 16)`.
+- `SELECT max(f) FROM e GROUP BY Z HAVING count(*) > 2` gives `1, 1`, `SELECT max(f), count(*)
+  FROM e GROUP BY Z ORDER BY count(*) DESC` gives `(1, 4)`, `(1, 4)`, `(1, 2)`, `(1, 2)`, and
+  with `LIMIT 2 OFFSET 1` and no `ORDER BY` it gives `(1, 2)`, `(1, 4)`.
+- `SELECT max(Z) FROM e GROUP BY Z` gives `1, 2.0, 3.0, 4`: the function reads the rows, and
+  its value is the rule of the section `mod aggregate`.
+- `SELECT max(f) FROM e GROUP BY Z ORDER BY Z` gives `1, 1, 1, 1`, and `SELECT Z AS z, max(f)
+  FROM e GROUP BY z` gives `(1, 1)`, `(2, 1)`, `(3, 1)`, `(4, 1)`.
+- `SELECT count(*), sum(f) FROM e2 GROUP BY Z` gives `(2, 1)` three times, `SELECT max(id) FROM
+  e2 GROUP BY Z` gives `9, 7, 8`, and `SELECT Z AS z FROM e2 GROUP BY z` gives `1.0, 2, 3.0`.
+So the value of a key is in a result only through an item, the `HAVING` or an `ORDER BY` term
+that reads the term outside an aggregate function. Here: `Grouping::resolve` sets
+`reads_terms`, and `Groups::add` gives the error of this section only when it is true. The
+statements with `ORDER BY Z`, with `Z AS z, max(f)` and with `Z AS z FROM e2` read the key
+and stay the error. The test
+`group_key_of_an_integer_and_a_real_number_that_no_expression_reads_gives_rows` holds them.
+The code is in the commit of the branch `limit-part-2-the-205` whose parent is commit
+43acde8: its hash is made when the runner commits it, after this text.
+
+The measurements of ticket #205 before this paragraph have the date and no time: the files of
+that run were not kept, and the code of their rules is commit 43acde8.
+
 The engine keeps one entry for each group, with one row combination: the test
 `groups_are_made_in_one_pass` makes 10 groups of 100,000 row combinations.
 
@@ -2310,6 +2337,11 @@ primary key, an index and two tables the error stays, as for two rows with the m
   outside the MIN or MAX, with two rows that have the minimum or the maximum, is not
   supported". The engine does not give the row of SQLite there: the rule is from the
   statements of this section and not from generated tables.
+  The review of the pull request found that the first code of `Bare::step` for a value that
+  the function saw before came before the measurement that showed the rule. The code of
+  commit 43acde8 has the rule of these measurements. Measured again with `yt sqlite` on
+  30 Nov 2026, file `.yt/f4.sql`, start 17:48:52 UTC: `d`, `d2`, `d3` and `d5` give the rows
+  above, each one.
 
 Each other bare column stays an error here, and SQLite gives a value of a row that its
 document does not name:
@@ -3134,6 +3166,32 @@ Here: with a `LIMIT`, `Plan::run` reads such a table in the order of `key_order`
 `LIMIT` it reads it in the order of the inserts, as before the ticket, and the rule of the
 section `first` for a subquery with no `LIMIT` did not change.
 
+The second review of the pull request found that a correlated subquery runs its plan once for
+each row of the query around it, and that `Plan::run` sorted each table with a key again in
+each run. Measured with `yt sqlite` on SQLite 3.46.1, file `.yt/cs.sql`, its first line
+`strftime` at 2026-11-30 18:15:56 UTC, before the code, on
+`p(id INTEGER PRIMARY KEY, v INTEGER)` with the inserts `(3, 9)`, `(1, 7)`, `(2, 8)`,
+`(-4, 5)`:
+- `SELECT (SELECT i.v + o.v FROM p AS i LIMIT 1) FROM p AS o` gives `10, 12, 13, 14`.
+- `SELECT (SELECT i.id FROM p AS i WHERE i.id > o.id LIMIT 1 OFFSET 1) FROM p AS o` gives
+  `2, 3, NULL, NULL`.
+- `SELECT o.id, (SELECT i.v * 10 + o.v FROM p AS i LIMIT 1 OFFSET 2) FROM p AS o` gives
+  `(-4, 85)`, `(1, 87)`, `(2, 88)`, `(3, 89)`.
+- `SELECT o.id FROM p AS o WHERE EXISTS (SELECT 1 FROM p AS i WHERE i.id < o.id LIMIT 1
+  OFFSET 1)` gives `2, 3`.
+
+The outer query has no `LIMIT`, so the engine reads `o` in the order of the inserts, the rule
+above, and gives these rows in another order. File `.yt/cs2.sql`, its first line at
+2026-11-30 18:20:39 UTC, has the four statements with `ORDER BY o.id` at the end of the outer
+query, and SQLite gives the same rows in the same order.
+
+Each run of the subquery reads the inner table in the order of the key, the rule above. The
+tables do not change while a statement runs, so `Plan::key_orders` makes the order of the key
+in the first run with a `LIMIT` and keeps it in the plan, and each other run reads it. The
+test `plan_makes_the_order_of_the_key_one_time_for_each_run_of_a_subquery` holds the rows
+above and that the second call gives the same list. The code is in the commit of the branch
+`limit-part-2-the-205` whose parent is commit 43acde8.
+
 ### GROUP BY with no ORDER BY
 
 The rule: the groups come in the order of the terms, each term ascending with NULL first.
@@ -3440,6 +3498,74 @@ Here: `Grouping::directions` gives the rule. With a `DESC`, the same number of t
 term two times in one of the two lists, it gives `None`: one statement is not a rule. Then
 `Cut::apply` cuts only at a place that is sure, the rule of the section `mod limit`.
 The engine sorts the groups so only for a `SELECT` with a `LIMIT` and `same_order`.
+
+### A term that is an INTEGER PRIMARY KEY
+
+The review of the pull request of ticket #205 found that the rule above is not the rule of
+SQLite when a term of the `GROUP BY` is the `INTEGER PRIMARY KEY` of a table: on
+`p(id INTEGER PRIMARY KEY, v INTEGER)` with `(1, 7)`, `(2, 8)`, `(3, 9)`,
+`SELECT id, count(*) FROM p GROUP BY id ORDER BY count(*) DESC LIMIT 1` gives `(1, 1)` in
+SQLite, and the code of commit 43acde8 gave `(3, 1)`. `EXPLAIN QUERY PLAN` of it is
+`SCAN p` and `USE TEMP B-TREE FOR ORDER BY`, with no temporary B-tree for the `GROUP BY`:
+SQLite reads the table in the order of the key and makes no sort for the groups.
+
+Measured with `yt sqlite` on SQLite 3.46.1, on 30 Nov 2026, files `.yt/pk.sql` (start
+17:46:00 UTC), `.yt/pk2.sql` (17:46:22) and `.yt/pk3.sql` (17:46:59), each with
+`strftime('%Y-%m-%d %H:%M:%S', 'now')` as its first line, before the code of this section.
+`yt sqlite` has no loop, so a trigger `AFTER INSERT ON seed` makes each round: it empties
+`p(id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)` and `q(k INTEGER PRIMARY KEY, z INTEGER)`,
+fills them from the seed `s` with the formulas of the table `gp` of the section
+`same_order` (`q`: `k = (x * 5 + s) % 7`, `z = x % 2`, `x` from 1 to `1 + s % 4`), and adds
+one row for each shape to `r(s, shape, got, want, alt)`, with the text of `got`, `want` and
+`alt` of the section `same_order`, `LIMIT 1 + s % 5 OFFSET (s / 5) % 4`. `INSERT INTO seed`
+of the numbers 1 to 256 runs 256 rounds. `want` is the order of the key, and `alt` is the
+other order that the file tried.
+
+| Statement | Order of `want` | `alt` | rule | other | no row |
+|---|---|---|---|---|---|
+| `SELECT id, count(*) FROM p GROUP BY id ORDER BY count(*) DESC` | `id` | `id DESC` | 256 | 57 | 49 |
+| `SELECT id, v FROM p GROUP BY id ORDER BY v DESC` | `v DESC, id` | `v DESC, id DESC` | 256 | 80 | 49 |
+| `SELECT id, v FROM p GROUP BY id, v ORDER BY count(*) DESC, max(w) DESC` | `w DESC, id` | `w DESC, id DESC` | 256 | 114 | 49 |
+| `SELECT id, w FROM p WHERE w > 0 GROUP BY id ORDER BY sum(v) DESC` | `v DESC, id` | `v DESC, id DESC` | 256 | 119 | 90 |
+| `SELECT id, max(v) FROM p GROUP BY 1 HAVING count(*) > 0 ORDER BY count(*) DESC` | `id` | `id DESC` | 256 | 57 | 49 |
+| `SELECT v, id FROM p GROUP BY v, id ORDER BY count(*) DESC, max(w) DESC` | `w DESC, id` | `w DESC, v DESC, id DESC` | 256 | 149 | 49 |
+| `SELECT v, id FROM p GROUP BY v, id` | `id` | `v, id` | 256 | 74 | 49 |
+| `SELECT v, id FROM p GROUP BY v, id ORDER BY count(*), max(w)` | `w, id` | `w, v, id` | 256 | 141 | 49 |
+| `SELECT w, id FROM p WHERE v IS NOT NULL GROUP BY w, v, id ORDER BY count(*)` | `id` | `w, v, id` | 256 | 78 | 55 |
+| `SELECT q.k, count(*) FROM p, q GROUP BY q.k ORDER BY count(*) DESC` | `k` | `k DESC` | 256 | 113 | 89 |
+| `SELECT p.id, count(*) FROM q, p GROUP BY p.id ORDER BY count(*) DESC` | `id` | `id DESC` | 256 | 57 | 49 |
+| `SELECT q.z, p.id FROM p, q GROUP BY q.z, p.id` | `z, id` | `id, z` | 256 | 98 | 33 |
+| `SELECT p.v, q.k FROM p, q GROUP BY p.v, q.k` | `v, k` | `k, v` | 256 | 97 | 40 |
+
+With `want` as `w DESC, v DESC, id DESC`, the rule of the `DESC` above, the sixth shape was
+`want` on 149 tables and not on 107: the first file. So with one table, the groups come in
+the order of the key, ascending, whatever the `DESC` of the `ORDER BY` and wherever the key
+is in the terms. With two tables, a `GROUP BY` of one term that is a key comes in the order
+of that key, and with more terms the terms are ascending, the rule above.
+
+On `p` and the tables `q` and `g` of the section `same_order`, file `.yt/t3.sql` (17:49:18):
+- `SELECT id, count(*) FROM q GROUP BY id ORDER BY count(*) DESC LIMIT 2 OFFSET 1` gives
+  `(0, 1)`, `(2, 1)`, and `SELECT v, id FROM q GROUP BY v, id LIMIT 3` gives `(NULL, -3)`,
+  `(3, 0)`, `(2, 2)`. The code of commit 43acde8 gave `(NULL, -3)`, `(1, 5)`, `(1, 9)` for the
+  second one, the order of the terms: a wrong value with no `ORDER BY` too.
+- `SELECT id, v FROM q GROUP BY id, v ORDER BY count(*) DESC, max(v) DESC LIMIT 3` gives
+  `(0, 3)`, `(2, 2)`, `(7, 2)`, `SELECT id FROM q WHERE v > 0 GROUP BY id ORDER BY sum(v) DESC
+  LIMIT 2` gives `0, 2`, and `SELECT v, id FROM q GROUP BY v, id ORDER BY count(*), max(v) DESC
+  LIMIT 2` gives `(3, 0)`, `(2, 2)`.
+- `SELECT q.id, count(*) FROM g, q GROUP BY q.id ORDER BY count(*) DESC LIMIT 2` gives
+  `(-3, 8)`, `(0, 8)`.
+- An expression of the key is no key: `SELECT id + 0, count(*) FROM q GROUP BY id + 0 ORDER BY
+  count(*) DESC LIMIT 2` gives `(9, 1)`, `(7, 1)`, the rule of the `DESC`.
+- `SELECT g.a, q.id, count(*) FROM g, q GROUP BY g.a, q.id ORDER BY count(*) DESC, max(g.c)
+  DESC LIMIT 1` gives `(1, 9, 2)`. No generated table measured a key next to other terms of
+  two tables with a `DESC`.
+
+Here: `Grouping::key_order` finds the term, and `Grouping::directions` gives
+`GroupOrder::Key` for it: `Groups::rows` sorts the groups by that term, ascending. A key next
+to other terms of two or more tables with a `DESC` is `None`, the error of a cut that is not
+sure. The test `limit_on_groups_of_a_primary_key_reads_the_groups_in_the_order_of_the_key`
+holds the rows above. The code is in the commit of the branch `limit-part-2-the-205` whose
+parent is commit 43acde8.
 
 ## Top
 

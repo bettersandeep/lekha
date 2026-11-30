@@ -33,7 +33,8 @@ STATE = os.path.realpath(os.path.expanduser(os.environ.get("YANTRA_STATE") or ST
 # The Bash rule of the agent compares the text of the command with the full path of `yt`.
 # So the state path has only characters that a shell and a rule read as plain text.
 STATE_SAFE = re.compile(r"[\w@%+=:./-]+")
-AGENT_LIMIT_S = 45 * 60
+# One start of the agent. A ticket of about 2,000 changed lines needed 39 minutes for its first start (#114).
+AGENT_LIMIT_S = 75 * 60
 REVIEW_WAIT_S = 20 * 60
 # One budget for failed checks, findings of the local review and findings of the pull request review.
 FIX_ATTEMPTS = 2

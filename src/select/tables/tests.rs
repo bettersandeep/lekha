@@ -293,7 +293,7 @@ fn other_forms_of_from_are_errors() {
         "SELECT * FROM (t)",
         "SELECT * FROM t ORDER BY a",
         "SELECT * FROM t LIMIT 1",
-        "SELECT a FROM t GROUP BY a",
+        "SELECT a FROM t GROUP BY 1",
         "SELECT * FROM t UNION SELECT * FROM t",
         "SELECT * FROM t WHERE a IN (SELECT a FROM u)",
         "SELECT (SELECT a FROM u) FROM t",
@@ -545,26 +545,18 @@ fn distinct_removes_a_row_that_an_earlier_row_equals() {
 
 #[test]
 fn aggregate_function_with_from_is_an_error() {
-    // SQLite gives one row for each one up to the WHERE lines, and an error for those.
+    // Since ticket #108 an aggregate function in the items works: the tests of the module
+    // `aggregate` have it. SQLite gives one row for the first one here, and an error for
+    // the WHERE lines.
     errors(&[
-        "SELECT COUNT(*) FROM t",
-        "SELECT COUNT(a) FROM t",
-        "SELECT SUM(a) FROM t",
-        "SELECT MIN(a) FROM t",
-        "SELECT MAX(a) FROM t",
-        "SELECT AVG(a) FROM t",
-        "SELECT count(*) FROM emp",
-        "SELECT 1 + MAX(1) FROM t",
         "SELECT a, COALESCE(SUM(b), 0) FROM t",
-        "SELECT CASE WHEN 1 THEN 2 ELSE COUNT(*) END FROM t",
-        "SELECT COUNT(DISTINCT a) FROM t, u",
         "SELECT a FROM t WHERE COUNT(*) > 0",
         "SELECT a FROM t WHERE MAX(a) > 0",
         "SELECT a FROM t WHERE a IN (SUM(1))",
     ]);
     let mut tables = tables();
     assert_eq!(
-        run(&mut tables, "SELECT Max(a) FROM t"),
+        run(&mut tables, "SELECT a FROM t WHERE Max(a) > 0"),
         "error: the aggregate function Max is not supported in a statement with a table"
     );
     // A SELECT without FROM works as before, also after a table exists.
@@ -928,17 +920,24 @@ fn statement_with_two_errors_gives_the_same_one() {
             format!("SELECT a FROM t WHERE {overflow} +"),
             "error: unexpected end of the statement",
         ),
-        (format!("SELECT {overflow}, MAX(a) FROM t"), aggregate),
+        (
+            format!("SELECT {overflow}, MAX(a) FROM t"),
+            "error: integer overflow",
+        ),
         // The tables of the `FROM` are read before the items, and the items before the `WHERE`.
         (
             "SELECT + FROM nosuch".to_string(),
             "error: no such table: nosuch",
         ),
         ("SELECT nosuch FROM t WHERE MAX(a)".to_string(), no_column),
-        ("SELECT MAX(a) FROM t WHERE nosuch".to_string(), aggregate),
-        // An aggregate function is an error at its name, before its arguments.
-        ("SELECT MAX(+) FROM t".to_string(), aggregate),
-        ("SELECT MAX(nosuch) FROM t".to_string(), aggregate),
+        ("SELECT MAX(a) FROM t WHERE nosuch".to_string(), no_column),
+        // Since ticket #108 an aggregate function in an item is no error, so the error is
+        // the one of its argument.
+        (
+            "SELECT MAX(+) FROM t".to_string(),
+            "error: unsupported syntax at RightParen",
+        ),
+        ("SELECT MAX(nosuch) FROM t".to_string(), no_column),
         ("SELECT nosuch + MAX(a) FROM t".to_string(), no_column),
         // In an INSERT, an error of the syntax or of the names is before an error of
         // arithmetic, and that is before a text value in a column of the type INTEGER.

@@ -10,7 +10,7 @@
 use crate::lexer::Token;
 
 /// The place of one expression in a `Tree`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Id(usize);
 
 /// The expressions of one statement.
@@ -28,6 +28,47 @@ impl<'a> Tree<'a> {
 
     pub(super) fn get(&self, id: Id) -> &Expr<'a> {
         &self.nodes[id.0]
+    }
+
+    /// Adds the expressions that are directly inside the expression `id` to `into`: its
+    /// operands, its arguments and its parts. The module `aggregate` walks a tree with it.
+    pub(super) fn parts(&self, id: Id, into: &mut Vec<Id>) {
+        match self.get(id) {
+            Expr::After { left, rest } => {
+                into.push(*left);
+                match rest {
+                    After::Arithmetic(_, right)
+                    | After::Comparison(_, right)
+                    | After::And(right)
+                    | After::Or(right) => into.push(*right),
+                    After::Between { low, high } => into.extend([*low, *high]),
+                    After::In { list } => into.extend(list),
+                    After::IsNull { .. } | After::EmptyIn { .. } | After::Not => {}
+                }
+            }
+            Expr::Start(start) => match start {
+                Start::Integer(_)
+                | Start::Real(_)
+                | Start::Null
+                | Start::Column { .. }
+                | Start::CountStar { .. } => {}
+                Start::Plus(operand) | Start::Minus(operand) | Start::Not(operand) => {
+                    into.push(*operand);
+                }
+                Start::Call { args, .. } => into.extend(args),
+                Start::Cast { operand, .. } => into.push(*operand),
+                Start::Case {
+                    base,
+                    whens,
+                    otherwise,
+                } => {
+                    into.extend(base);
+                    into.extend(whens.iter().flat_map(|(when, then)| [*when, *then]));
+                    into.extend(otherwise);
+                }
+                Start::Broken { parts, .. } => into.extend(parts),
+            },
+        }
     }
 }
 
@@ -62,12 +103,13 @@ pub(super) enum Start<'a> {
         name: &'a str,
     },
     /// A function call with its arguments, and the name as written.
-    /// An `ALL` or a `DISTINCT` in front of the argument is not in the tree: `Parser::call`
-    /// says why it changes nothing.
+    /// `distinct` is true for a `DISTINCT` in front of the argument of an aggregate function.
+    /// Only a `SELECT` with `FROM` reads it: the module `aggregate`.
     Call {
         name: &'a str,
         function: Function,
         args: Vec<Id>,
+        distinct: bool,
     },
     /// `CAST ( operand AS INTEGER )`, or `AS REAL` when `to_real` is true.
     Cast {

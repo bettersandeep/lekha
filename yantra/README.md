@@ -58,7 +58,7 @@ It changes nothing.
 4. It records the old score from `tests/slt/baseline.txt`.
 5. It starts one agent in the clone with `claude -p`.
    The prompt is `yantra/brief.md` from the clone, the paths of the run, and the ticket.
-   The time limit is 45 minutes.
+   The time limit is 75 minutes.
 6. It runs the local review: `qodo review` on the changes of the agent that are not committed yet.
    If the agent changed no file, the run needs a human, and there is no review.
    The one exception is a dispute: see "A disputed finding" below.

@@ -1659,7 +1659,7 @@ fn unsupported_input_is_an_error() {
         "SELECT * FROM t",
         "SELECT 1 WHERE 1",
         "SELECT 1 UNION SELECT 2",
-        "SELECT 1 ORDER BY 1",
+        "SELECT 1 ORDER BY x",
         "SELECT 1 LIMIT 1",
         "SELECT 1; SELECT 2",
         "SELECT 1;",

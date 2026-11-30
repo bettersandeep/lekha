@@ -190,6 +190,18 @@ CHECKS = (
     (PYTHON_CHECK, PYTHON_IMAGE, PYTHON_SCRIPT, tuple(name for name, _ in PYTHON_PARTS)),
 )
 FAILURES_SCRIPT = "cp -r /src /tmp/w && cd /tmp/w && cargo test --locked --offline --test slt -- --nocapture"
+# The check after the score, in two containers. It is not in CHECKS: it needs more mounts than the clone.
+# Where the code comes from at run time (rule 6 of AGENTS.md): compare.py and gen.py are the copy of ci/compare/
+# of origin/main, which make_clone writes to `compare/` of the run directory. The check never runs ci/compare/ of
+# the clone. The clone gives the code of lekha, and tests/compare/baseline.txt for --check.
+COMPARE_CHECK = "compare with SQLite"
+# The Rust image builds lekha into `lekha-bin/` of the run directory. Only this container can write there.
+BUILD_SCRIPT = COPY + "cargo build --release --locked --offline && cp target/release/lekha /out/lekha"
+# The image of CI, pinned by its digest: a new image under the same tag can have another SQLite.
+COMPARE_IMAGE = "python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50"
+COMPARE_SCRIPT = 'python3 /compare/compare.py --lekha /lekha/lekha --check /src/tests/compare/baseline.txt --show "$SHOW"'
+# The one `compare:` line that is not a group. compare.py --check prints it when it passes.
+COMPARE_PASSED = "compare: the numbers are equal to the baseline"
 # `yt sqlite`: each line of the file is one statement for one in-memory database.
 SQLITE_PY = """import sqlite3, sys
 db = sqlite3.connect(":memory:", isolation_level=None)
@@ -209,19 +221,28 @@ for number, line in enumerate(open(sys.argv[1], encoding="utf-8"), 1):
 # @WORDS@ are filled in by yt_script.
 YT_TEMPLATE = """#!/bin/sh
 # Written by the yantra runner for one run. It is the only command of the coding agent.
-# Each Docker command mounts only the clone, read-only, with no network and no image download.
+# Each Docker command mounts the clone, read-only, with no network and no image download.
+# The comparison with SQLite also mounts two folders of the run directory, outside the clone.
 set -eu
 clone=@CLONE@
+# The folder for the lekha binary, and the copy of ci/compare/ of origin/main.
+lekha_dir=@LEKHA_DIR@
+compare_dir=@COMPARE_DIR@
 # The PATH of the runner, with full paths only. No command comes from the working directory.
 PATH=@PATH@
 export PATH
 
 usage() {
-	echo "usage: yt check | yt failures <n> | yt sqlite <file> | yt status | yt diff" >&2
+	echo "usage: yt check | yt failures <n> | yt compare <n> | yt sqlite <file> | yt status | yt diff" >&2
 	exit 2
 }
 box() {
 	docker run --rm --network none --pull never -v "$clone":/src:ro "$@"
+}
+# The comparison with SQLite, with --show <n>: the Rust image builds lekha, then the Python image compares it.
+compare() {
+	box -v "$lekha_dir":/out @RUST@ sh -c @BUILD@ || return $?
+	box -v "$lekha_dir":/lekha:ro -v "$compare_dir":/compare:ro -e SHOW="$1" @COMPARE_IMAGE@ sh -c @COMPARE@
 }
 repo() {
 	GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -c core.hooksPath=/dev/null -C "$clone" "$@"
@@ -268,6 +289,17 @@ check() {
 case "${1:-} $#" in
 "check 1")
 @CHECKS@
+	label=@COMPARE_CHECK@
+	echo "yt check: $label"
+	code=0
+	compare 20 || code=$?
+	if [ "$code" -eq 125 ]; then
+		echo "yt check: Docker could not start the check \\`$label\\`. If its image is not on this machine, say so in the report." >&2
+		exit 125
+	fi
+	if [ "$code" -ne 0 ]; then
+		fail "$label"
+	fi
 	if [ "$status" -ne 0 ]; then
 		echo "yt check: not passed. Each check ran. The FAILED lines name each part that failed." >&2
 		exit 1
@@ -282,6 +314,15 @@ case "${1:-} $#" in
 		;;
 	esac
 	box -e SLT_FAILURES="$2" @RUST@ sh -c @FAILURES@
+	;;
+"compare 2")
+	case "$2" in
+	"" | *[!0-9]*)
+		echo "yt: <n> must be a number: $2" >&2
+		usage
+		;;
+	esac
+	compare "$2"
 	;;
 "sqlite 2")
 	if [ ! -f "$2" ] || [ -L "$2" ]; then
@@ -422,6 +463,68 @@ def parse_score(text):
     if not files:
         raise ValueError("the test output has no `slt:` line")
     return passed, applicable
+
+
+def parse_compare_baseline(text):
+    """Return group -> (agree, wrong) of tests/compare/baseline.txt. Lines are `<group> <agree> <wrong>`."""
+    baseline = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit() or parts[0] in baseline:
+            raise ValueError("the line of tests/compare/baseline.txt is not `<group> <agree> <wrong>`: %r" % line)
+        baseline[parts[0]] = (int(parts[1]), int(parts[2]))
+    if not baseline:
+        raise ValueError("tests/compare/baseline.txt is empty")
+    return baseline
+
+
+def parse_compare(text):
+    """Return group -> (agree, wrong, crash) from the `compare:` lines that compare.py prints.
+
+    ValueError for a `compare:` line that is not one of them, and not COMPARE_PASSED: the runner cannot read it.
+    """
+    groups = {}
+    for line in text.splitlines():
+        if not line.startswith("compare:") or line.rstrip() == COMPARE_PASSED:
+            continue
+        found = re.fullmatch(r"compare: (\S+) agree (\d+) wrong (\d+) lekha-error (\d+) crash (\d+) of (\d+)", line.rstrip())
+        if not found or found.group(1) in groups:
+            raise ValueError("the line is not a correct `compare:` line: %r" % line)
+        groups[found.group(1)] = (int(found.group(2)), int(found.group(3)), int(found.group(5)))
+    if not groups:
+        raise ValueError("the output of compare.py has no `compare:` line")
+    return groups
+
+
+def check_compare(groups, baseline):
+    """ValueError when a group has a lower `agree` or a higher `wrong` than the baseline of origin/main.
+
+    groups: from parse_compare. baseline: from parse_compare_baseline of origin/main.
+    A group with no line in the baseline, or a line with no group, is an error: the runner cannot compare it.
+    """
+    for group in baseline:
+        if group not in groups:
+            raise ValueError("the output of compare.py has no `compare:` line for the group %s" % group)
+    for group, (agree, wrong, _) in groups.items():
+        if group not in baseline:
+            raise ValueError("tests/compare/baseline.txt of origin/main has no line for the group %s" % group)
+        if agree < baseline[group][0]:
+            raise ValueError("%s: agree went down from %d on origin/main to %d" % (group, baseline[group][0], agree))
+        if wrong > baseline[group][1]:
+            raise ValueError("%s: wrong went up from %d on origin/main to %d" % (group, baseline[group][1], wrong))
+
+
+def compare_line(groups, baseline):
+    """The line about the comparison for the pull request body and the comment on the ticket."""
+    agree = sum(one[0] for one in groups.values())
+    wrong = sum(one[1] for one in groups.values())
+    crash = sum(one[2] for one in groups.values())
+    agree_main = sum(one[0] for one in baseline.values())
+    wrong_main = sum(one[1] for one in baseline.values())
+    numbers = (agree, agree_main, wrong, wrong_main, crash)
+    return "Comparison with SQLite: agree %d (main %d), wrong %d (main %d), crash %d" % numbers
 
 
 def parse_record(text):
@@ -806,6 +909,13 @@ def yt_script(clone, path=None):
         "@PYTHON@": PYTHON_IMAGE,
         "@FAILURES@": FAILURES_SCRIPT,
         "@SQLITE@": SQLITE_PY,
+        # The clone is `repo` of the run directory. These are the folders of Run.lekha_dir and Run.compare_dir.
+        "@LEKHA_DIR@": os.path.join(os.path.dirname(clone), "lekha-bin"),
+        "@COMPARE_DIR@": os.path.join(os.path.dirname(clone), "compare"),
+        "@COMPARE_CHECK@": COMPARE_CHECK,
+        "@BUILD@": BUILD_SCRIPT,
+        "@COMPARE_IMAGE@": COMPARE_IMAGE,
+        "@COMPARE@": COMPARE_SCRIPT,
     }
     lines = [
         "\tcheck " + " ".join(shlex.quote(word) for word in (label, image, script) + parts)
@@ -883,8 +993,8 @@ def fenced(report, limit=20000):
     return "%stext\n%s\n%s" % (fence, text, fence)
 
 
-def build_pr_body(number, url, criteria, old, new, applicable, reports, local=()):
-    """local: the lines of local_lines.
+def build_pr_body(number, url, criteria, old, new, applicable, reports, local=(), comparison=None):
+    """local: the lines of local_lines. comparison: the line of compare_line.
 
     The criteria have the cap CRITERIA_CAP, and each report has the cap REPORT_CAP.
     The file names are the ones of Run.start_agent: the prompt of the first start has the whole ticket.
@@ -892,6 +1002,7 @@ def build_pr_body(number, url, criteria, old, new, applicable, reports, local=()
     lines = ["Closes #%d" % number, "", "Ticket: %s" % url, "", "Acceptance criteria from the ticket:"]
     lines += [capped("\n".join("- [ ] %s" % item for item in criteria), CRITERIA_CAP, "agent-prompt-1.md")]
     lines += ["", "Score: %d -> %d of %d" % (old, new, applicable), ""]
+    lines += [comparison, ""] if comparison else []
     lines += list(local) + [""] if local else []
     lines += ["Opened by the yantra runner. A person merges."]
     for i, report in enumerate(reports, 1):
@@ -1024,7 +1135,7 @@ def preconditions():
             problems.append("`%s` failed" % " ".join(cmd))
     if not problems:
         # The checks use --pull never. A missing image must stop the run before a write to GitHub.
-        for image in (RUST_IMAGE, GUARD_IMAGE, PYTHON_IMAGE):
+        for image in (RUST_IMAGE, GUARD_IMAGE, PYTHON_IMAGE, COMPARE_IMAGE):
             if sh(["docker", "image", "inspect", image])[0] != 0:
                 problems.append("the Docker image `%s` is not on this machine. See \"Images\" in yantra/README.md" % image)
     return problems
@@ -1142,8 +1253,12 @@ class Run:
         self.clone = os.path.join(self.dir, "repo")
         self.input = os.path.join(self.dir, "input")  # files that the agent can read
         self.guard = os.path.join(self.dir, "guard.sh")  # ci/guard.sh of origin/main
+        self.compare_dir = os.path.join(self.dir, "compare")  # ci/compare/ of origin/main
+        self.lekha_dir = os.path.join(self.dir, "lekha-bin")  # target/release/lekha of the candidate, and nothing else
         os.makedirs(self.input)
         os.makedirs(os.path.join(self.dir, "bin"))
+        os.makedirs(self.compare_dir)
+        os.makedirs(self.lekha_dir)
         self.logpath = os.path.join(self.dir, "run.log")
         self.author = []  # -c user.name=... -c user.email=...
         self.starts = 0
@@ -1151,6 +1266,8 @@ class Run:
         self.pr = None
         self.pr_url = None
         self.old = self.new = self.applicable = None
+        self.compare_old = None  # tests/compare/baseline.txt of origin/main: group -> (agree, wrong)
+        self.comparison = None  # the line of compare_line, after the checks passed
         self.commits = 0
         self.local_reviews = 0  # the local reviews that ran
         self.local_seen = {}  # the findings at the threshold in the local reviews of this run: id to the finding as last seen
@@ -1417,6 +1534,15 @@ class Run:
         # The guard of the base. The candidate cannot change the check that checks it.
         with open(self.guard, "w", encoding="utf-8") as f:
             f.write(self.must_git("show", "origin/main:ci/guard.sh"))
+        # The same for the check `compare with SQLite`: its code is ci/compare/ of the base, and its rule is the
+        # baseline of the base. ci/compare/ has no sub-folder.
+        for path in self.must_git("ls-tree", "-r", "--name-only", "origin/main", "ci/compare/").split():
+            with open(os.path.join(self.compare_dir, os.path.basename(path)), "w", encoding="utf-8") as f:
+                f.write(self.must_git("show", "origin/main:" + path))
+        try:
+            self.compare_old = parse_compare_baseline(self.must_git("show", "origin/main:tests/compare/baseline.txt"))
+        except ValueError as error:
+            raise NeedsHuman("origin/main has no correct tests/compare/baseline.txt: %s" % error)
         # .yt/ is the scratch directory of the agent. git does not see it, so it is not committed.
         with open(os.path.join(self.clone, ".git", "info", "exclude"), "a", encoding="utf-8") as f:
             f.write("/.yt/\n")
@@ -1587,8 +1713,8 @@ class Run:
     def checks(self, scope):
         """Run each check. Return None when all pass, or (name, output) of what failed.
 
-        Scope, guard and score stop at the first failure. The build checks all run, and the
-        name has each part of them that failed, with `; ` between two names.
+        Scope, guard, score and the comparison with SQLite stop at the first failure. The build checks all run,
+        and the name has each part of them that failed, with `; ` between two names.
         """
         # --no-renames: a rename shows the old path and the new path. Without it the old path hides.
         diff = ["-c", "core.quotePath=false", "diff", "--no-renames", "origin/main...HEAD"]
@@ -1642,8 +1768,25 @@ class Run:
             return "score", "the `slt:` lines give %d, and tests/slt/baseline.txt gives %d" % (new, baseline)
         if new < self.old:
             return "score", "the score went down: %d -> %d" % (self.old, new)
+        # The comparison with SQLite. COMPARE_CHECK says where its code comes from.
+        build = mount + ["-v", self.lekha_dir + ":/out", RUST_IMAGE, "sh", "-c", BUILD_SCRIPT]
+        code, out, err = self.sh(build, timeout=CHECK_LIMIT_S)
+        self.docker_ran(COMPARE_CHECK, code, err)
+        if code != 0:
+            return COMPARE_CHECK, "The build of target/release/lekha failed (exit code %d):\n\n%s" % (code, out + err)
+        folders = ["-v", self.lekha_dir + ":/lekha:ro", "-v", self.compare_dir + ":/compare:ro", "-e", "SHOW=20"]
+        code, out, err = self.sh(mount + folders + [COMPARE_IMAGE, "sh", "-c", COMPARE_SCRIPT], timeout=CHECK_LIMIT_S)
+        self.docker_ran(COMPARE_CHECK, code, err)
+        if code != 0:
+            return COMPARE_CHECK, "compare.py exited with %d. Its report:\n\n%s" % (code, out + err)
+        try:
+            groups = parse_compare(out)
+            check_compare(groups, self.compare_old)
+        except ValueError as error:
+            return COMPARE_CHECK, "%s. The report of compare.py:\n\n%s" % (error, out + err)
         self.new, self.applicable = new, applicable
-        self.log("checks passed, score %d -> %d of %d" % (self.old, new, applicable))
+        self.comparison = compare_line(groups, self.compare_old)
+        self.log("checks passed, score %d -> %d of %d. %s" % (self.old, new, applicable, self.comparison))
         return None
 
     def docker_ran(self, name, code, err):
@@ -1658,8 +1801,8 @@ class Run:
         body = os.path.join(self.dir, "pr-body.md")
         with open(body, "w", encoding="utf-8") as f:
             score = (self.old, self.new, self.applicable)
-            local = self.local_lines()
-            f.write(build_pr_body(self.number, self.issue["url"], criteria, *score, reports=self.reports, local=local))
+            local, comparison = self.local_lines(), self.comparison
+            f.write(build_pr_body(self.number, self.issue["url"], criteria, *score, self.reports, local, comparison))
         if self.pr is None:
             create = ["gh", "pr", "create", "-R", REPO, "--head", self.branch, "--base", "main"]
             create += ["--title", self.issue["title"], "--body-file", body]
@@ -1723,6 +1866,7 @@ class Run:
             score = "%d -> %d of %d" % (self.old, self.new, self.applicable)
         lines = ["The yantra runner stopped: `%s`." % label, "", note, ""]
         lines += ["- Pull request: %s" % (self.pr_url or "none"), "- Score: %s" % score]
+        lines += ["- %s" % (self.comparison or "Comparison with SQLite: not measured")]
         gone = "" if os.path.isdir(self.input) else " (it is gone or not complete)"
         lines += ["- Agent starts: %d" % self.starts, "- Run directory: `%s`%s" % (self.dir, gone)]
         if self.local_last:

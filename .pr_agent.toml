@@ -9,3 +9,7 @@ compliance_user_guidelines = "In this project a ticket is a contract. Compare th
 [review_agent_ux]
 # Show which sources the review used (ticket, rules, files).
 show_context_used = true
+
+[checks]
+# Qodo explains a failed CI job in the pull request by itself.
+enable_auto_checks_feedback = true

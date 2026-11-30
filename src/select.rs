@@ -1,5 +1,5 @@
 //! Parses expressions, runs statements, and reads a `SELECT` without `FROM`.
-//! The modules `tables`, `index`, `remove` and `subquery` have the rest of the statements.
+//! The modules `tables`, `index`, `remove`, `subquery` and `transaction` have the rest.
 //!
 //! The parser reads the tokens of a statement one time and gives a tree: the module `tree`.
 //! It computes no value. The module `rules` checks a tree, and `compute` computes its value.
@@ -27,12 +27,14 @@ mod tables;
 mod testing;
 #[cfg(test)]
 mod tests;
+mod transaction;
 mod tree;
 mod value;
 
 use compute::Compute;
 use keywords::is_keyword;
 pub use tables::Table;
+pub use transaction::Transaction;
 use tree::{After, Expr, Function, Id, Start, Tree};
 use value::Cell;
 
@@ -729,25 +731,39 @@ pub fn execute(tables: &mut Vec<Table>, sql: &str) -> Result<Vec<Vec<Value>>, Er
     execute_one(tables, &mut Limits::default(), sql)
 }
 
-/// Runs one statement on the tables of a database and returns its result rows.
+/// Runs one statement on the tables of a database, outside of a transaction, and returns
+/// its rows. A transaction that a `BEGIN` here starts ends with the call, and the tables
+/// keep its changes. The tests use it, and `Database` uses `execute_statement`.
+#[cfg(test)]
 pub fn execute_one(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
     sql: &str,
 ) -> Result<Vec<Vec<Value>>, Error> {
-    run(tables, limits, lex(sql)?)
+    execute_statement(tables, limits, &mut Transaction::default(), sql)
+}
+
+/// Runs one statement on the tables of a database and returns its result rows.
+/// `transaction` is the open transaction of the database, when it has one.
+pub fn execute_statement(
+    tables: &mut Vec<Table>,
+    limits: &mut Limits,
+    transaction: &mut Transaction,
+    sql: &str,
+) -> Result<Vec<Vec<Value>>, Error> {
+    run(tables, limits, transaction, lex(sql)?)
 }
 
 /// Runs the statements of a script in order and returns the rows of the last one.
-/// The rules of a script are decisions of ticket #79, and they are not copied from SQLite.
-/// `Database::execute_script` has them. The text is cut at each `;`, also at a `;` inside a
-/// string literal: the statement then ends inside the literal, so such a script is an error.
-/// The engine has no comment, so a script with a `;` inside a comment is an error too.
-/// A byte number in an error text is the place in the whole script.
+/// The rules of a script are decisions of ticket #79, and `Database::execute_script` has them.
+/// The text is cut at each `;`, also inside a string literal or a comment, and such a script
+/// is an error. A byte number in an error text is the place in the whole script.
+/// A transaction can cover more than one statement, and an error does not end it, as in SQLite.
 /// Measurements: `docs/sqlite-measurements.md`, section `execute_script`.
 pub fn execute_script(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
+    transaction: &mut Transaction,
     sql: &str,
 ) -> Result<Vec<Vec<Value>>, Error> {
     // The first byte of each statement, and the byte after its last one.
@@ -773,7 +789,7 @@ pub fn execute_script(
         let result = if is_blank(&sql[start..end]) {
             Err(Error("the statement is empty".to_string()))
         } else {
-            lex_from(&sql[..end], start).and_then(|tokens| run(tables, limits, tokens))
+            lex_from(&sql[..end], start).and_then(|tokens| run(tables, limits, transaction, tokens))
         };
         rows = match result {
             Ok(rows) => rows,
@@ -793,10 +809,11 @@ pub fn execute_script(
 fn run(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
+    transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<Vec<Vec<Value>>, Error> {
     let before = limits.combinations;
-    let result = statement(tables, limits, tokens);
+    let result = statement(tables, limits, transaction, tokens);
     if result.is_err() {
         limits.combinations = before;
     }
@@ -809,12 +826,18 @@ fn run(
 fn statement(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
+    transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<Vec<Vec<Value>>, Error> {
     let first = match tokens.first() {
         Some(Token::Word(word)) => word.to_ascii_uppercase(),
         _ => String::new(),
     };
+    // `BEGIN`, `COMMIT`, `END` and `ROLLBACK` go to the module `transaction`.
+    if transaction::is_transaction(&first) {
+        transaction::run(tables, transaction, tokens)?;
+        return Ok(Vec::new());
+    }
     // `CREATE INDEX` and `CREATE UNIQUE INDEX` go to the module `index`.
     let index = matches!(
         tokens.get(1),

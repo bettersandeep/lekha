@@ -156,9 +156,9 @@ One run has two limits. The server of `server/` has the same two numbers, so "Ru
 
 The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other `SELECT` does.
 
-The list "Examples that work" has four scripts with a table: the first one makes a table, adds three rows and reads them with `WHERE`, one sorts the rows of a table with `ORDER BY 1`, one reads two tables with `CROSS JOIN`, and the last one counts and sums the rows of each group with `GROUP BY`, `ORDER BY a DESC` and `LIMIT 10`.
+The list "Examples that work" has five scripts with a table: the first one makes a table, adds three rows and reads them with `WHERE`, one sorts the rows of a table with `ORDER BY 1`, one reads two tables with `CROSS JOIN`, one counts and sums the rows of each group with `GROUP BY`, `ORDER BY a DESC` and `LIMIT 10`, and the last one adds two rows in a transaction, undoes them with `ROLLBACK` and gives the count 1.
 On load, the box holds the first example, and the page runs it.
-The list "Examples that are not built yet" has `SELECT 1 << 2` and an `UPDATE` of a table.
+The list "Examples that are not built yet" has `SELECT 1 << 2`, an `UPDATE` of a table and `SAVEPOINT s`.
 A test of `wasm/` runs each example of the two lists.
 
 The engine crate forbids `unsafe` and has no dependency.

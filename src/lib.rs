@@ -140,6 +140,7 @@ impl std::error::Error for Error {}
 pub struct Database {
     tables: Vec<select::Table>,
     limits: select::Limits,
+    transaction: select::Transaction,
 }
 
 impl Database {
@@ -150,30 +151,47 @@ impl Database {
 
     /// Runs one SQL statement and returns its result rows. A `SELECT` gives rows, and each
     /// other statement gives an empty list. The supported statements are `CREATE TABLE`,
-    /// `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX`
-    /// and `SELECT`. Each other statement is an error.
+    /// `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX`,
+    /// `SELECT`, `BEGIN`, `COMMIT`, `END` and `ROLLBACK`. Each other statement is an error.
     /// A `;` outside a string literal is an error. `execute_script` runs more than one
-    /// statement. `README.md` lists the supported forms and expressions.
+    /// statement. `README.md` lists the supported forms, expressions and transaction rules.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
-        select::execute_one(&mut self.tables, &mut self.limits, sql)
+        select::execute_statement(
+            &mut self.tables,
+            &mut self.limits,
+            &mut self.transaction,
+            sql,
+        )
     }
 
     /// Runs the statements of a script in order, with `;` between them, and returns the
-    /// result rows of the last statement. One `;` after the last statement is allowed.
-    /// A text with no statement is an error, and so is an empty statement between two `;`.
-    /// The script stops at the first statement that is an error, and the statements before it
-    /// are done. The error text then starts with `statement <n>: `, and `<n>` counts from 1.
-    /// A script with one statement gives the error of `execute`, with no such start.
+    /// result rows of the last statement. One `;` after the last statement is allowed, and a
+    /// text with no statement or an empty statement between two `;` is an error. The script
+    /// stops at the first statement that is an error: the statements before it are done, and
+    /// an open transaction stays open, as in SQLite. The error text then starts with
+    /// `statement <n>: `, with `<n>` from 1, but not for a script of one statement.
     pub fn execute_script(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
-        select::execute_script(&mut self.tables, &mut self.limits, sql)
+        select::execute_script(
+            &mut self.tables,
+            &mut self.limits,
+            &mut self.transaction,
+            sql,
+        )
     }
 
-    /// Sets the highest number of row combinations that the `SELECT`s of this database
-    /// read. A new database has no limit. A `SELECT` reads one for each combination of one
-    /// row of each table of its `FROM`, and so does each run of a subquery. The count adds up
-    /// over each call. A run that takes it above the limit is an error before it reads a row,
-    /// and a statement that is an error adds nothing to the count. This is a limit of the engine for a caller that runs the
-    /// SQL of a stranger. SQLite has none. `README.md`, section "The two limits", has each rule.
+    /// True when a transaction is open: after a `BEGIN`, and before its `COMMIT`, `END` or
+    /// `ROLLBACK`. A transaction can cover more than one call of `execute` and
+    /// `execute_script`. `README.md`, section "Transactions", has the rules.
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.is_open()
+    }
+
+    /// Sets the highest number of row combinations that the `SELECT`s of this database read.
+    /// A new database has no limit. A `SELECT` reads one for each combination of one row of each
+    /// table of its `FROM`, and so does each run of a subquery. The count adds up over each call.
+    /// A run above the limit is an error before it reads a row. A statement that is an error
+    /// adds nothing, and a `ROLLBACK` gives back nothing. A limit of this engine for the SQL of
+    /// a stranger, not of SQLite: `README.md`, section "The two limits", has each rule.
     pub fn set_row_combination_limit(&mut self, limit: u64) {
         self.limits.combination_limit = Some(limit);
     }

@@ -18,6 +18,7 @@ use crate::lexer::Token;
 
 /// One index of a table. It lives in its table, so a table that is gone has no index.
 /// Measurements: `docs/sqlite-measurements.md`, section `Index`.
+#[derive(Clone)]
 pub(super) struct Index {
     pub(super) name: String,
     /// The columns of the index, as indexes of the columns of its table, in their order.

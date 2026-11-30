@@ -33,7 +33,8 @@ pub(super) enum Type {
     Text,
 }
 
-/// One table of a database.
+/// One table of a database. A `BEGIN` keeps a copy of each table: the module `transaction`.
+#[derive(Clone)]
 pub struct Table {
     pub(super) name: String,
     /// The names of the columns.
@@ -246,7 +247,7 @@ fn column_name<'a>(sources: &[Source<'a>], index: usize) -> Option<&'a str> {
 /// The values compare by their exact numbers, as `=` does, so a real number that is exactly
 /// an integer has the key of that integer. Only a unique index makes the key of a text.
 /// Measurements: `docs/sqlite-measurements.md`, section `Key`.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Key {
     Null,
     Integer(i64),

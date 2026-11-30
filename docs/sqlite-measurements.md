@@ -1328,6 +1328,128 @@ error. So a script with a `;` inside a comment is an error too.
 
 A byte number in an error text is the place in the whole script.
 
+A script that stops at an error while a transaction is open (ticket #210). Measured on
+SQLite 3.46.1 with `yt sqlite` on 30 Nov 2026 (UTC), and again with the file
+`.yt/verify210.sql`, start 21:44 UTC, with the same results. That interface runs one statement for each
+line: the line `BEGIN; INSERT INTO t VALUES(2); SELECT nosuch FROM t; INSERT INTO t VALUES(3)`
+gives "You can only execute one statement at a time.", and runs none of them. So the
+measurement is the statements of the script up to its error, one for each line, and then
+the next statements. On `t(a INTEGER)` with the row 1:
+- `BEGIN`, `INSERT INTO t VALUES(2)`, then `SELECT nosuch FROM t` gives "no such column:
+  nosuch". Then `SELECT a FROM t` gives 1 and 2, `COMMIT` gives no error, and
+  `SELECT a FROM t` gives 1 and 2 again. So the error ends no transaction, and the
+  statements before it stay in the transaction.
+- `BEGIN`, `INSERT INTO t VALUES(3)`, then `SELECT nosuch FROM t` gives the same error.
+  Then `ROLLBACK` gives no error, and `SELECT a FROM t` gives 1 and 2.
+The C interface `sqlite3_exec` runs a text of more than one statement, and
+https://www.sqlite.org/c3ref/exec.html says: "If an error occurs while evaluating the SQL
+statements passed into sqlite3_exec(), then execution of the current statement stops and
+subsequent statements are skipped." The engine follows the two: the script stops at the
+error, the statements before it are done, and a transaction that is open stays open.
+
+## mod transaction
+
+In `src/select/transaction.rs` (ticket #210). The section is also the one of `run`,
+`Transaction`, `Database::in_transaction` and the example of the two pages.
+
+The syntax and the rules are from https://www.sqlite.org/lang_transaction.html. Measured on
+SQLite 3.46.1 with `yt sqlite` on 30 Nov 2026 (UTC). The file `.yt/verify210.sql`, start
+21:44 UTC, ran again the errors of the state and the type error in the third row of five, with
+the same results. Each line of that tool runs on one database in
+memory, in order, and `BEGIN` after an `INSERT` works there, so no transaction of the tool
+is open around the lines.
+
+The forms. Each of these gives no row and no error, in this order: `BEGIN`, `COMMIT`,
+`BEGIN DEFERRED`, `END`, `BEGIN IMMEDIATE TRANSACTION`, `END TRANSACTION`,
+`BEGIN EXCLUSIVE`, `ROLLBACK`, `BEGIN EXCLUSIVE TRANSACTION`, `ROLLBACK TRANSACTION`,
+`begin deferred transaction`, `commit transaction`.
+
+The errors of the state:
+- `COMMIT`, `END`, `COMMIT TRANSACTION` and `END TRANSACTION` with no transaction give
+  "cannot commit - no transaction is active".
+- `ROLLBACK` and `ROLLBACK TRANSACTION` with no transaction give "cannot rollback - no
+  transaction is active".
+- After `BEGIN`: `BEGIN`, `BEGIN IMMEDIATE` and `BEGIN TRANSACTION` give "cannot start a
+  transaction within a transaction". The next `COMMIT` gives no error, and the `COMMIT`
+  after it gives "cannot commit - no transaction is active". So the error ends no
+  transaction.
+
+The other forms:
+- `BEGIN DEFERRED DEFERRED`, `BEGIN TRANSACTION TRANSACTION`, `BEGIN x`, `COMMIT x`,
+  `ROLLBACK x` and `END x` give `near "<word>": syntax error`, with the word after the
+  last word that the grammar takes. Here they are `unsupported syntax at Word("<word>")`.
+- `BEGIN TRANSACTION x`, then `COMMIT TRANSACTION x`, and `BEGIN TRANSACTION x`, then
+  `ROLLBACK TRANSACTION x`, give no error: SQLite takes a name after `TRANSACTION`. Each of
+  them is an error here.
+- Inside a transaction, `ROLLBACK TO s`, `ROLLBACK TRANSACTION TO s` and
+  `ROLLBACK TO SAVEPOINT s` give "no such savepoint: s", `SAVEPOINT s` and `RELEASE s` give
+  no error, and `RELEASE SAVEPOINT s` then gives "no such savepoint: s". Outside of one,
+  `SAVEPOINT s` and `RELEASE s` give no error. Each of them is an error here (ticket #144).
+
+What a `ROLLBACK` undoes and a `COMMIT` keeps. On `t(a INTEGER)` with the row 1:
+- `BEGIN`, `INSERT INTO t VALUES(2), (3)`: `SELECT count(*) FROM t` gives 3. After
+  `ROLLBACK` it gives 1. This is the example of the two pages:
+  `CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; INSERT INTO t VALUES(2), (3);
+  ROLLBACK; SELECT count(*) FROM t` gives 1.
+- `BEGIN`, `INSERT INTO t VALUES(2), (3)`, `COMMIT`: `SELECT a FROM t` gives 1, 2 and 3.
+- `BEGIN`, `DELETE FROM t WHERE a > 1`, `CREATE TABLE u(b INTEGER)`,
+  `INSERT INTO u VALUES(7)`, `CREATE UNIQUE INDEX ia ON t(a)`, `DROP TABLE t`:
+  `SELECT name FROM sqlite_master` gives `u`. After `ROLLBACK`, `SELECT a FROM t` gives 1,
+  2 and 3, `SELECT b FROM u` gives "no such table: u", and `sqlite_master` has `t` only.
+- `CREATE UNIQUE INDEX ib ON t(a)`, `BEGIN`, `DROP INDEX ib`, `INSERT INTO t VALUES(1)`:
+  `SELECT count(*) FROM t` gives 4. After `ROLLBACK`, `INSERT INTO t VALUES(1)` gives
+  "UNIQUE constraint failed: t.a", and `sqlite_master` has `t` and `ib`.
+- `BEGIN`, `CREATE INDEX ir ON r(a)` on a table `r`: `sqlite_master` has `ir`. After
+  `ROLLBACK` it does not.
+- `BEGIN`, `CREATE TABLE v(c INTEGER)`, `INSERT INTO v VALUES(1)`, `END`:
+  `SELECT c FROM v` gives 1.
+
+A statement that is an error inside a transaction. On
+`p(pk INTEGER PRIMARY KEY, a INTEGER)`, after `BEGIN` and `INSERT INTO p VALUES(10, 10)`:
+- A type error in the third row of five:
+  `INSERT INTO p VALUES(1, 1), (2, 2), ('x', 3), (4, 4), (5, 5)` gives "datatype
+  mismatch", and `SELECT pk, a FROM p` gives `(10, 10)` only. Here the text is "text in a
+  column of the type INTEGER or FLOAT is not supported" (section `store`), and the table
+  is the same.
+- `INSERT INTO p VALUES(1, 1), (2, 2), (10, 3), (4, 4), (5, 5)` gives "UNIQUE constraint
+  failed: p.pk", and the table is the same.
+- `INSERT INTO p VALUES(1, 1), (2, 2), (3, nosuch), (4, 4), (5, 5)` gives "no such column:
+  nosuch", `SELECT 1 +` gives "incomplete input", `DROP TABLE nosuch` gives "no such table:
+  nosuch", and the table is the same.
+- Then `BEGIN` gives "cannot start a transaction within a transaction", and `ROLLBACK`
+  gives no error: `SELECT pk, a FROM p` gives no row. So none of the errors ended the
+  transaction.
+- `BEGIN`, `INSERT INTO p VALUES(20, 20)`, the five rows with `'x'` again, then `COMMIT`
+  gives no error, and `SELECT pk, a FROM p` gives `(20, 20)`.
+
+An error in the third row of a statement that reads a table. On `t(a INTEGER)` with no row
+and `u(a INTEGER)` with the rows 1 to 5, after `BEGIN`:
+- `INSERT INTO t SELECT CASE WHEN a = 3 THEN (SELECT abs(-9223372036854775807 - min(a)) FROM u)
+  ELSE a END FROM u` gives "integer overflow", and `SELECT count(*) FROM t` gives 0.
+- `abs(a - 9223372036854775807 - 4)` is a real number for the rows 1 and 2 and "integer
+  overflow" for the row 3. `DELETE FROM u WHERE abs(a - 9223372036854775807 - 4)` gives the
+  error and `u` keeps its 5 rows. `INSERT INTO t SELECT a FROM u WHERE
+  abs(a - 9223372036854775807 - 4)` and `INSERT INTO t SELECT abs(a - 9223372036854775807 - 4)
+  FROM u` give the error and `t` has no row. `COMMIT` then gives no error.
+The engine has no real number from an integer overflow of `-` (ticket #2), so its tests use
+`CASE WHEN a = 3 THEN abs(-9223372036854775807 - 1) ELSE a END` for the same row.
+
+So a statement that is an error inside a transaction undoes its own changes and no other
+change, and the transaction stays open. The engine has that rule for each statement: a
+statement that is an error changes nothing, inside a transaction too.
+
+Two cases where SQLite keeps rows of a statement and the engine does not:
+- On `t(a INTEGER)`, `INSERT INTO t VALUES(1), (2), ('x'), (4), (5)` inside a transaction
+  adds five rows there, with `'x'` as a text. It is an error here (section `store`).
+- On `s(a INTEGER) STRICT`, inside a transaction, `INSERT INTO s VALUES(1), (2), ('x'), (4),
+  (5)` gives "cannot store TEXT value in INTEGER column s.a", and then
+  `SELECT count(*) FROM s` gives 2: the rows before the error stay. After
+  `INSERT INTO s VALUES(9)` and `COMMIT`, `SELECT a FROM s` gives 1, 2 and 9. A `STRICT`
+  table is an error here (section `create`), so the engine has no such case.
+
+The two limits of the database are rules of this engine, and SQLite has no such limit. A
+`ROLLBACK` does not set back the count of row combinations: nothing of SQLite is copied.
+
 ## Shape
 
 In `src/select/rules.rs`. Before ticket #103 the item was `Node` in `src/select/value.rs`.

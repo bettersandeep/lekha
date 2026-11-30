@@ -78,7 +78,7 @@ fn main() -> Result<(), lekha::Error> {
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns and an `INTEGER PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT` with a column list, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, and a script of statements with `;` between them | `UPDATE`, views, triggers, storage on disk |
+| Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns and an `INTEGER PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT` with a column list, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, a script of statements with `;` between them, and transactions in memory with `BEGIN`, `COMMIT`, `END` and `ROLLBACK` | `UPDATE`, views, triggers, savepoints, storage on disk |
 | `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table and of each group, `GROUP BY` with a number, an alias or an expression in each term, `HAVING` with and without `GROUP BY`, `ORDER BY` with a number, an alias or an expression in each term and with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`, `LIMIT` and `OFFSET`, subqueries in an expression | `JOIN ... ON`, `COLLATE`, a column outside an aggregate function when the `SELECT` has no single `MIN` or `MAX`, a `LIMIT` that cuts between two rows with no sure order, `UNION`, a subquery in `FROM` |
 | Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list or a subquery, a subquery as an operand, `EXISTS`, `CASE`, `CAST`, `COALESCE`, `NULLIF`, `abs`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
 | Values | Integers, real numbers, NULL, and text that a table stores and a `SELECT` gives back | Text as an operand, and blobs |
@@ -364,9 +364,9 @@ The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
 ### Statements
 
-The engine runs eight statements: `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX` and `SELECT`.
+The engine runs twelve statements: `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, `BEGIN`, `COMMIT`, `END` and `ROLLBACK`.
 It runs one statement, or a script of statements with a `;` between them.
-Each other statement is an error, for example `UPDATE`, `DROP VIEW` and `DROP TRIGGER`.
+Each other statement is an error, for example `UPDATE`, `DROP VIEW`, `DROP TRIGGER`, `SAVEPOINT` and `RELEASE`.
 
 #### Tables
 
@@ -666,6 +666,7 @@ The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has t
 The engine has no limit on the number of tables, of columns of a table or of rows.
 The check of a primary key value and of a unique index for a new row is one lookup. It does not read the rows of the table.
 A `DELETE` reads each row of its table one time.
+A `BEGIN` copies each table with its rows and the keys of its indexes, so it reads each row of the database one time. The copy shares each text with the tables.
 The engine reads the tokens of each expression one time and computes its value from a tree for each row combination, so a `SELECT` on large tables is slow.
 A subquery that names a column of the outer query reads its tables again for each row of the outer query.
 
@@ -682,10 +683,33 @@ One `;` after the last statement is allowed.
 A text with no statement is an error, and so is an empty statement between two `;`. These two are decisions of this project: SQLite 3.46.1 gives no rows and no error for the text `;`.
 The script stops at the first statement that is an error, and the statements before it are done.
 The error text then starts with the number of that statement, from 1: `statement 3: no such column: b`.
+A transaction can cover more than one statement of a script, and more than one call of `execute_script` or `execute` on one `Database`.
+When the script stops at an error while a transaction is open, the transaction stays open, as in SQLite: the statements of the transaction before the error are done inside it, and a later `COMMIT` keeps them or a later `ROLLBACK` undoes them. `Database::in_transaction` tells whether a transaction is open.
+The section "Transactions" has the rules.
 A script with one statement gives the error text of `execute`, with no such start.
 A byte number in an error text is the place in the whole script.
 The engine has no comment, and each `;` of the text is between two statements, also a `;` inside a string literal.
 So a script with a `;` inside a string literal is an error: `INSERT INTO t VALUES('a;b')` gives `the string literal at byte 21 has no end`. SQLite stores the text `a;b`, and so does `Database::execute` for the same statement.
+
+### Transactions
+
+The rules are from https://www.sqlite.org/lang_transaction.html and are measured on SQLite 3.46.1. `docs/sqlite-measurements.md` has the queries in the sections `mod transaction` and `execute_script`.
+A transaction holds the changes of the tables in memory. There is no file and no journal.
+
+- `BEGIN [DEFERRED | IMMEDIATE | EXCLUSIVE] [TRANSACTION]` starts a transaction. In SQLite the three kinds differ in when the transaction starts to read and to write the database file, and so in its locks. A `Database` here has no file and no lock, so the three are one kind. The keywords are case-insensitive.
+- `COMMIT [TRANSACTION]` and `END [TRANSACTION]` end it and keep each change since the `BEGIN`.
+- `ROLLBACK [TRANSACTION]` ends it and undoes each change since the `BEGIN`: the rows of each table, the tables that were made or dropped, and the indexes that were made or dropped, with their unique checks.
+- `BEGIN` inside a transaction is the error `cannot start a transaction within a transaction`, and the transaction stays open.
+- `COMMIT` and `END` with no transaction are the error `cannot commit - no transaction is active`, and `ROLLBACK` with no transaction is `cannot rollback - no transaction is active`.
+- A statement that is an error inside a transaction changes nothing, as outside one, and the transaction stays open. Measured on SQLite with a type error in the third row of an `INSERT` of five rows, `INSERT INTO p VALUES(1, 1), (2, 2), ('x', 3), (4, 4), (5, 5)` on `p(pk INTEGER PRIMARY KEY, a INTEGER)`: the error adds no row there and here, and a later `COMMIT` keeps the rows of the statements before it. The same holds for a `UNIQUE` error in the third row, and for an integer overflow in the third row of an `INSERT ... SELECT` and of a `DELETE`.
+- `Database::in_transaction` is true between a `BEGIN` and its `COMMIT`, `END` or `ROLLBACK`.
+- A transaction that is open when the `Database` goes away ends with it. Nothing else holds its changes.
+- Each other form is an error here: a name after `TRANSACTION`, which SQLite accepts, and `SAVEPOINT`, `RELEASE` and `ROLLBACK TO`, which SQLite runs.
+
+The text of a syntax error differs from SQLite, as for each statement: `BEGIN x` gives `unsupported syntax at Word("x")` here and `near "x": syntax error` there.
+The type error above is `datatype mismatch` there and `text in a column of the type INTEGER or FLOAT is not supported` here.
+A text in an `INTEGER` column is an error here and a value in SQLite (section "INSERT"), so `INSERT INTO t VALUES(1), (2), ('x'), (4), (5)` on `t(a INTEGER)` adds five rows inside a transaction there and none here.
+SQLite 3.46.1 keeps the first two rows of `INSERT INTO s VALUES(1), (2), ('x'), (4), (5)` inside a transaction when `s` is a `STRICT` table, and gives `cannot store TEXT value in INTEGER column s.a`. The engine has no `STRICT` table, so it has no such case.
 
 ### The two limits
 
@@ -699,7 +723,8 @@ A `SELECT` that takes the count above the limit is an error that names the limit
 The `SELECT` of an `INSERT ... SELECT` counts as each other `SELECT` does, for this limit and for the limit on the rows of a result.
 Each run of a subquery counts for this limit as a `SELECT` does: the section "Subqueries" says how many times a subquery runs. A run of a subquery that takes the count above the limit is the same error, and the number after `the statements before it read` then has the row combinations that the statement counted before that run.
 A statement that is an error adds nothing to the count: the count goes back to the number of before the statement. That holds for each error, not only for this one, and also when the outer query or a subquery of the statement counted before the error. So the row combinations that such a statement read are not in the count.
-An `INSERT ... VALUES`, a `DELETE` and each `CREATE` and `DROP` read no row combination.
+An `INSERT ... VALUES`, a `DELETE`, each `CREATE` and `DROP`, and `BEGIN`, `COMMIT`, `END` and `ROLLBACK` read no row combination.
+The two limits count the statements inside a transaction as they count them outside one. A `ROLLBACK` undoes the changes of the tables and gives back none of the row combinations that were counted. This is a rule of this engine: SQLite has no such limit.
 A `SELECT` without `FROM` reads none of its own. It adds the row combinations of each run of its subqueries: `SELECT (SELECT COUNT(*) FROM t)` adds the rows of `t`.
 A `SELECT` with a table that has no row reads none too, so it is never this error.
 A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
@@ -715,6 +740,7 @@ The limit holds for each `SELECT` of a script, not only for the last one.
 The live page and the server run each request as one script on a new database: `execute_script`, with a limit of 100,000 row combinations for the whole request and of 1,000 rows for an answer.
 The SQL of a request has 2,000 bytes at most.
 There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
+A transaction can cover statements of the script, and a transaction that is still open at the end of the request ends with its database.
 
 ### The command line
 
@@ -955,7 +981,7 @@ The server keeps nothing after a request.
 `site/` holds the live page.
 The section "How the score grew" shows the score after each merged pull request, and the pull requests of each day of the hackathon.
 `site/README.md` has the two files that it reads, and the script that makes one of them.
-The box holds a script: one statement, or more with a `;` between them. Four of its examples make a table and read it.
+The box holds a script: one statement, or more with a `;` between them. Five of its examples make a table and read it, and one of them undoes two rows with `ROLLBACK`.
 The button "Run" runs the script in the engine in the browser, on a new database.
 The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
 The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.

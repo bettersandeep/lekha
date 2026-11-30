@@ -242,9 +242,12 @@ After each agent start the runner kills each process that the agent left behind.
 - When the review has findings at the threshold, they go to a file in `input/`, and the agent gets a round to fix them.
   Then the review runs again.
   That round is one of the 2 fix attempts of the ticket.
-- The runner commits only when the local review has no open finding at the threshold.
-  If one is still open and no fix attempt is left, the run needs a human, and the work of the last round is not committed.
-  It stays in the clone of the run directory.
+- The runner commits when the local review has no open finding at the threshold.
+  If one is still open and no fix round is left for it, the work goes to a person on a pull request.
+  The runner runs its checks on the work, makes the commit, pushes, opens the pull request, and waits for CI and for the Qodo review of it.
+  The run ends `needs-human`, and no agent starts after that.
+  The body of the pull request and the comment on the ticket list each open finding.
+  When a check fails or cannot run, there is no commit and no push, and the work stays in the clone of the run directory.
 - If the agent changes no file in its round and its report gives no reason for each open finding, the run needs a human at once, with no commit.
   With a reason for each one, the round is a dispute. The section "A disputed finding" below has that path.
   If the agent removes each change, the run needs a human too, and Qodo is not asked.

@@ -1608,14 +1608,29 @@ class LocalFlowTest(unittest.TestCase):
         self.assertEqual(self.steps, self.ROUND * 2 + ["commit", "push"] + self.ROUND + ["commit", "push"])
         self.assertIn("no fix attempt is left", note)
 
-    def test_an_open_local_finding_after_the_rounds_needs_a_human_with_no_commit(self):
-        # the local review gets 1 fix round. A finding that is still open after it stops the run.
+    def test_an_open_local_finding_after_the_rounds_goes_to_a_pull_request_for_the_person(self):
+        # the local review gets 1 fix round. A finding that is still open after it goes to a person, on a pull request.
         state, note, run = self.flow([self.FOUND, self.STILL_OPEN, self.STILL_OPEN])
-        self.assertEqual((state, run.starts, self.steps), ("needs", 2, self.ROUND * 2))  # no commit, no push
-        self.assertIn("the Qodo local review has 1 open finding(s) at the threshold and no fix attempt is left", note)
-        self.assertIn("is not committed", note)
-        for part in (self.LINE % (1, 0, 1), "Open after the local review:\n\n```text\n- Modulo by zero crashes"):
-            self.assertIn(part, self.comments[-1])
+        self.assertEqual((state, run.starts), ("needs", 2))  # no third agent start
+        self.assertEqual((self.steps, self.waits), (self.ROUND * 2 + ["commit", "push"], ["head"]))
+        self.assertEqual(self.labels[-1], (13, "needs-human"))  # never `ready-for-human`
+        self.assertIn("The Qodo local review has 1 open finding(s) at the threshold, and no fix round is left for them.", note)
+        self.assertIn("so the runner made the commit head and the pull request. A person decides on each open finding.", note)
+        self.assertIn("The Qodo review of the pull request, for the commit head: 0 open finding(s) at the threshold. CI: success.", note)
+        left = "No fix round was left for the open findings of the local review. A person decides on each one."
+        for text in (self.body, self.comments[-1]):
+            for part in (self.LINE % (1, 0, 1), left, "Open after the local review:\n\n```text\n- Modulo by zero crashes"):
+                self.assertIn(part, text)
+            self.assertNotIn("Disputed findings of the local review.", text)
+
+    def test_an_open_local_finding_with_a_failed_check_needs_a_human_with_no_commit(self):
+        failed = ("score", "the score went down: 5 -> 4")
+        state, note, run = self.flow([self.FOUND, self.STILL_OPEN], checks=[failed])
+        # the checks need a commit. The runner takes it away again, and it does not push.
+        self.assertEqual((state, self.steps), ("needs", self.ROUND * 2 + ["commit", "undo commit"]))
+        self.assertEqual((run.pr, self.body, self.waits), (None, "", []))
+        self.assertIn("no fix round is left for them. The check `score` of the runner failed on the work, so there is no commit and no push.", note)
+        self.assertIn("Open after the local review:\n\n```text\n- Modulo by zero crashes", self.comments[-1])
 
     def test_a_dismissed_local_finding_keeps_its_title_when_a_later_review_leaves_it_out(self):
         # HAND-MADE: the real finding with the status `dismissed`, and then the real clean answer, which does not list it

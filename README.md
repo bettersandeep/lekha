@@ -12,7 +12,7 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 | Score on aggregates and `GROUP BY`, in work | 19,940 of 20,024 records of two more SQLite test files |
 | Score on SQLite's whole test suite | **5,744,429 of 5,939,879** records of the 622 files of SQLite's sqllogictest suite, 96.71%. 257 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
 | Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
-| Generated SQL compared with real SQLite | **2,659 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,116 are an error in lekha, and 10,225 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
+| Generated SQL compared with real SQLite | **2,684 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,201 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |
 | Code | Rust, with no dependencies |
 
@@ -59,8 +59,8 @@ let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1)
 | Area | Built | Not built yet |
 |---|---|---|
 | Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns and an `INTEGER PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT` with a column list, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, and a script of statements with `;` between them | `UPDATE`, views, triggers, storage on disk |
-| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table, `GROUP BY` on columns with `HAVING`, `ORDER BY` with the number of a result column | `JOIN ... ON`, an aggregate function with `GROUP BY`, `ORDER BY` with a column name, `LIMIT`, subqueries |
-| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list, `CASE`, `CAST`, `COALESCE`, `NULLIF`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
+| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table, `GROUP BY` on columns with `HAVING`, `ORDER BY` with the number of a result column, subqueries in an expression | `JOIN ... ON`, an aggregate function with `GROUP BY`, `ORDER BY` with a column name, `LIMIT`, a subquery in `FROM` |
+| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list or a subquery, a subquery as an operand, `EXISTS`, `CASE`, `CAST`, `COALESCE`, `NULLIF`, `abs`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
 | Values | Integers, real numbers, NULL, and text that a table stores and a `SELECT` gives back | Text as an operand, and blobs |
 
 Each thing that is not built gives an error.
@@ -221,8 +221,8 @@ Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 Score: 9977 of 10012 records pass in `random/aggregates/slt_good_0.test`.
 Score: 9963 of 10012 records pass in `random/groupby/slt_good_0.test`.
 Score: 1032 of 1032 records pass in `index/random/1000/slt_good_4.test`.
-Score: 4161 of 4261 records pass in `index/commute/10/slt_good_10.test`.
-Score: 344 of 1031 records pass in `select2.test`.
+Score: 4261 of 4261 records pass in `index/commute/10/slt_good_10.test`.
+Score: 1031 of 1031 records pass in `select2.test`.
 Score: 10907 of 10907 records pass in `index/delete/1/slt_good_0.test`.
 Score: 10052 of 10052 records pass in `index/orderby_nosort/10/slt_good_14.test`.
 Score: 10112 of 10622 records pass in `index/view/10000/slt_good_0.test`.
@@ -247,7 +247,7 @@ Its tables have a primary key, and columns for real numbers and for text. It fil
 The sha256 of the file is `33edf5431dfb42df5f8133e89a795592f3bbe6f5ca0c6c09b8fa1bce61b26c3d`.
 `tests/slt/index/commute/10/slt_good_10.test` is the file `test/index/commute/10/slt_good_10.test` from the same repository at the same commit.
 Its tables have a primary key and columns for real numbers and for text, and it makes indexes.
-100 of its records fail today, each one because the engine has no `IN` with a subquery.
+100 of its queries have an `IN` with a subquery.
 The sha256 of the file is `f910651a0a3c9a914a9c48875b78d1a61116efa85db6b13a6158906cdf9a20f5`.
 `tests/slt/select2.test` is the file `test/select2.test` from the same repository at the same commit.
 It fills one table with `INSERT` statements that have a column list, and its queries have `abs`, `CASE` and subqueries.
@@ -366,6 +366,7 @@ A name that is a SQLite keyword is an error for a table and for a column. SQLite
 The number of values of each list must be the number of columns of the table.
 A `<value>` is an expression, or a string literal such as `'abc'`.
 An expression in `VALUES` cannot name a column, and an aggregate function is an error there, as in SQLite.
+A subquery in `VALUES` is an error. SQLite gives a value.
 
 `INSERT INTO <name> SELECT ...` adds one row for each row of the result of the `SELECT`, which is each `SELECT` that the engine runs.
 The `SELECT` must give one value for each column of the table, also when it gives no row.
@@ -417,6 +418,7 @@ With `IF EXISTS` after `TABLE` or `INDEX`, such a name is no error.
 `DELETE FROM <table>` removes each row of the table.
 `DELETE FROM <table> WHERE <expr>` removes each row for which the expression is true: not 0 and not NULL.
 The expression follows the rules of the `WHERE` of a `SELECT` on that one table: a name is a column of the table, and an aggregate function and a text value are errors.
+A subquery in the `WHERE` of a `DELETE` is an error. SQLite gives a value.
 When the `WHERE` is an error for one row, the statement removes no row.
 After a `DELETE`, a new row can have the primary key value and the unique index values of a row that is gone.
 An alias for the table, `INDEXED BY`, `ORDER BY`, `LIMIT`, `RETURNING` and a schema name are errors.
@@ -427,8 +429,8 @@ An alias for the table, `INDEXED BY`, `ORDER BY`, `LIMIT`, `RETURNING` and a sch
 A `<table>` is `<name>`, `<name> AS <alias>` or `<name> <alias>`, and a `<join>` is a comma or `CROSS JOIN`.
 With no aggregate function and no `GROUP BY`, the result has one row for each combination of one row of each table.
 `ON`, `USING`, `JOIN` without `CROSS`, `INNER`, `LEFT`, `NATURAL`, a schema name and a subquery in `FROM` are errors.
-So are `LIMIT`, `OFFSET`, `UNION`, each subquery, and a `HAVING` with no `GROUP BY`.
-The sections "Aggregate functions with FROM", "GROUP BY and HAVING" and "ORDER BY" have the rules of these parts.
+So are `LIMIT`, `OFFSET`, `UNION`, and a `HAVING` with no `GROUP BY`.
+The sections "Aggregate functions with FROM", "GROUP BY and HAVING", "ORDER BY" and "Subqueries" have the rules of these parts.
 
 The rows of one table come in the order of their inserts, and with more tables the first table of the `FROM` is the outer loop.
 SQLite makes no promise about the order of the rows of a `SELECT` without `ORDER BY`, and the test file does not test this order: each of its queries sorts the result.
@@ -526,12 +528,52 @@ The limit of `Database::set_result_row_limit` counts the rows before the sort, a
 These are errors, and SQLite gives a result for each one: a term that is a column name, an alias or another expression, `COLLATE`, `NULLS FIRST`, `NULLS LAST`, `LIMIT`, `OFFSET`, and a term on a column that has a text value.
 The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod order`, `terms` and `sort`.
 
+#### Subqueries
+
+`<expr> IN ( <select> )` and `<expr> NOT IN ( <select> )` work in each expression of a `SELECT`, with `FROM` and without `FROM`.
+The `<select>` is each `SELECT` that the engine runs, with one result column. Two or more result columns are the error `sub-select returns 2 columns - expected 1`, as in SQLite.
+The value follows the matrix of the section "BETWEEN and IN", with the rows of the subquery as the list. A subquery with no row gives 0 for `IN` and 1 for `NOT IN`, also when the left operand is NULL.
+A name in the subquery of an `IN` is a column of the `FROM` of the subquery. A name that is only a column of the outer query is an error there. SQLite gives a value.
+So the engine runs the subquery of an `IN` one time for a statement, and not one time for each row, and it keeps the rows as a set.
+A row of the subquery with a text value is the error `text in an expression is not supported`. SQLite compares the text.
+An integer and a real number are equal by their exact numbers. When one side is a real number and the other one is an integer that no real number is equal to, such as 9007199254740993, the `IN` is an error: SQLite compares the two by the types of their columns, which the engine does not have.
+A list of one subquery, `x IN ((<select>))`, is `x IN (<select>)`, as in SQLite: the rows of the subquery are the list.
+
+`( <select> )` works as an operand in each expression of a `SELECT`, with `FROM` and without `FROM`.
+Its value is the first column of the row of the subquery, and NULL when the subquery has no row.
+The subquery has one result column: two or more are the error `sub-select returns 2 columns - expected 1`, as in SQLite, so a row value such as `(SELECT 1, 2)` is an error.
+A subquery as an operand whose result has two or more rows is the error `a subquery with more than one row is not supported`. SQLite gives the value of its first row.
+A text as the value of a subquery is the error `text in an expression is not supported`. SQLite gives the text.
+
+`EXISTS ( <select> )` gives 1 when the subquery has one row or more, and 0 when it has none. `NOT EXISTS` is the `NOT` of that.
+The subquery of an `EXISTS` can have each number of result columns, and a row with a text is a row.
+
+A name in a subquery that is an operand or an `EXISTS` is a column of the `FROM` of the subquery when one of its tables has it. If not, it is a column of the outer query, with the rules of the section "Column names".
+So a name that both have is the column of the subquery, `<table>.<column>` names the outer table, and an alias of the subquery hides an outer table with the same name: `SELECT (SELECT t.a FROM u AS t) FROM t` reads `u.a`. All three are as in SQLite.
+A subquery that names a column of the outer query gives its value for each row of the outer query, and the engine runs it for each row.
+A subquery that names no column of the outer query runs one time for a statement, on the first row that needs it.
+The subquery can have aggregate functions, `GROUP BY`, `DISTINCT` and `ORDER BY`, with the rules of their sections.
+A subquery in a subquery works when the inner one names only its own columns and the columns of the query directly around it. A name from two levels out is an error. SQLite gives a value.
+A subquery in a subquery counts for the limit of 100 levels of nesting.
+Each error in a subquery is an error for the statement, and no `IN` around it removes it.
+The count of `Database::set_row_combination_limit` adds the row combinations of each run of a subquery: the whole product of its tables, also when an `EXISTS` stops at its first row.
+The limit of `Database::set_result_row_limit` holds for the rows of one run of a subquery too.
+
+These are errors, and SQLite gives a value for each one:
+- A subquery in the `VALUES` of an `INSERT` and in the `WHERE` of a `DELETE`, and a subquery in `FROM`.
+- `IN <table>` such as `1 IN t1`, and a row value such as `(1, 2) IN (SELECT 1, 2)`.
+- An aggregate function in a subquery whose argument names a column of the outer query and no column of the subquery, such as `SELECT (SELECT MAX(t.a) FROM u) FROM t`. SQLite computes it over the rows of the outer query.
+- A subquery that names a column of the outer query, next to an aggregate function of the outer query: `SELECT (SELECT COUNT(*) FROM u WHERE u.a = t.a), COUNT(*) FROM t`. With `GROUP BY`, such a subquery can name only the terms.
+
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod subquery`, `Parser::subselect`, `Rows`, `Parser::outer_column`, `Compute::subquery` and `own_aggregates`.
+
 #### Size and speed
 
 The engine has no limit on the number of tables, of columns of a table or of rows.
 The check of a primary key value and of a unique index for a new row is one lookup. It does not read the rows of the table.
 A `DELETE` reads each row of its table one time.
 The engine reads the tokens of each expression one time and computes its value from a tree for each row combination, so a `SELECT` on large tables is slow.
+A subquery that names a column of the outer query reads its tables again for each row of the outer query.
 
 #### A table that does not exist
 
@@ -562,6 +604,7 @@ The database counts them from the time when it is new: the count adds up over th
 A `SELECT` that takes the count above the limit is an error that names the limit, before it reads the first row: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`.
 That `SELECT` adds nothing to the count.
 The `SELECT` of an `INSERT ... SELECT` counts as each other `SELECT` does, for this limit and for the limit on the rows of a result.
+So does each run of a subquery: the section "Subqueries" says how many times a subquery runs.
 A `SELECT` without `FROM`, an `INSERT ... VALUES`, a `DELETE` and each `CREATE` and `DROP` read no row combination.
 A `SELECT` with a table that has no row reads none too, so it is never this error.
 A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
@@ -652,7 +695,7 @@ An item is an expression with an optional alias.
 
 #### Operators and precedence
 
-An expression can use integer literals, real literals of the form `<digits>.<digits>`, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` with a list, `NOT IN` with a list, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
+An expression can use integer literals, real literals of the form `<digits>.<digits>`, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` and `NOT IN` with a list or with a subquery, a subquery in parentheses as an operand, `EXISTS`, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `abs`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
 The precedence of the operators is the table in section 2 of https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
 
 #### Comparisons and logic
@@ -673,7 +716,7 @@ With an empty list, `IN ()` is 0 and `NOT IN ()` is 1, also when `x` is NULL.
 `BETWEEN` and `IN` are in the row of `=` in the precedence table, so `NOT x BETWEEN y AND z` is `NOT (x BETWEEN y AND z)` and `NOT x IN (1)` is `NOT (x IN (1))`.
 The `AND` of a `BETWEEN` is not the logical `AND`: `1 BETWEEN 0 AND 2 AND 0` is `(1 BETWEEN 0 AND 2) AND 0`.
 `BETWEEN` and `IN` compare an integer and a real number by their exact numbers, as `<` and `=` do.
-`IN` with a subquery, with a table name or with a row value is an error.
+`IN` with a table name or with a row value is an error. The section "Subqueries" has `IN` with a subquery.
 An `IN` with all that is on its left is the left operand of an operator of a higher row after its list, as in SQLite: `1 IN (1) + 1` is `(1 IN (1)) + 1`, and `3 + 1 IN (4) * 2` is `((3 + 1) IN (4)) * 2`.
 The engine computes each operand of `BETWEEN` and each element of the list of `IN`.
 A value that the engine does not compute, such as an integer overflow, is an error for the statement, with two exceptions where SQLite's result does not depend on that value: the left operand of an empty list, and the elements of a list in which an element is equal to the left operand.
@@ -697,6 +740,10 @@ Arithmetic with a NULL operand gives NULL.
 
 `COALESCE` takes two or more arguments and returns the first one that is not NULL, or NULL when all are NULL.
 `NULLIF` takes two arguments and returns NULL when they are equal, and the first argument in each other case.
+`abs` takes one argument and returns its absolute value: an integer for an integer, a real number for a real number, and NULL for NULL.
+`abs` of the integer -9223372036854775808 is the error `integer overflow`, as in SQLite, and no `IN` removes this error: `1 IN (1, abs(-9223372036854775807 - 1))` is an error. SQLite gives 1.
+`abs` of the negative zero is the negative zero, as in SQLite, and `ALL` or `DISTINCT` in front of its argument has no effect.
+`abs` is not an aggregate function: with `FROM` it gives one value for each row.
 A `SELECT` without `FROM` has one row, so each aggregate function sees one value.
 `COUNT(*)` returns 1.
 `COUNT` with one argument returns 1 when the argument is not NULL, and 0 when it is NULL.
@@ -750,7 +797,7 @@ The engine computes each part of a `CASE`, so an error in a part that SQLite doe
 The engine returns an error for each other statement, expression or function, for a wrong number of arguments and for integer overflow.
 A SQLite keyword is not accepted as an alias.
 An expression that is nested more than 100 levels deep is an error.
-This is the engine's own limit on parentheses, unary operators, `CASE`, `CAST` and function calls inside each other.
+This is the engine's own limit on parentheses, unary operators, `CASE`, `CAST`, function calls and subqueries inside each other.
 SQLite accepts deeper nesting: 1001 pairs of parentheses and 999 unary minus signs work there.
 Three limits are from https://www.sqlite.org/limits.html.
 A `SELECT` has 2000 result columns at most.
@@ -760,6 +807,7 @@ An integer literal, a real literal, `NULL` and `COUNT(*)` have height 1, parenth
 So a sum of 1000 terms works and a sum of 1001 terms is an error.
 `BETWEEN` and `IN` differ, as measured on SQLite 3.46.1: `x BETWEEN y AND z` has the height of `x` plus 1, `IN` with one element that has no aggregate function counts that element with one level more, each `NOT` form is one level more, and `IN ()` and `NOT IN ()` have height 1.
 An `AND` with the integer literal 0 as an operand has height 1, because SQLite's parser replaces it with the literal 0.
+A subquery as an operand, an `EXISTS` and an `IN` with a subquery are one level above the highest expression of the subquery. SQLite also adds the height of each expression of a subquery to the height of the expression around the subquery, and that sum is 1000 at most: `(SELECT 1)` with 997 operators around it works, and with 998 it is an error. The engine follows both rules.
 
 ### Rules and checks
 
@@ -796,7 +844,7 @@ The server keeps nothing after a request.
 `site/` holds the live page.
 The section "How the score grew" shows the score after each merged pull request, and the pull requests of each day of the hackathon.
 `site/README.md` has the two files that it reads, and the script that makes one of them.
-The box holds a script: one statement, or more with a `;` between them. Two of its examples make a table and read it.
+The box holds a script: one statement, or more with a `;` between them. Three of its examples make a table and read it.
 The button "Run" runs the script in the engine in the browser, on a new database.
 The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
 The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.

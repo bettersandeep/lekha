@@ -216,8 +216,9 @@ An integer and a real number are equal by their exact numbers, as for `=`:
 gives `0, 1`.
 `IN` is in the row of `=` in the precedence table of section 2 of that document.
 
-Only a list in parentheses is supported. A subquery and a table name on the right
-side give a value in SQLite and an error here, and so does a row value on a side.
+A list in parentheses is supported here, and a subquery in parentheses: the section
+`mod subquery`. A table name on the right side gives a value in SQLite and an error here,
+and so does a row value on a side.
 
 A value that this engine does not compute is an error of arithmetic that a `Deferred`
 keeps, and `Deferred::computed` says why SQLite has a value there. `Compute::after` and
@@ -239,10 +240,12 @@ Two results do not depend on such a value:
 In each other case the error stays: SQLite 3.46.1 gives `0, NULL` for
 `SELECT 1 IN (2, 9223372036854775807 + 1), NULL IN (9223372036854775807 + 1)`, and they
 are errors here.
-This is not the rule for an element that is an error in SQLite too. No such element can
-be written here. For `abs(-9223372036854775807 - 1)` as `E`, SQLite 3.46.1 gives 1 for
+This is not the rule for an element that is an error in SQLite too. For
+`abs(-9223372036854775807 - 1)` as `E`, SQLite 3.46.1 gives 1 for
 `1 IN (1, E)` and "integer overflow" for `1 IN (E, 1)`, `1 IN (2, 1, E)` and
-`NULL IN (1, E)`.
+`NULL IN (1, E)`. Since ticket #119 the engine has `abs`. Its overflow is an error that
+stays, and each element is computed here, so the four are "integer overflow" here: the
+section `abs`. An error of a subquery stays in the same way: the section `Compute::subquery`.
 A list has no limit on its length here. SQLite 3.46.1 gives 1 for a list of 2001
 elements, so the limit of the result columns is not a limit of the list.
 
@@ -275,6 +278,409 @@ table `t(a)` of one row, `~` as the operator of the chain and `1 IN (<chain> a)`
 a chain of 998 works and a chain of 999 is an error, so the element of height 999
 counts with no level more. With a constant element and a column on the left,
 `a IN (<chain> 1)`, a chain of 997 works and a chain of 998 is an error.
+
+## mod subquery
+
+In `src/select/subquery.rs`: the module comment, and `Parser::in_select`. Ticket #119, part
+"IN with a subquery". Measured on SQLite 3.46.1 with `yt sqlite`.
+
+The tables of the measurements: `t(a INTEGER, b INTEGER)` with the rows `(1, 10)`, `(2, 20)`
+and `(NULL, 30)`, `u(a INTEGER, c INTEGER)` with `(1, 100)`, `(1, 200)` and `(5, 500)`,
+`e(a INTEGER)` with no row, `r(x FLOAT)` with `1.0` and `2.5`, and `tx(s TEXT)` with `'a'`.
+
+`<expr> [NOT] IN ( <select> )` follows the matrix of section 8 of
+https://www.sqlite.org/lang_expr.html (section `Parser::in_list`), with the rows of the
+subquery as the list:
+- `SELECT 1 IN (SELECT 1), 2 IN (SELECT 1), 1 NOT IN (SELECT 1), 2 NOT IN (SELECT 1)` gives
+  `1, 0, 0, 1`.
+- A subquery with no row, also with NULL on the left: `SELECT 1 IN (SELECT a FROM e),
+  NULL IN (SELECT a FROM e), 1 NOT IN (SELECT a FROM e), NULL NOT IN (SELECT a FROM e)` gives
+  `0, 0, 1, 1`, and `SELECT 1 IN (SELECT 1 FROM t WHERE a = 5),
+  NULL IN (SELECT 1 FROM t WHERE a = 5)` gives `0, 0`.
+- A row that is NULL: `SELECT 1 IN (SELECT a FROM t), 3 IN (SELECT a FROM t),
+  NULL IN (SELECT a FROM t), 3 NOT IN (SELECT a FROM t), 1 NOT IN (SELECT a FROM t),
+  NULL NOT IN (SELECT a FROM t)` gives `1, NULL, NULL, NULL, 0, NULL`.
+  `SELECT 3 IN (SELECT NULL), NULL IN (SELECT 1), NULL IN (SELECT NULL),
+  3 NOT IN (SELECT NULL), 5 IN (SELECT a FROM u), 2 IN (SELECT a FROM u),
+  2 NOT IN (SELECT a FROM u), NULL IN (SELECT a FROM u)` gives
+  `NULL, NULL, NULL, NULL, 1, 0, 1, NULL`.
+- `NOT IN` is the `NOT` of the `IN`, also for no row: the lines above.
+- The integer 1 and the real number 1.0: `SELECT 1 IN (SELECT x FROM r), 1.0 IN (SELECT 1),
+  CAST(1 AS REAL) IN (SELECT a FROM t), 2.5 IN (SELECT x FROM r), 2 IN (SELECT x FROM r),
+  1 NOT IN (SELECT x FROM r)` gives `1, 1, 1, 1, 0, 0`. The section `Rows` has the one case
+  where the engine gives an error.
+
+In a `SELECT` with `FROM`:
+- `SELECT a FROM t WHERE a IN (SELECT a FROM t)` gives `1` and `2`, and
+  `SELECT a FROM t WHERE a IN (SELECT a FROM u)` gives `1`.
+- `SELECT a, a IN (SELECT a FROM u), a NOT IN (SELECT a FROM u), a IN (SELECT a FROM e) FROM t`
+  gives `(1, 1, 0, 0)`, `(2, 0, 1, 0)` and `(NULL, NULL, NULL, 0)`.
+- `SELECT a FROM t WHERE a IN (SELECT a FROM u) AND b IN (SELECT b FROM t WHERE b > 10) OR
+  a IN (SELECT a FROM e)` gives no row, `SELECT a FROM t WHERE a IN (SELECT a FROM t AS x WHERE
+  x.b >= 20)` gives `2`, and `SELECT a FROM t WHERE a IN (SELECT t.a FROM t)` gives `1` and `2`.
+- A subquery in a subquery: `SELECT a FROM t WHERE a IN (SELECT a FROM u WHERE c IN (SELECT c
+  FROM u WHERE c > 100))` gives `1`.
+- `SELECT COUNT(*) FROM t WHERE a IN (SELECT a FROM u)` gives 1,
+  `SELECT SUM(a IN (SELECT a FROM u)), MAX(a) IN (SELECT a FROM t) FROM t` gives `1, 1`, and
+  `SELECT a FROM t GROUP BY a HAVING a IN (SELECT a FROM u)` gives `1`.
+- `INSERT INTO e SELECT a FROM t WHERE a IN (SELECT a FROM u)` adds the row `1`.
+
+The `IN` is in the row of `=`, and it is the left operand of an operator after it, as an `IN`
+with a list is: `SELECT 1 IN (SELECT 1) + 1, NOT 1 IN (SELECT 1), 1 IN (SELECT 1) = 1,
+2 * 1 IN (SELECT 2), 1 IN (SELECT 1) IN (SELECT 1), 1 + 1 IN (SELECT 2) * 2` gives
+`2, 0, 1, 1, 1, 2`.
+
+A name in the subquery. SQLite takes a name that is no column of the `FROM` of the subquery
+as a column of the outer query: `SELECT a FROM t WHERE 100 IN (SELECT c FROM u WHERE u.a =
+t.a)` gives `1`, `SELECT a FROM t WHERE b IN (SELECT b FROM u)` gives three rows, and
+`SELECT a FROM t WHERE a IN (SELECT c / b FROM u)` gives no row. In the subquery of an `IN`
+a name is only a column of its own `FROM` here, so the three are "no such column" here.
+That is the decision of ticket #119, and it makes the subquery of an `IN` run one time.
+`SELECT a FROM t WHERE c IN (SELECT a FROM u)` and `SELECT 1 IN (SELECT nosuch FROM t)` give
+"no such column" there and here, and `SELECT 1 IN (SELECT a FROM nosuch)` gives
+"no such table: nosuch".
+
+A text value in a row of the subquery: `SELECT 1 IN (SELECT s FROM tx)` gives 0 and
+`SELECT NULL IN (SELECT s FROM tx)` gives NULL. Both are the error of the section `Cell` here.
+
+An error of arithmetic. `SELECT 9223372036854775807 + 1 IN (SELECT a FROM e),
+1 IN (SELECT 9223372036854775807 + 1)` gives `0, 0`: the overflow is a real number there.
+Here a subquery with no row removes the errors of its left operand, as an empty list does, so
+the first one is 0. The second one is an error here, and so is each error in a subquery.
+
+A list of one subquery, `Parser::in_one_subquery`. SQLite reads `x IN ( ( <select> ) )` as
+`x IN ( <select> )`: the rows of the subquery are the list, and not its one value.
+- `SELECT 1 IN ((SELECT a FROM e)), 1 IN (((SELECT a FROM e))), NULL IN ((SELECT a FROM e)),
+  1 NOT IN ((SELECT a FROM e)), NULL NOT IN ((SELECT a FROM e))` gives `0, 0, 0, 1, 1`. As a
+  list with the one value NULL, the first one is NULL.
+- `SELECT 1 IN ((SELECT a FROM u)), 5 IN ((SELECT a FROM u)), 2 IN ((SELECT a FROM u)),
+  5 NOT IN ((SELECT a FROM u)), 3 IN ((SELECT a FROM t))` gives `1, 1, 0, 0, NULL`.
+- Each other list has the value of the subquery as an element: `SELECT 1 IN ((SELECT a FROM e)
+  + 0), 1 IN (+(SELECT a FROM e)), 1 IN ((SELECT a FROM e), 2), 5 IN ((SELECT a FROM u) + 0),
+  5 IN (+ (SELECT a FROM u))` gives `NULL, NULL, NULL, 0, 0`, and `SELECT 1 IN ((SELECT 1)),
+  1 IN ((SELECT 2), 1), 1 IN ((SELECT a FROM e)), 1 IN ((SELECT 2), (SELECT NULL))` gives
+  `1, 1, 0, NULL`.
+- `SELECT 1 IN ((SELECT 1, 2))` gives "sub-select returns 2 columns - expected 1".
+- `SELECT a FROM t WHERE 100 IN ((SELECT c FROM u WHERE u.a = t.a))` gives `1`. It is an error
+  here, as a name of the outer query is in the subquery of each `IN`.
+
+Forms that are errors here:
+- `SELECT 1 IN e` gives 0 and `SELECT 1 IN t` gives "sub-select returns 2 columns - expected
+  1": SQLite reads a table name as a subquery. `SELECT 1 IN nosuch` gives "no such table".
+  The three are the error of `Parser::in_list` for a right side with no parentheses.
+- A row value: `SELECT (1, 2) IN (SELECT 1, 2)` gives 1 and
+  `SELECT (1, 2) IN (SELECT a, b FROM t)` gives 0.
+- `INSERT INTO e VALUES(1 IN (SELECT 1))` and `INSERT INTO e VALUES((SELECT 7))` store 1 and 7,
+  and `DELETE FROM e WHERE a IN (SELECT 1)` removes the row 1. A subquery is supported only in
+  a `SELECT` here: the criteria of ticket #119 name the `VALUES` of an `INSERT`, and the
+  `WHERE` of a `DELETE` is the smallest reading of "each expression of a `SELECT`".
+- `SELECT * FROM (SELECT 1)` gives 1. A subquery in `FROM` is the error of
+  `Parser::table_list`.
+- `SELECT 1 IN (SELECT 1,)`, `SELECT 1 IN (SELECT 1) (2)`, `SELECT 1 IN (SELECT)`,
+  `SELECT 1 IN (SELECT 1` and `SELECT 1 IN SELECT 1` are errors there and here.
+
+## Parser::subselect
+
+In `src/select/subquery.rs`. `Parser::measured` in that file has the rule of the heights.
+Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the section `mod subquery`.
+
+Reads a subquery to its `)`. The subquery is each `SELECT` that the engine runs:
+- `SELECT 1 IN (SELECT COUNT(*) FROM u), 3 IN (SELECT COUNT(*) FROM u),
+  0 IN (SELECT COUNT(*) FROM e), 1 IN (SELECT DISTINCT a FROM u ORDER BY 1),
+  5 IN (SELECT a FROM u GROUP BY a), NULL IN (SELECT MAX(a) FROM e),
+  1 IN (SELECT MAX(a) FROM e)` gives `0, 1, 1, 1, 1, NULL, NULL`.
+- `SELECT 1 IN (SELECT ALL 1), 1 IN (SELECT DISTINCT 1), 1 IN (SELECT 1 AS x),
+  1 IN (SELECT 1 ORDER BY 1)` gives `1, 1, 1, 1`, and `SELECT 1 IN (SELECT 1 FROM t)` gives 1.
+
+A subquery with two or more result columns, where one is needed:
+`SELECT 1 IN (SELECT 1, 2)`, `SELECT 1 IN (SELECT * FROM t)`, `SELECT 1 IN (SELECT a, a FROM e)`,
+`SELECT 1 NOT IN (SELECT 1, 2)` and `SELECT 1 IN (SELECT 1, 2 FROM e)` give
+"sub-select returns 2 columns - expected 1", also for a table with no row. So it is an error
+before a row is read, with this text. `SELECT 1 IN (SELECT * FROM e)` gives 0.
+
+The heights. `T(n)` is `n` times `~` before the next operand, so `T(n) 1` has the height
+`n + 1`. SQLite gives "Expression tree is too large (maximum depth 1000)" in two cases.
+The first one is the rule of the section `Shape`: a subquery, and an `IN` with a subquery, is
+one level above the highest expression of the subquery, and the `IN` also above its left
+operand. The second one is a sum: SQLite adds the height of each expression of a subquery to
+the height of the whole expression around the subquery, and the sum is 1000 at most. With a
+subquery in a subquery it adds the three heights.
+- `T(997) (1 IN (SELECT 1))` works and `T(998) (1 IN (SELECT 1))` is an error: the `IN` has
+  the height 2, the expression around it 999, and the `1` of the subquery adds 1.
+- `T(997) 1 IN (SELECT 1)` works and `T(998) 1 IN (SELECT 1)` is an error.
+- `1 IN (SELECT T(498) 1)` works and `1 IN (SELECT T(499) 1)` is an error: the expression of
+  the subquery has the height 499, the `IN` 500, and the sum is 999. With 500 and 501 it is 1001.
+- `NOT IN` is one level more: `T(996) (1 NOT IN (SELECT 1))` and `T(996) 1 NOT IN (SELECT 1)`
+  work, and the two with `T(997)` are errors.
+- The other expressions of the subquery count too, measured with a subquery as an operand
+  (section `Compute::subquery`): `T(995) (SELECT 1 FROM t WHERE 1 = 1)` works and `T(996)` is an
+  error, and so for `GROUP BY a HAVING 1 = 1`. A column with its table has the height 2:
+  `T(995) (SELECT t.a FROM t)` works and `T(996)` is an error, and with `GROUP BY t.a` for
+  `SELECT a` the chain `T(996)` is an error. A `*`, a column, `COUNT(*)`, a `GROUP BY a` and
+  an `ORDER BY 1` have the height 1: `T(997)` works and `T(998)` is an error for each of them.
+- `SELECT (SELECT 1) + (SELECT T(498) 1)` works and `SELECT (SELECT 1) + (SELECT T(498) 1) + 1`
+  is an error: the height that SQLite adds to is the height of the whole expression.
+- A subquery in a subquery: `T(994) (SELECT (SELECT 1))` works and `T(995)` is an error.
+
+The engine has no `~`, and its own limit `MAX_DEPTH` stops a chain of unary operators at 100.
+A sum of `n` terms has the height `n`, and the unit tests hold the rules with it.
+Not measured: the height of a `*` on two or more tables, and of the terms of a `GROUP BY`
+with more than one term. They count as 1, and as 2 for a term with its table.
+A subquery in a subquery counts for `MAX_DEPTH`, so deep input is an error here. SQLite gives
+a value for a deeper one that is not too high.
+
+## Rows
+
+In `src/select/subquery.rs`. Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the
+section `mod subquery`.
+
+The rows of the subquery of an `IN`, as a set. Two values are the same value by the rule of
+the section `Key`: an integer and a real number are equal by their exact numbers.
+
+SQLite has one more rule there. It compares the two sides as real numbers when one side is
+a column of a real type, or a cast to REAL, and the other side has no type of its own. Then
+an integer that no real number is equal to is equal to the nearest real number:
+- `SELECT CAST(9007199254740993 AS REAL) IN (SELECT 9007199254740993),
+  CAST(9007199254740993 AS REAL) + 0 IN (SELECT 9007199254740993),
+  CAST(9007199254740993 AS REAL) IN (9007199254740993)` gives `1, 0, 0`.
+- With the row `9007199254740992.0` more in `r`: `SELECT 9007199254740993 IN (SELECT x FROM r),
+  9007199254740993 IN (SELECT x + 0 FROM r), 9007199254740992 IN (SELECT x + 0 FROM r)` gives
+  `1, 0, 1`.
+
+The engine does not have these types of SQLite. So `Rows::has` gives an error when the left
+operand is a real number and a row is an integer that no real number is equal to, and when
+the left operand is such an integer and a row is a real number. In each other case the two
+rules of SQLite give the same value, and so does the engine. SQLite gives a value in each case.
+
+The engine runs the subquery of an `IN` one time for a statement, on the first row that
+needs it, and keeps the set. The count of row combinations counts that one run.
+
+## Parser::outer_column
+
+In `src/select/subquery.rs`. `Parser::column` in `src/select/tables.rs` calls it. Ticket #119,
+part "Scalar subquery and EXISTS". Measured on SQLite 3.46.1 with `yt sqlite`, on the tables
+of the section `mod subquery`.
+
+A name in a subquery that is an operand or an `EXISTS` is a column of the `FROM` of the
+subquery when one of its tables has it. If not, it is a column of the outer query.
+- A name that both have is the column of the subquery: `SELECT a, (SELECT a FROM u) FROM t`
+  gives `(1, 1)`, `(2, 1)` and `(NULL, 1)`, where 1 is `u.a` of the first row of `u`, and
+  `SELECT a FROM t WHERE EXISTS(SELECT 1 FROM u WHERE u.a = a)` gives the three rows of `t`.
+- `<table>.<column>` with the outer table: `SELECT a, (SELECT t.a FROM u) FROM t` gives
+  `(1, 1)`, `(2, 2)` and `(NULL, NULL)`.
+- A name that only the outer query has: `SELECT a, (SELECT b FROM u) FROM t` gives `(1, 10)`,
+  `(2, 20)` and `(NULL, 30)`, and `SELECT a FROM t WHERE EXISTS(SELECT 1 FROM u WHERE u.c =
+  b * 10)` gives `1` and `2`.
+- An alias of the subquery that hides an outer table: `SELECT a, (SELECT t.a FROM u AS t)
+  FROM t` gives `(1, 1)`, `(2, 1)` and `(NULL, 1)`, so `t.a` is `u.a`, and
+  `SELECT a, (SELECT t.c FROM u AS t WHERE t.c > 100) FROM t` gives 200 for each row.
+  A column that the hidden table does not have is still the outer column:
+  `SELECT a, (SELECT t.b FROM u AS t) FROM t` and
+  `SELECT a, (SELECT x.b FROM u AS t) FROM t AS x` give `(1, 10)`, `(2, 20)` and `(NULL, 30)`.
+- A subquery without `FROM`: `SELECT (SELECT t.a), (SELECT b), (SELECT a + b) FROM t` gives
+  `(1, 10, 11)`, `(2, 20, 22)` and `(NULL, 30, NULL)`.
+- `SELECT a, (SELECT t.b FROM u) FROM t AS x` gives "no such column: t.b",
+  `SELECT (SELECT a FROM u, u AS u2) FROM t` gives "ambiguous column name: a", and
+  `SELECT (SELECT b FROM e) FROM t, t AS t2` gives "ambiguous column name: b": the rule of the
+  section `resolve` holds for the outer tables too. `SELECT (SELECT t.b FROM e) FROM t, t AS t2`
+  gives nine rows.
+- The alias of an item is no name there: `SELECT (SELECT x), (SELECT 1 AS x)` and
+  `SELECT a AS z, (SELECT z) FROM t` give "no such column".
+
+A subquery in a subquery. SQLite takes a name from each level:
+`SELECT a, (SELECT (SELECT t.a)) FROM t` gives `(1, 1)`, `(2, 2)` and `(NULL, NULL)`,
+`SELECT a, (SELECT (SELECT t.a FROM e) FROM u) FROM t` gives NULL for each row,
+`SELECT a FROM t WHERE a IN (SELECT (SELECT t.a))` gives `1` and `2`, and
+`SELECT a FROM t WHERE EXISTS(SELECT 1 FROM u WHERE u.a IN (SELECT t.a))` gives `1`.
+Here a name is a column of the query directly around the subquery and no further, so the four
+are errors. That is the decision of ticket #119.
+A name of the query directly around works there and here:
+`SELECT a, (SELECT (SELECT u.c + 1) FROM u WHERE u.a = 5) FROM t` gives 501 for each row,
+`SELECT a, (SELECT (SELECT COUNT(*) FROM u WHERE u.a = x.a) FROM t AS x WHERE x.b = 10) FROM t`
+gives 2 for each row, `SELECT a, a IN (SELECT (SELECT u.a) FROM u) FROM t` gives `(1, 1)`,
+`(2, 0)` and `(NULL, NULL)`, and `SELECT 1 FROM t WHERE a IN (SELECT u.a FROM u WHERE
+EXISTS(SELECT 1 FROM e WHERE e.a = u.a))` gives no row.
+
+## Compute::subquery
+
+In `src/select/subquery.rs`. `Parser::operand_select` and `Parser::exists` in that file read the
+two forms. Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the section
+`mod subquery`.
+
+`( <select> )` as an operand. https://www.sqlite.org/lang_expr.html has a section on subquery
+expressions and one on `EXISTS`. This run had no network, so no text of them is copied here:
+each rule below is from a measurement.
+- `SELECT (SELECT 1), (SELECT NULL), (SELECT a FROM e), (SELECT 1) + 1, typeof((SELECT 1.5)),
+  (SELECT 1.5), - (SELECT 2), (SELECT 2) * (SELECT 3), ((SELECT 4))` gives
+  `1, NULL, NULL, 2, real, 1.5, -2, 6, 4`.
+- `SELECT (SELECT a FROM t WHERE a > 5), (SELECT x FROM r WHERE x > 2)` gives `NULL, 2.5`, and
+  `SELECT (SELECT b FROM t WHERE a = 2), (SELECT c FROM u WHERE a = 9)` gives `20, NULL`.
+- In each place of an expression: `SELECT (SELECT 1) IN (SELECT 1), 1 IN (SELECT (SELECT 1)),
+  (SELECT 2) IN (1, (SELECT 2)), (SELECT 1) BETWEEN (SELECT 0) AND (SELECT 2)` gives
+  `1, 1, 1, 1`, `SELECT (SELECT a FROM u WHERE c = 500) = 5, (SELECT a FROM u WHERE c = 500)
+  IS NULL, (SELECT a FROM e) IS NULL, COALESCE((SELECT a FROM e), 9), abs((SELECT - 3))` gives
+  `1, 0, 1, 9, 3`, and `SELECT CASE WHEN EXISTS(SELECT 1 FROM e) THEN 1 ELSE 2 END,
+  CASE (SELECT 1) WHEN 1 THEN 5 END, CAST((SELECT 7) AS REAL)` gives `2, 5, 7.0`.
+  `SELECT (SELECT (SELECT (SELECT (SELECT 7))))` gives 7.
+- With `FROM`: `SELECT a FROM t WHERE b > (SELECT AVG(b) FROM t)` gives the row NULL,
+  `SELECT a, CASE WHEN b > (SELECT AVG(b) FROM t) THEN a * 2 ELSE b * 10 END FROM t` gives
+  `(1, 100)`, `(2, 200)` and `(NULL, NULL)`, `SELECT a FROM t WHERE a = (SELECT MAX(a) FROM t)`
+  gives `2`, `SELECT a FROM t WHERE (SELECT 1)` gives three rows and `WHERE (SELECT 0)` none,
+  `SELECT a, (SELECT a FROM u WHERE c = 500) FROM t WHERE a = 1` gives `(1, 5)`, and
+  `SELECT (SELECT 1) FROM e` gives no row.
+- Two or more result columns: `SELECT (SELECT 1, 2)`, `SELECT (SELECT * FROM t)`,
+  `SELECT (SELECT 1, 2) + 1` and `SELECT (SELECT a, a FROM e)` give
+  "sub-select returns 2 columns - expected 1". It is the same error here, so a row value such
+  as `(SELECT 1, 2)` stays an error.
+- Two or more rows: `SELECT (SELECT a FROM u), (SELECT c FROM u)` gives `1, 100`, the first row.
+  `SELECT (SELECT a FROM t ORDER BY 1), (SELECT DISTINCT a FROM u), (SELECT a FROM u GROUP BY
+  a)` gives `NULL, 1, 1`, and `SELECT a, (SELECT c FROM u WHERE u.a = t.a) FROM t` gives
+  `(1, 100)`, `(2, NULL)` and `(NULL, NULL)`. The engine has no promise for the order of the
+  rows of a `SELECT`, so a subquery with two or more rows is the error "a subquery with more
+  than one row is not supported" here. That is the decision of ticket #119.
+- A text: `SELECT (SELECT s FROM tx)` gives `a`. It is the error of the section `Cell` here.
+- `SELECT (SELECT 9223372036854775807 + 1)` gives a real number, and an error here.
+  In an `EXISTS` it is no error: the section `Plan::run`.
+- `SELECT (SELECT 1) (SELECT 2)`, `SELECT (SELECT 1` and `SELECT (SELECT)` are errors.
+
+`EXISTS ( <select> )` gives the integer 1 or 0:
+- `SELECT EXISTS(SELECT 1), EXISTS(SELECT a FROM e), NOT EXISTS(SELECT a FROM e),
+  EXISTS(SELECT NULL), EXISTS (SELECT 1, 2), EXISTS(SELECT a FROM t), NOT EXISTS(SELECT 1),
+  EXISTS(SELECT * FROM t), EXISTS(SELECT 0)` gives `1, 0, 1, 1, 1, 1, 0, 1, 1`. So a row of
+  NULL or 0 is a row, and the number of result columns does not count.
+- `SELECT EXISTS(SELECT COUNT(*) FROM e), EXISTS(SELECT MAX(a) FROM e),
+  EXISTS(SELECT a FROM u WHERE a > 5), typeof(EXISTS(SELECT 1)), EXISTS(SELECT 1) + 1,
+  - EXISTS(SELECT 1), exists(select 1)` gives `1, 1, 0, integer, 2, -1, 1`.
+- `NOT EXISTS` is the `NOT` of `Parser::unary`, with its row in the precedence table:
+  `SELECT EXISTS(SELECT 1) = 1, NOT EXISTS(SELECT 1) = 1, NOT EXISTS(SELECT 1) + 5,
+  1 = EXISTS(SELECT 1), EXISTS(SELECT 1) IN (1), EXISTS(SELECT 1) IS NULL` gives
+  `1, 0, 0, 1, 1, 0`.
+- `SELECT EXISTS(SELECT 1 FROM e), (SELECT 1 FROM e), EXISTS(SELECT a FROM t GROUP BY a),
+  EXISTS(SELECT a FROM t GROUP BY a HAVING a > 5)` gives `0, NULL, 1, 0`.
+- A row with a text is a row: `SELECT EXISTS(SELECT s FROM tx), EXISTS(SELECT * FROM tx)` gives
+  `1, 1`, and `EXISTS(SELECT s FROM tx WHERE 0)` gives 0.
+- `SELECT EXISTS (1)` and `SELECT EXISTS 1` are syntax errors, and
+  `SELECT EXISTS(SELECT nosuch FROM t)` gives "no such column: nosuch".
+
+A subquery that names a column of the outer query gives its value for each row of that query:
+- `SELECT a, (SELECT COUNT(*) FROM t AS x WHERE x.a < t.a), (SELECT COUNT(*) FROM u WHERE
+  u.a = t.a), EXISTS(SELECT 1 FROM u WHERE u.a = t.a), (SELECT MAX(c) FROM u WHERE u.a = t.a)
+  FROM t` gives `(1, 0, 2, 1, 200)`, `(2, 1, 0, 0, NULL)` and `(NULL, 0, 0, 0, NULL)`.
+- `SELECT a, b, (SELECT COUNT(*) FROM t AS x WHERE x.b < t.b), (SELECT COUNT(*) FROM t AS x
+  WHERE x.a > t.a AND x.b < t.b) FROM t` gives `(1, 10, 0, 0)`, `(2, 20, 1, 0)` and
+  `(NULL, 30, 2, 0)`.
+- `SELECT a FROM t WHERE EXISTS(SELECT 1 FROM u WHERE u.a = t.a)` gives `1`, with `NOT EXISTS`
+  it gives `2` and `NULL`, and `SELECT a FROM t WHERE EXISTS(SELECT 1 FROM t AS x WHERE
+  x.b < t.b)` gives `2` and `NULL`.
+- `SELECT x.a, (SELECT COUNT(*) FROM t AS y WHERE y.b > x.b) FROM t AS x` gives `(1, 2)`,
+  `(2, 1)` and `(NULL, 0)`, `SELECT a, (SELECT t.a + u.c FROM u WHERE u.a = 5),
+  (SELECT a FROM e WHERE e.a = t.a) FROM t` gives `(1, 501, NULL)`, `(2, 502, NULL)` and
+  `(NULL, NULL, NULL)`, `SELECT a, (SELECT b FROM t AS y WHERE y.a = t.a) FROM t` gives
+  `(1, 10)`, `(2, 20)` and `(NULL, NULL)`, and `SELECT a, EXISTS(SELECT 1 FROM u WHERE u.c >
+  t.b * 10) FROM t` gives 1 for each row.
+- Two outer tables: `SELECT t.a, u.a, (SELECT COUNT(*) FROM e WHERE e.a = t.a + u.a),
+  EXISTS(SELECT 1 FROM t AS z WHERE z.a = u.a) FROM t, u WHERE t.a = 1` gives `(1, 1, 0, 1)`
+  two times and `(1, 5, 0, 0)`.
+- A subquery in a subquery: `SELECT a, (SELECT COUNT(*) FROM u WHERE c > (SELECT MAX(b) FROM
+  t)) FROM t` gives 3 for each row, and `SELECT a, (SELECT COUNT(*) FROM u WHERE u.a = t.a AND
+  EXISTS(SELECT 1 FROM t AS z WHERE z.a = u.a)) FROM t` gives `(1, 2)`, `(2, 0)` and `(NULL, 0)`.
+
+With the aggregate functions and the groups of the outer query:
+- `SELECT COUNT(*), (SELECT COUNT(*) FROM u) FROM t` gives `3, 3`, and
+  `SELECT SUM((SELECT 1)), COUNT(*) + (SELECT 1), MAX((SELECT COUNT(*) FROM u WHERE u.a = t.a))
+  FROM t` gives `3, 4, 2`.
+- `SELECT a, (SELECT COUNT(*) FROM u WHERE u.a = t.a) FROM t GROUP BY a` gives `(NULL, 0)`,
+  `(1, 2)` and `(2, 0)`, `SELECT a, (SELECT COUNT(*) FROM u) FROM t GROUP BY a` gives 3 for
+  each group, `SELECT a FROM t GROUP BY a HAVING EXISTS(SELECT 1 FROM u WHERE u.a = t.a)` gives
+  `1`, and `SELECT DISTINCT (SELECT COUNT(*) FROM u WHERE u.a = t.a) FROM t` gives `2` and `0`.
+- `SELECT (SELECT COUNT(*) FROM u WHERE u.a = t.a), COUNT(*) FROM t` gives `2, 3`: the value of
+  one row of `t`. Here a subquery that names a column of the outer query is a column outside
+  an aggregate function, so it is the error of the section `mod aggregate`. With `GROUP BY`,
+  it can name only the terms, by the rule of the section `mod group`.
+- `INSERT INTO e SELECT (SELECT MAX(c) FROM u) FROM t WHERE EXISTS(SELECT 1 FROM u WHERE
+  u.a = t.a)` adds the row `500`.
+
+The engine runs a subquery that names no column of the outer query one time for a statement,
+on the first row that needs it, and keeps the value. It runs each other subquery for each
+row that needs it. The count of row combinations adds each run. An `EXISTS` stops at the
+first row, when the subquery has no aggregate function and no `GROUP BY`. An operand stops at
+the second one, when the subquery has no aggregate function, no `GROUP BY` and no `ORDER BY`.
+The count has the whole product of each run.
+Each error of a subquery is an error of the statement, and no `IN` removes it:
+`SELECT 1 IN (1, (SELECT a FROM u))` gives 1 there and an error here.
+An `EXISTS` does not compute the items of its subquery: the section `Plan::run`.
+
+The heights are in the section `Parser::subselect`. An operand and an `EXISTS` are one level
+above the highest expression of the subquery, and SQLite adds the heights of the two
+expressions. With the `T(n)` of that section:
+- `T(997) (SELECT 1)` and `T(997) EXISTS(SELECT 1)` work, and the two with `T(998)` are errors.
+- `(SELECT T(498) 1)` and `EXISTS(SELECT T(498) 1)` work, and the two with `T(499)` are errors.
+- `T(996) (NOT EXISTS(SELECT 1))` and `T(996) abs((SELECT 1))` work, and the two with
+  `T(997)` are errors.
+- `SELECT 1 FROM t WHERE T(997) (SELECT 1)` works and with `T(998)` it is an error.
+The engine follows these rules.
+
+## Plan::run
+
+In `src/select/tables.rs`, with `present` in that file. The rule of the parameter `presence`:
+an `EXISTS` needs no value of its subquery, so SQLite does not compute the items.
+Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the section `mod subquery` and a
+table `w(a INTEGER)` with the rows `9223372036854775807` and `1`. `L` is
+`abs(-9223372036854775807 - 1)`: `SELECT L` gives "integer overflow".
+- `SELECT EXISTS(SELECT 9223372036854775807 + 1), EXISTS(SELECT L), EXISTS(SELECT L FROM t),
+  EXISTS(SELECT L FROM e), EXISTS(SELECT L FROM t WHERE a > 5), NOT EXISTS(SELECT L FROM t)`
+  gives `1, 1, 1, 0, 0, 0`. So an item is not computed.
+- `SELECT EXISTS(SELECT DISTINCT L FROM t), EXISTS(SELECT L FROM t ORDER BY 1),
+  EXISTS(SELECT L, a FROM t ORDER BY 2), EXISTS(SELECT (SELECT a FROM u) FROM t),
+  EXISTS(SELECT s + 1 FROM tx), EXISTS(SELECT 1, L)` gives 1 for each one. So `DISTINCT` and
+  `ORDER BY` do not compute an item.
+- With an aggregate function and no `GROUP BY`: `SELECT EXISTS(SELECT abs(MIN(a) -
+  9223372036854775807 - 2) FROM t), EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 4)
+  FROM t), EXISTS(SELECT SUM(L) FROM e), EXISTS(SELECT SUM(L) FROM t WHERE a > 5)` gives
+  `1, 1, 1, 1`. The first two with no `EXISTS` around them give "integer overflow". So the
+  expression around the function is not computed.
+- For each row of the outer query: `SELECT a, EXISTS(SELECT L FROM u WHERE u.a = t.a),
+  EXISTS(SELECT abs(t.a - 9223372036854775807 - 2)) FROM t` gives `(1, 1, 1)`, `(2, 0, 1)` and
+  `(NULL, 0, 1)`, and `SELECT a FROM t WHERE EXISTS(SELECT abs(x.a - 9223372036854775807 - 2)
+  FROM t AS x WHERE x.b < t.b)` gives `2` and `NULL`.
+- These parts are computed, and each one gives "integer overflow":
+  `SELECT EXISTS(SELECT 1 FROM t WHERE L > 0)`, `SELECT EXISTS(SELECT SUM(L) FROM t)`,
+  `SELECT EXISTS(SELECT SUM(L))`, `SELECT EXISTS(SELECT SUM(a) FROM w)`,
+  `SELECT EXISTS(SELECT a FROM t GROUP BY a HAVING L > 0)` and
+  `SELECT EXISTS(SELECT a FROM t GROUP BY L)`. So the `WHERE`, the argument of an aggregate
+  function, the sum, the `HAVING` and the terms of the `GROUP BY` are computed.
+- An operand and an `IN` compute the item: `SELECT (SELECT L)`, `SELECT 1 IN (SELECT L)` and
+  `SELECT (SELECT L FROM t WHERE a = 1)` give "integer overflow".
+
+The engine follows these rules for a subquery with no `GROUP BY`. Two forms are an error here
+where SQLite gives a value:
+- `SELECT EXISTS(SELECT L FROM t GROUP BY a)` gives 1, and
+  `SELECT EXISTS(SELECT L FROM t GROUP BY a HAVING a > 5)` gives 0. Here a subquery with
+  `GROUP BY` computes its items for each group.
+- `SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2))` gives 1. Here a subquery
+  with no `FROM` and an aggregate function computes its items: that is where the engine
+  computes the argument of the function.
+
+## own_aggregates
+
+In `src/select/subquery.rs`. Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the
+section `mod subquery`.
+
+An aggregate function in a subquery whose argument names columns of the outer query.
+- SQLite computes it over the rows of the outer query when the argument names no column of
+  the subquery: `SELECT (SELECT MAX(t.a) FROM u) FROM t` gives the one row `2`,
+  `SELECT (SELECT COUNT(t.a) FROM u) FROM t` gives the one row `2`, and
+  `SELECT (SELECT MAX(a)) FROM t` gives the one row `2`. That is not built: the three are the
+  error "an aggregate function over a column of the outer query is not supported" here.
+- With a column of the subquery in the argument, it is an aggregate function of the subquery:
+  `SELECT (SELECT MAX(t.a + u.a) FROM u) FROM t` gives `6`, `7` and `NULL`. So it is here.
+- An outer column next to the aggregate function: `SELECT a, (SELECT MAX(u.a) + t.a FROM u)
+  FROM t` gives `(1, 6)`, `(2, 7)` and `(NULL, NULL)`. So it is here.
+- With no column in the argument, it is an aggregate function of the subquery:
+  `SELECT (SELECT COUNT(*)) FROM t` gives 1 for each row, `SELECT (SELECT MAX(5)) FROM t` gives
+  5 for each row, and `SELECT (SELECT COUNT(*) FROM e) FROM t` gives 0 for each row.
+- `SELECT (SELECT 1 FROM t WHERE COUNT(*) > 0)` gives "misuse of aggregate function COUNT()".
+  It is the error of `Rules::aggregate` for a `WHERE` here.
 
 ## Parser::comparison
 
@@ -325,6 +731,61 @@ In a WHERE it gives "misuse of aggregate function MAX()" for
 A comment in the body of `Rules::aggregate`, above the error for an aggregate function inside an aggregate function:
 
 SQLite 3.49.1 gives "misuse of aggregate function COUNT()" for `SELECT MAX(COUNT(*))`.
+
+## abs
+
+In `src/select/compute.rs`. `Parser::call` in `src/select.rs` reads the call.
+
+The value of `abs ( arg )`. https://www.sqlite.org/lang_corefunc.html#abs is the document of
+the function. This run had no network, so no text of it is copied here: each rule below is
+from a measurement.
+
+Measured on SQLite 3.46.1, with `yt sqlite`:
+- `SELECT abs(-5), abs(5), abs(0), abs(NULL), typeof(abs(-5)), typeof(abs(-1.5)), abs(-1.5),
+  abs(2.5), ABS(-3), Abs(-3), typeof(abs(NULL))` gives `5, 5, 0, NULL, integer, real, 1.5,
+  2.5, 3, 3, null`. So an integer stays an integer, a real number stays a real number, and
+  the name is case-insensitive. `SELECT abs (1)` gives 1.
+- `SELECT abs(-9223372036854775808)` and `SELECT abs(-9223372036854775807 - 1)` give
+  "integer overflow". `SELECT abs(-9223372036854775807), abs(9223372036854775807)` gives
+  `9223372036854775807` two times. Here the first statement is an error of the lexer for the
+  literal, and the second one is "integer overflow".
+- `SELECT abs(CAST(-9223372036854775807 - 1 AS REAL))` gives the real number
+  `9.223372036854776e+18`.
+- `SELECT abs()`, `SELECT abs(1, 2)` and `SELECT abs(*)` give "wrong number of arguments to
+  function abs()". Here the first two are "wrong number of arguments to function abs", and
+  `abs(*)` is an error of the syntax.
+- `SELECT abs(DISTINCT 1)` and `SELECT abs(ALL 1)` give 1, and `SELECT abs(DISTINCT -1),
+  abs(ALL -1)` gives `1, 1`. So `ALL` and `DISTINCT` have no effect, and they have none here.
+- The negative zero: `SELECT -0.0, abs(-0.0), abs(0 * - CAST(1 AS REAL)), abs(0.0)` gives
+  `-0.0, -0.0, -0.0, 0.0`. So `abs` keeps the negative zero, and it does here.
+  `SELECT abs(-0.0) = 0, abs(-0.0) = 0.0, abs(-0.0) < 0, abs(-0.0) IS NULL` gives `1, 1, 0, 0`,
+  and `CAST(abs(-0.0) AS TEXT)` gives `0.0`.
+- `abs` is not an aggregate function. With a table `t(a, b, c)` of the rows `(-1, 5, 7)`,
+  `(2, 9, 3)`, `(NULL, NULL, 1)` and `(-4, 2, NULL)`: `SELECT abs(a) FROM t` gives the four
+  rows `1`, `2`, `NULL`, `4`, `SELECT abs(b-c), abs(a) FROM t` gives `(2, 1)`, `(6, 2)`,
+  `(NULL, NULL)`, `(NULL, 4)`, `SELECT a FROM t WHERE abs(a) > 1` gives `2` and `-4`, and
+  `SELECT abs(MAX(a)), MAX(abs(a)), abs(COUNT(*)), SUM(abs(a)) FROM t` gives `2, 4, 4, 7`.
+  `SELECT a FROM t GROUP BY a HAVING abs(a) > 1` gives `-4` and `2`.
+- In each place of an expression: `SELECT abs(abs(-1)), - abs(-2), abs(-2) + 1, abs(1) IN (1),
+  CASE abs(-1) WHEN 1 THEN 5 END, CAST(abs(-7) AS REAL), COALESCE(NULL, abs(-3)), NOT abs(0)`
+  gives `1, -2, 3, 1, 5, 7.0, 3, 1`. `INSERT INTO t VALUES(abs(-8), abs(NULL), abs(-1.5))`
+  stores `(8, NULL, 1.5)`, and `DELETE FROM t WHERE abs(a) = 8` removes that row.
+- `SELECT abs(-5) AS abs` gives 5, `SELECT abs` gives "no such column: abs", and
+  `SELECT abs(1 AS a)`, `SELECT abs(1`, `SELECT abs(1,)` and `SELECT main.abs(1)` are errors.
+  `abs(1) FILTER (WHERE 1)` and `abs(1) OVER ()` are errors there and here.
+
+The overflow is an error in SQLite, and not a value that this engine does not compute. So
+`Deferred::stays` keeps it, and no `IN` removes it. SQLite does not compute each `abs`:
+`SELECT COALESCE(1, abs(-9223372036854775807 - 1))` and
+`SELECT 1 IN (1, abs(-9223372036854775807 - 1))` give 1 there, and
+`SELECT abs(-9223372036854775807 - 1) IN ()` gives 0. The three are "integer overflow" here.
+`SELECT 1 IN (abs(-9223372036854775807 - 1), 1)` gives "integer overflow" there and here.
+An overflow in the argument is a real number in SQLite: `SELECT typeof(abs(9223372036854775807
++ 1))` gives `real`. It is an error here, as each integer overflow is.
+
+The height, with the `H` and `G` of the section `Shape`: `abs(H)` is an error, `abs(G)` works
+and `- abs(G)` is an error. So `abs` has the height of its argument plus 1, as each other
+function call has.
 
 ## Parser::cast
 
@@ -1263,8 +1724,10 @@ The check of the unique indexes is after it: section `NewKeys::check`.
 In `src/select/tables.rs`. The section `mod tables` has the tables of the measurements.
 
 Runs `SELECT [ALL | DISTINCT] <items> FROM <tables> [WHERE <expr>]`.
-`from_at` is the index of the `FROM`. `Parser::items` and `Parser::table_list` have the
-syntax of the two lists.
+`Parser::items` and `Parser::table_list` have the syntax of the two lists.
+Since ticket #119 the work is in two parts: `Plan::prepare` reads the statement to its end
+and gives each error that does not depend on a row, and `Plan::run` reads the rows. A
+subquery is a `Plan` that can run more than one time. The measurements below hold for both.
 
 The result has one row for each combination of one row of each table, in this order: the
 rows of one table in the order of their inserts, and the first table of the `FROM` as the

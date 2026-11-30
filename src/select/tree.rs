@@ -43,7 +43,10 @@ impl<'a> Tree<'a> {
                     | After::Or(right) => into.push(*right),
                     After::Between { low, high } => into.extend([*low, *high]),
                     After::In { list } => into.extend(list),
-                    After::IsNull { .. } | After::EmptyIn { .. } | After::Not => {}
+                    After::IsNull { .. }
+                    | After::EmptyIn { .. }
+                    | After::InSelect { .. }
+                    | After::Not => {}
                 }
             }
             Expr::Start(start) => match start {
@@ -51,6 +54,8 @@ impl<'a> Tree<'a> {
                 | Start::Real(_)
                 | Start::Null
                 | Start::Column { .. }
+                | Start::Outer { .. }
+                | Start::Subquery { .. }
                 | Start::CountStar { .. } => {}
                 Start::Plus(operand) | Start::Minus(operand) | Start::Not(operand) => {
                     into.push(*operand);
@@ -91,6 +96,21 @@ pub(super) enum Start<'a> {
     Column {
         index: usize,
         with_table: bool,
+    },
+    /// In a subquery, a column of a table of the `FROM` of the query around it: its index in
+    /// the row of that query. `with_table` is true for `<table> . <column>`.
+    Outer {
+        index: usize,
+        with_table: bool,
+    },
+    /// `( <select> )` as an operand, or `EXISTS ( <select> )` when `exists` is true.
+    /// `index` is the place of the subquery in the list of the parser, `height` is the height
+    /// of its highest expression, and `outer` has the columns of this query that it names.
+    Subquery {
+        index: usize,
+        exists: bool,
+        height: usize,
+        outer: Vec<usize>,
     },
     /// Unary `+`.
     Plus(Id),
@@ -157,8 +177,14 @@ pub(super) enum After<'a> {
     EmptyIn {
         not: bool,
     },
-    /// The `NOT` of `NOT BETWEEN` and of `NOT IN` with one element or more. The left operand
-    /// is the `BETWEEN` or the `IN`.
+    /// `IN ( <select> )`. `index` is the place of the subquery in the list of the parser, and
+    /// `height` is the height of the highest expression of the subquery.
+    InSelect {
+        index: usize,
+        height: usize,
+    },
+    /// The `NOT` of `NOT BETWEEN` and of `NOT IN` with one element or more, or with a
+    /// subquery. The left operand is the `BETWEEN` or the `IN`.
     Not,
 }
 
@@ -167,6 +193,7 @@ pub(super) enum After<'a> {
 pub(super) enum Function {
     Coalesce,
     Nullif,
+    Abs,
     Count,
     Min,
     Max,
@@ -180,6 +207,7 @@ impl Function {
         match name.to_ascii_uppercase().as_str() {
             "COALESCE" => Some(Function::Coalesce),
             "NULLIF" => Some(Function::Nullif),
+            "ABS" => Some(Function::Abs),
             "COUNT" => Some(Function::Count),
             "MIN" => Some(Function::Min),
             "MAX" => Some(Function::Max),
@@ -191,6 +219,6 @@ impl Function {
 
     /// True for the functions of https://www.sqlite.org/lang_aggfunc.html.
     pub(super) fn is_aggregate(self) -> bool {
-        !matches!(self, Function::Coalesce | Function::Nullif)
+        !matches!(self, Function::Coalesce | Function::Nullif | Function::Abs)
     }
 }

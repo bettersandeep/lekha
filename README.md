@@ -10,7 +10,7 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 |---|---|
 | Score on expressions and tables | **20,024 of 20,024** records of two SQLite test files give the same answer as SQLite |
 | Score on aggregates and `GROUP BY`, in work | 19,940 of 20,024 records of two more SQLite test files |
-| Score on SQLite's whole test suite | **5,837,389 of 5,939,879** records of the 622 files of SQLite's sqllogictest suite, 98.27%. 417 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
+| Score on SQLite's whole test suite | **5,797,341 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.26%. 413 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
 | Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
 | Generated SQL compared with real SQLite | **2,684 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,201 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |

@@ -83,13 +83,13 @@ fn insert_select_with_an_error_adds_no_row() {
             "error: unsupported syntax at Word(\"RETURNING\")",
         ),
         (
-            "INSERT INTO t SELECT x, MAX(y) FROM u",
+            "INSERT INTO t SELECT x, SUM(y) FROM u",
             "error: a column outside an aggregate function is not supported in a SELECT with \
              an aggregate function",
         ),
         (
-            "INSERT INTO t SELECT x, y FROM u ORDER BY x",
-            "error: an ORDER BY term that is not the number of a result column is not supported",
+            "INSERT INTO t SELECT x, y FROM u ORDER BY x COLLATE BINARY",
+            "error: unsupported syntax at Word(\"COLLATE\")",
         ),
     ] {
         assert_eq!(run(&mut tables, sql), want, "{sql}");

@@ -75,6 +75,138 @@ impl<'a> Tree<'a> {
             },
         }
     }
+
+    /// True when `a` and `b` are the same expression: the same form with the same parts.
+    /// A column is the same with and without its table in front. Two subqueries are never
+    /// the same, and neither are two places where the parser stopped. It walks with a list
+    /// and no recursion. A `GROUP BY` term and an `ORDER BY` term find their expression in
+    /// the result columns with it. Measurements: `docs/sqlite-measurements.md`, section `terms`.
+    pub(super) fn same(&self, a: Id, b: Id) -> bool {
+        let mut todo = vec![(a, b)];
+        while let Some((a, b)) = todo.pop() {
+            if a == b {
+                continue;
+            }
+            match (self.get(a), self.get(b)) {
+                (
+                    Expr::After { left, rest },
+                    Expr::After {
+                        left: other_left,
+                        rest: other,
+                    },
+                ) => {
+                    todo.push((*left, *other_left));
+                    if !same_after(rest, other, &mut todo) {
+                        return false;
+                    }
+                }
+                (Expr::Start(start), Expr::Start(other)) => {
+                    if !same_start(start, other, &mut todo) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// The work of `Tree::same` for two operators after a left operand. Adds the pairs of their
+/// parts to `todo`, and gives false when the two differ without their parts.
+fn same_after(a: &After<'_>, b: &After<'_>, todo: &mut Vec<(Id, Id)>) -> bool {
+    match (a, b) {
+        (After::Arithmetic(op, right), After::Arithmetic(other_op, other))
+        | (After::Comparison(op, right), After::Comparison(other_op, other))
+            if op == other_op =>
+        {
+            todo.push((*right, *other));
+        }
+        (After::And(right), After::And(other)) | (After::Or(right), After::Or(other)) => {
+            todo.push((*right, *other));
+        }
+        (After::IsNull { not }, After::IsNull { not: other })
+        | (After::EmptyIn { not }, After::EmptyIn { not: other })
+            if not == other => {}
+        (
+            After::Between { low, high },
+            After::Between {
+                low: other_low,
+                high: other_high,
+            },
+        ) => todo.extend([(*low, *other_low), (*high, *other_high)]),
+        (After::In { list }, After::In { list: other }) if list.len() == other.len() => {
+            todo.extend(list.iter().copied().zip(other.iter().copied()));
+        }
+        (After::Not, After::Not) => {}
+        _ => return false,
+    }
+    true
+}
+
+/// The work of `Tree::same` for two expressions that do not start with an operand.
+fn same_start(a: &Start<'_>, b: &Start<'_>, todo: &mut Vec<(Id, Id)>) -> bool {
+    match (a, b) {
+        (Start::Integer(value), Start::Integer(other)) if value == other => {}
+        (Start::Real(value), Start::Real(other)) if value.to_bits() == other.to_bits() => {}
+        (Start::Null, Start::Null) | (Start::CountStar { .. }, Start::CountStar { .. }) => {}
+        (Start::Column { index, .. }, Start::Column { index: other, .. })
+        | (Start::Outer { index, .. }, Start::Outer { index: other, .. })
+            if index == other => {}
+        (Start::Plus(operand), Start::Plus(other))
+        | (Start::Minus(operand), Start::Minus(other))
+        | (Start::Not(operand), Start::Not(other)) => todo.push((*operand, *other)),
+        (
+            Start::Call {
+                function,
+                args,
+                distinct,
+                ..
+            },
+            Start::Call {
+                function: other_function,
+                args: other_args,
+                distinct: other_distinct,
+                ..
+            },
+        ) if function == other_function
+            && distinct == other_distinct
+            && args.len() == other_args.len() =>
+        {
+            todo.extend(args.iter().copied().zip(other_args.iter().copied()));
+        }
+        (
+            Start::Cast { operand, to_real },
+            Start::Cast {
+                operand: other,
+                to_real: other_to_real,
+            },
+        ) if to_real == other_to_real => todo.push((*operand, *other)),
+        (
+            Start::Case {
+                base,
+                whens,
+                otherwise,
+            },
+            Start::Case {
+                base: other_base,
+                whens: other_whens,
+                otherwise: other_otherwise,
+            },
+        ) if base.is_some() == other_base.is_some()
+            && whens.len() == other_whens.len()
+            && otherwise.is_some() == other_otherwise.is_some() =>
+        {
+            todo.extend(base.iter().copied().zip(other_base.iter().copied()));
+            for ((when, then), (other_when, other_then)) in whens.iter().zip(other_whens) {
+                todo.extend([(*when, *other_when), (*then, *other_then)]);
+            }
+            let other = other_otherwise.iter().copied();
+            todo.extend(otherwise.iter().copied().zip(other));
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// One expression.

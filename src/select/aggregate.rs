@@ -1,15 +1,16 @@
-//! Aggregate functions over the row combinations of a `SELECT` with `FROM` and no `GROUP BY`.
+//! Aggregate functions over the row combinations of one group of a `SELECT` with `FROM`.
 //!
 //! The functions are those of https://www.sqlite.org/lang_aggfunc.html: `COUNT(*)`, `COUNT`,
-//! `SUM`, `MIN`, `MAX` and `AVG`, each with `ALL` or `DISTINCT`. The result is one row.
-//! Each aggregate function has one `Accumulator`. `Plan::run` gives it each row combination
-//! that the `WHERE` keeps, one time, and it keeps no row combination.
-//! A column outside an aggregate function is an error here. SQLite gives a value of one row.
-//! Measurements: `docs/sqlite-measurements.md`, section `mod aggregate`.
+//! `SUM`, `MIN`, `MAX` and `AVG`, each with `ALL` or `DISTINCT`. With no `GROUP BY`, all rows
+//! are one group. Each aggregate function of a group has one `Accumulator`. The module
+//! `group` gives it each row combination of the group, one time. With one `MIN` or `MAX`, a
+//! column outside an aggregate function has the value of the row of the minimum or maximum.
+//! Each other such column is an error here. SQLite gives a value of one row.
+//! Measurements: `docs/sqlite-measurements.md`, sections `mod aggregate` and `Bare`.
 
 use std::collections::HashSet;
 
-use super::tables::{Item, Key, key};
+use super::tables::{Key, key};
 use super::tree::{Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Num, finite, order, overflow};
 use super::{Compute, Error};
@@ -26,12 +27,21 @@ pub(super) struct Found {
 /// left: `Aggregates::add` computes the arguments in that order, so the error of a
 /// statement with two errors is the one of the left argument, as for each other expression.
 pub(super) fn find(tree: &Tree<'_>, id: Id) -> Found {
+    find_outside(tree, id, &|_| false)
+}
+
+/// The work of `find`, for the parts of the expression `id` that are in no expression for
+/// which `covered` is true: the module `group` gives the terms of a `GROUP BY` with it.
+pub(super) fn find_outside(tree: &Tree<'_>, id: Id, covered: &dyn Fn(Id) -> bool) -> Found {
     let mut found = Found {
         aggregates: Vec::new(),
         columns: Vec::new(),
     };
     let mut todo = vec![id];
     while let Some(id) = todo.pop() {
+        if covered(id) {
+            continue;
+        }
         match tree.get(id) {
             Expr::Start(Start::CountStar { .. }) => found.aggregates.push(id),
             Expr::Start(Start::Call { function, .. }) if function.is_aggregate() => {
@@ -169,58 +179,99 @@ struct Accumulator {
     best: Option<Num>,
 }
 
-/// The aggregate functions of the items of one `SELECT`.
+impl Accumulator {
+    /// The empty state of the aggregate function at `id`.
+    fn new(id: Id, function: Function, arg: Option<Id>, distinct: bool) -> Accumulator {
+        Accumulator {
+            id,
+            function,
+            arg,
+            seen: distinct.then(HashSet::new),
+            count: 0,
+            sum: Sum::default(),
+            best: None,
+        }
+    }
+}
+
+/// The row that the columns outside the one `MIN` or `MAX` of a group have their values from:
+/// the row of the minimum or maximum. Ticket #154 gives this rule from the section "Bare
+/// columns in an aggregate query" of https://www.sqlite.org/lang_select.html. Of two rows
+/// with the minimum, SQLite 3.46.1 takes the first one that it reads, and with `DISTINCT` in
+/// the function another one. Here two such rows with other values are sure only in the order
+/// of the inserts of one table. Measurements: `docs/sqlite-measurements.md`, section `Bare`.
+struct Bare {
+    /// The columns outside the function, as indexes of the row.
+    columns: Vec<usize>,
+    /// True when the engine and SQLite read the row combinations in the same order.
+    ordered: bool,
+    /// The row combination of the minimum or maximum so far.
+    row: Option<Vec<Cell>>,
+    /// True when another row combination has the same minimum or maximum, has another value
+    /// in one of `columns`, and the first one of the two is not sure.
+    unsure: bool,
+}
+
+/// What `Aggregates::chosen` gives: the row of the minimum or maximum of a group.
+pub(super) enum Chosen<'r> {
+    Row(&'r [Cell]),
+    /// The function has no value: the group has no row, or only NULL.
+    NoValue,
+    /// Two rows have the minimum or maximum, and SQLite's choice of one is not copied.
+    Unsure,
+}
+
+/// The aggregate functions of one group of a `SELECT`.
 pub(super) struct Aggregates {
     list: Vec<Accumulator>,
+    bare: Option<Bare>,
 }
 
 impl Aggregates {
-    /// The aggregate functions of `items`, or `None` when they have none.
-    /// A column in no argument of an aggregate function, also the column of a `*`, is an
-    /// error when an item has an aggregate function. SQLite gives a value of one row.
-    pub(super) fn of(tree: &Tree<'_>, items: &[Item]) -> Result<Option<Aggregates>, Error> {
-        let mut list = Vec::new();
-        let mut column = false;
-        for item in items {
-            match item {
-                Item::Columns(_) => column = true,
-                Item::Expr(id) => {
-                    let found = find(tree, *id);
-                    column |= !found.columns.is_empty();
-                    for id in found.aggregates {
-                        let (function, arg, distinct) = match tree.get(id) {
-                            Expr::Start(Start::Call {
-                                function,
-                                args,
-                                distinct,
-                                ..
-                            }) => (*function, args.first().copied(), *distinct),
-                            _ => (Function::Count, None, false),
-                        };
-                        list.push(Accumulator {
-                            id,
-                            function,
-                            arg,
-                            seen: distinct.then(HashSet::new),
-                            count: 0,
-                            sum: Sum::default(),
-                            best: None,
-                        });
-                    }
-                }
-            }
-        }
-        if list.is_empty() {
-            return Ok(None);
-        }
-        if column {
-            return Err(Error(
-                "a column outside an aggregate function is not supported in a SELECT with an \
-                 aggregate function"
-                    .to_string(),
-            ));
-        }
-        Ok(Some(Aggregates { list }))
+    /// The empty state of the aggregate functions at `ids`. `bare` has the columns outside
+    /// the one `MIN` or `MAX`, when the `SELECT` has such columns: `Bare` has the rule, and
+    /// `ordered` is its field.
+    pub(super) fn new(
+        tree: &Tree<'_>,
+        ids: &[Id],
+        bare: Option<&[usize]>,
+        ordered: bool,
+    ) -> Aggregates {
+        let list = ids
+            .iter()
+            .map(|id| match tree.get(*id) {
+                Expr::Start(Start::Call {
+                    function,
+                    args,
+                    distinct,
+                    ..
+                }) => Accumulator::new(*id, *function, args.first().copied(), *distinct),
+                _ => Accumulator::new(*id, Function::Count, None, false),
+            })
+            .collect();
+        let bare = bare.map(|columns| Bare {
+            columns: columns.to_vec(),
+            ordered,
+            row: None,
+            unsure: false,
+        });
+        Aggregates { list, bare }
+    }
+
+    /// The empty state of the same aggregate functions, for another group.
+    pub(super) fn fresh(&self) -> Aggregates {
+        let list = self
+            .list
+            .iter()
+            .map(|a| Accumulator::new(a.id, a.function, a.arg, a.seen.is_some()))
+            .collect();
+        let bare = self.bare.as_ref().map(|bare| Bare {
+            columns: bare.columns.clone(),
+            ordered: bare.ordered,
+            row: None,
+            unsure: false,
+        });
+        Aggregates { list, bare }
     }
 
     /// Adds the row combination of `compute` to each aggregate function.
@@ -231,29 +282,46 @@ impl Aggregates {
                 let Some(value) = compute.needed(arg)? else {
                     continue;
                 };
+                // `MIN` and `MAX` are before the `DISTINCT`: a value that was there before
+                // changes neither, and `Bare` needs each row combination with that value.
+                let lower = aggregate.function == Function::Min;
+                if matches!(aggregate.function, Function::Min | Function::Max) {
+                    let against = aggregate.best.map(|best| order(value, best));
+                    let better = match against {
+                        None => true,
+                        Some(order) if lower => order.is_lt(),
+                        Some(order) => order.is_gt(),
+                    };
+                    if better {
+                        aggregate.best = Some(value);
+                    }
+                    if let Some(bare) = &mut self.bare {
+                        let distinct = aggregate.seen.is_some();
+                        let equal = against.is_some_and(|order| order.is_eq());
+                        bare.step(&compute.row, better, equal, distinct);
+                    }
+                }
                 if let Some(seen) = &mut aggregate.seen
                     && !seen.insert(key(&Cell::of(Some(value))))
                 {
                     continue;
                 }
-                match aggregate.function {
-                    Function::Sum | Function::Avg => aggregate.sum.step(value),
-                    Function::Min => {
-                        if aggregate.best.is_none_or(|best| order(value, best).is_lt()) {
-                            aggregate.best = Some(value);
-                        }
-                    }
-                    Function::Max => {
-                        if aggregate.best.is_none_or(|best| order(value, best).is_gt()) {
-                            aggregate.best = Some(value);
-                        }
-                    }
-                    Function::Count | Function::Coalesce | Function::Nullif | Function::Abs => {}
+                if matches!(aggregate.function, Function::Sum | Function::Avg) {
+                    aggregate.sum.step(value);
                 }
             }
             aggregate.count = aggregate.count.checked_add(1).ok_or_else(overflow)?;
         }
         Ok(())
+    }
+
+    /// The row of the minimum or maximum of the group, for the columns of `Bare`.
+    pub(super) fn chosen(&self) -> Chosen<'_> {
+        match &self.bare {
+            Some(bare) if bare.unsure => Chosen::Unsure,
+            Some(Bare { row: Some(row), .. }) => Chosen::Row(row),
+            _ => Chosen::NoValue,
+        }
     }
 
     /// The value of each aggregate function after the last row combination, for
@@ -274,6 +342,27 @@ impl Aggregates {
             values.push((aggregate.id, value));
         }
         Ok(values)
+    }
+}
+
+impl Bare {
+    /// Takes the row combination `row` for one value of the `MIN` or `MAX`. `better` is true
+    /// when the value is the new minimum or maximum, and `equal` when it is equal to it.
+    /// `distinct` is true for a `DISTINCT` in the function.
+    fn step(&mut self, row: &[Cell], better: bool, equal: bool, distinct: bool) {
+        if better {
+            self.row = Some(row.to_vec());
+            self.unsure = false;
+        } else if equal
+            && (distinct || !self.ordered)
+            && let Some(kept) = &self.row
+        {
+            let differs = |column: &usize| match (row.get(*column), kept.get(*column)) {
+                (Some(new), Some(old)) => !new.identical(old),
+                _ => true,
+            };
+            self.unsure |= self.columns.iter().any(differs);
+        }
     }
 }
 

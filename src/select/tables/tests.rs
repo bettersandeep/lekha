@@ -291,9 +291,9 @@ fn other_forms_of_from_are_errors() {
         "SELECT * FROM main.t",
         "SELECT * FROM (SELECT 1)",
         "SELECT * FROM (t)",
-        "SELECT * FROM t ORDER BY a",
-        "SELECT * FROM t LIMIT 1",
-        "SELECT a FROM t GROUP BY 1",
+        "SELECT * FROM t ORDER BY a COLLATE BINARY",
+        "SELECT * FROM t LIMIT '1'",
+        "SELECT a AS x FROM t GROUP BY x + 0",
         "SELECT * FROM t UNION SELECT * FROM t",
         // SQLite gives an error for the rest.
         "SELECT * FROM t,",

@@ -692,11 +692,12 @@ fn exists_computes_no_item_of_a_subquery_with_groups_or_an_aggregate_function() 
     ] {
         assert_eq!(run(&mut tables, &sql), "error: integer overflow", "{sql}");
     }
-    // SQLite gives 0, 1 and 0: a `HAVING` with no `GROUP BY`. That is not built.
+    // A `HAVING` with no `GROUP BY` and no aggregate function in an item. SQLite gives
+    // "HAVING clause on a non-aggregate query" for each one.
     for sql in [
-        "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) HAVING 0)",
-        "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) HAVING 1)",
-        "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) FROM t HAVING 0)",
+        "SELECT EXISTS(SELECT 1 HAVING 0)",
+        "SELECT EXISTS(SELECT 1 HAVING COUNT(*) > 0)",
+        "SELECT EXISTS(SELECT a FROM t HAVING 0)",
     ] {
         assert_eq!(
             run(&mut tables, sql),
@@ -848,10 +849,11 @@ fn subquery_as_an_operand_with_a_first_row_that_is_not_sure_is_an_error() {
                  (SELECT a FROM mix ORDER BY 1 DESC)",
                 "90,90,NULL,9,1.0,2.0,2",
             ),
-            // `LIMIT` is not built. SQLite gives 1.
+            // A `LIMIT` on the rows of a table with an index. SQLite gives NULL.
             (
-                "SELECT (SELECT a FROM t LIMIT 1)",
-                "error: unsupported syntax at Word(\"LIMIT\")",
+                "SELECT (SELECT a FROM x LIMIT 1)",
+                "error: a LIMIT or an OFFSET between two rows with no sure order is not \
+                 supported",
             ),
             // With no index, the table is in the order of its inserts again.
             ("DROP INDEX xa", ""),

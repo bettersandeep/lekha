@@ -1773,7 +1773,7 @@ fn height_limit_of_the_ticket() {
     assert_eq!(select(&is_null(1000)).unwrap_err().to_string(), TOO_HIGH);
 }
 
-// The comment of `Node` has the answers of SQLite 3.46.1 for these statements.
+// The section `Shape` has the answers of SQLite 3.46.1 for these statements.
 // There the deep operand is a chain of `~`, which this engine does not support.
 #[test]
 fn height_of_each_expression() {
@@ -2600,7 +2600,7 @@ fn height_of_between_and_in() {
     }
 }
 
-// Each comparison operator on the two sides. The comment of `Node` has the answers of
+// Each comparison operator on the two sides. The section `Shape` has the answers of
 // SQLite 3.46.1: a height of 1000 on one side is an error, and a height of 999 works.
 #[test]
 fn height_of_each_comparison_operator() {
@@ -2622,4 +2622,121 @@ fn height_of_each_comparison_operator() {
             assert_eq!(select(&sql).unwrap_err().to_string(), TOO_HIGH, "{op}");
         }
     }
+}
+
+// Ticket #103. A statement with two errors gives the one that the engine of before the
+// expression tree gave. An error of arithmetic is kept back, so each other error is first.
+#[test]
+fn error_of_arithmetic_is_after_each_other_error() {
+    let overflow = "9223372036854775807 + 1";
+    let high = sum_of(1001);
+    for (rest, want) in [
+        (" +", "unexpected end of the statement"),
+        (", 1 2", "unsupported syntax at Integer(2)"),
+        (", x", "unsupported syntax at Word(\"x\")"),
+        (" )", "unsupported syntax at RightParen"),
+        (", abs(1)", "unsupported syntax at Word(\"abs\")"),
+        (", MAX(COUNT(*))", "misuse of aggregate function COUNT"),
+        (
+            ", COALESCE(1)",
+            "wrong number of arguments to function COALESCE",
+        ),
+        (
+            ", 1 IS 2",
+            "IS with a right side that is not NULL is not supported",
+        ),
+        (", CAST(1 AS TEXT)", "CAST to TEXT is not supported"),
+        (high.as_str(), TOO_HIGH),
+    ] {
+        let sql = format!("SELECT {overflow}{rest}");
+        assert_eq!(select(&sql).unwrap_err().to_string(), want, "{sql}");
+    }
+    // With no other error, the error of arithmetic is the answer.
+    assert_eq!(
+        select(&format!("SELECT {overflow}, 1"))
+            .unwrap_err()
+            .to_string(),
+        "integer overflow"
+    );
+}
+
+// Ticket #103. Two errors that are not kept back: the first one in the order of the tokens
+// is the answer. An aggregate function is an error at its name, before its arguments.
+// The number of arguments and the height are errors at the end of the expression.
+#[test]
+fn first_error_in_the_order_of_the_tokens_is_the_answer() {
+    let misuse = "misuse of aggregate function COUNT";
+    let arguments = "wrong number of arguments to function COALESCE";
+    for (sql, want) in [
+        ("SELECT MAX(COUNT(+))".to_string(), misuse),
+        ("SELECT MAX(COUNT(1, 2))".to_string(), misuse),
+        ("SELECT MAX(1, COUNT(*))".to_string(), misuse),
+        ("SELECT MAX(COUNT(*)) +".to_string(), misuse),
+        ("SELECT CAST(MAX(COUNT(*)) AS TEXT)".to_string(), misuse),
+        ("SELECT MAX(COUNT(*)) IS 2".to_string(), misuse),
+        ("SELECT COALESCE(1) +".to_string(), arguments),
+        (format!("SELECT COALESCE({})", sum_of(1000)), arguments),
+        (
+            "SELECT COALESCE(1, +)".to_string(),
+            "unsupported syntax at RightParen",
+        ),
+        (
+            "SELECT abs(MAX(COUNT(*)))".to_string(),
+            "unsupported syntax at Word(\"abs\")",
+        ),
+        (
+            "SELECT CAST(1 AS TEXT) +".to_string(),
+            "CAST to TEXT is not supported",
+        ),
+        (
+            "SELECT 1 IS 2, MAX(COUNT(*))".to_string(),
+            "IS with a right side that is not NULL is not supported",
+        ),
+        (format!("SELECT {} )", sum_of(1001)), TOO_HIGH),
+        (format!("SELECT {}, 1 2", sum_of(1001)), TOO_HIGH),
+        (format!("SELECT MAX({}, COUNT(*))", sum_of(1001)), TOO_HIGH),
+        (format!("SELECT MAX(COUNT(*), {})", sum_of(1001)), misuse),
+        (
+            format!("SELECT 1 2, {}", sum_of(1001)),
+            "unsupported syntax at Integer(2)",
+        ),
+    ] {
+        assert_eq!(select(&sql).unwrap_err().to_string(), want, "{sql}");
+    }
+}
+
+// Ticket #103. The parser stops no chain of operators now, so a chain of each length is a
+// tree. The height is the answer for it, and an `AND` with the literal 0 has height 1.
+#[test]
+fn long_chain_of_operators_is_an_error_or_a_value() {
+    for op in ["+", "=", "<", "AND", "OR", "IN (1) +", "NOT IN (2) +"] {
+        let sql = format!("SELECT {}", vec!["1"; 200_000].join(&format!(" {op} ")));
+        assert_eq!(select(&sql).unwrap_err().to_string(), TOO_HIGH, "{op}");
+    }
+    let sql = format!("SELECT 1{}", " IS NULL".repeat(200_000));
+    assert_eq!(select(&sql).unwrap_err().to_string(), TOO_HIGH);
+    let sql = format!("SELECT 1{}", " BETWEEN 0 AND 1".repeat(200_000));
+    assert_eq!(select(&sql).unwrap_err().to_string(), TOO_HIGH);
+    assert_eq!(
+        run(&format!("SELECT {}", vec!["0"; 200_000].join(" AND "))),
+        ints(&[0])
+    );
+    assert_eq!(
+        run(&format!("SELECT 5{}", " IN ()".repeat(200_000))),
+        ints(&[0])
+    );
+    // Each level of parentheses has an `AND` with the literal 0 and a sum of height 999.
+    let mut nested = "0".to_string();
+    for _ in 0..MAX_DEPTH - 2 {
+        nested = format!("0 AND {} + ({nested})", sum_of(998));
+    }
+    assert_eq!(run(&format!("SELECT {nested}")), ints(&[0]));
+    // An `IN` in the list of an `IN` is one level more for each one: 999 of them are a
+    // tree of height 1000.
+    let lists = |count: usize| {
+        let (open, close) = ("1 IN (2, ".repeat(count), ")".repeat(count));
+        format!("SELECT {open}1{close}")
+    };
+    assert_eq!(run(&lists(999)), ints(&[1]));
+    assert_eq!(select(&lists(1000)).unwrap_err().to_string(), TOO_HIGH);
 }

@@ -1,21 +1,41 @@
-use super::MAX_EXPR_HEIGHT;
 use crate::lexer::Token;
 use crate::{Error, Value};
 
-/// An expression that the parser read: its value, and its height in SQLite's expression tree.
-/// The parser builds no tree, so each parse function returns the height with the value.
-/// Height 1: a literal, `NULL`, `COUNT(*)`, a column, and an `AND` with the integer literal 0.
-/// Height 2: a column with its table in front. Parentheses add nothing. Each other form has the
-/// height of its highest part plus 1, but `BETWEEN` and `IN` have rules of their own. Sections of
-/// `docs/sqlite-measurements.md`: `Node`, `Parser::column`, `Parser::between`, `Parser::in_list`.
-#[derive(Clone, Copy)]
-pub(super) struct Node {
-    /// `None` is the SQL NULL.
-    pub(super) value: Option<Num>,
-    pub(super) height: usize,
-    /// True when the expression is the integer literal 0 for SQLite's parser.
-    /// Only `AND` reads it.
-    pub(super) zero: bool,
+/// The errors of arithmetic that no result needed so far, in the order of the statement.
+/// `computed` has the rule.
+#[derive(Default)]
+pub(super) struct Deferred {
+    errors: Vec<Error>,
+}
+
+impl Deferred {
+    /// The value of arithmetic. An error is kept here, and the value is then NULL.
+    /// Each such error is a value that this engine does not compute and SQLite does: a real
+    /// number after an integer overflow, or an infinity. The statement is an error when a
+    /// result needs that value. Only an `IN` removes such an error, with `forget`.
+    /// The NULL is a placeholder: a statement with an error that is left returns no value.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Deferred::computed`.
+    pub(super) fn computed(&mut self, result: Result<Option<Num>, Error>) -> Option<Num> {
+        result.unwrap_or_else(|error| {
+            self.errors.push(error);
+            None
+        })
+    }
+
+    /// The number of errors that are kept. Each later error is after this mark.
+    pub(super) fn mark(&self) -> usize {
+        self.errors.len()
+    }
+
+    /// Removes each error that is after the mark `mark`.
+    pub(super) fn forget(&mut self, mark: usize) {
+        self.errors.truncate(mark);
+    }
+
+    /// Takes all errors out, and gives the first one in the order of the statement.
+    pub(super) fn first(&mut self) -> Option<Error> {
+        self.errors.drain(..).next()
+    }
 }
 
 /// A value that is not NULL: an integer or a real number.
@@ -121,32 +141,6 @@ pub(super) fn order(left: Num, right: Num) -> std::cmp::Ordering {
 /// True when two values are the same number. `NULLIF` and a `CASE` with a base use it.
 pub(super) fn equal(left: Num, right: Num) -> bool {
     order(left, right).is_eq()
-}
-
-impl Node {
-    /// An expression of height 1.
-    pub(super) fn leaf(value: Option<Num>) -> Node {
-        Node {
-            value,
-            height: 1,
-            zero: false,
-        }
-    }
-
-    /// An expression that is one level above operands, and `below` is the height of the
-    /// highest operand.
-    pub(super) fn above(value: Option<Num>, below: usize) -> Result<Node, Error> {
-        if below >= MAX_EXPR_HEIGHT {
-            return Err(Error(format!(
-                "Expression tree is too large (maximum depth {MAX_EXPR_HEIGHT})"
-            )));
-        }
-        Ok(Node {
-            value,
-            height: below + 1,
-            zero: false,
-        })
-    }
 }
 
 pub(super) fn overflow() -> Error {

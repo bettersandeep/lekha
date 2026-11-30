@@ -58,11 +58,11 @@ https://www.sqlite.org/limits.html, SQLITE_MAX_FUNCTION_ARG: "the default was ra
 beginning with SQLite version 3.48.0 (2025-01-14)".
 SQLite 3.46.1 has the older limit of 127, so this value is from the document only.
 
-## Parser::computed
+## Deferred::computed
 
-In `src/select.rs`.
+In `src/select/value.rs`. Before ticket #103 the item was `Parser::computed` in `src/select.rs`.
 
-The value of arithmetic. An error is kept in `deferred`, and the value is then NULL.
+The value of arithmetic. An error is kept in the `Deferred`, and the value is then NULL.
 
 Each error of arithmetic here is a value that this engine does not compute and SQLite
 does: a real number after an integer overflow, or an infinity.
@@ -71,7 +71,7 @@ typeof((-9223372036854775807 - 1) / -1), typeof(- (-9223372036854775807 - 1)),
 typeof(9223372036854775807 * 2), typeof(-9223372036854775807 - 2)`, and `real` for the
 `typeof` of the product of 17 times `CAST(9223372036854775807 AS REAL)`.
 So the statement is an error when a result needs that value, and it is not an error
-when SQLite's result does not depend on it. Only `in_list` removes such an error.
+when SQLite's result does not depend on it. Only an `IN` removes such an error.
 The NULL is a placeholder: a statement with an error that is left returns no value.
 
 ## Parser::expr
@@ -104,7 +104,7 @@ There is no level for `NOT` between this one and `equality`.
 A `NOT` is read in `unary`, and the comment there says why.
 
 An `AND` with the integer literal 0 as an operand is the literal 0 for SQLite's parser,
-with height 1. The section `Node` has the queries.
+with height 1. The section `Shape` has the queries.
 
 ## Parser::equality
 
@@ -179,7 +179,7 @@ The parts, measured on SQLite 3.46.1:
 - So the `AND` after `z` is the logical one:
   `SELECT 1 BETWEEN 0 AND 2 AND 0, 3 BETWEEN 0 AND 5 AND 1` gives `0, 1`.
 
-The height, measured on SQLite 3.46.1 with the `H` and `G` of the section `Node`:
+The height, measured on SQLite 3.46.1 with the `H` and `G` of the section `Shape`:
 `BETWEEN` has the height of `x` plus 1, and `y` and `z` do not count.
 `H BETWEEN 1 AND 2` and `- (G BETWEEN 1 AND 2)` are errors, and `G BETWEEN 1 AND 2`,
 `- (1 BETWEEN H AND 2)` and `- (1 BETWEEN 1 AND H)` work.
@@ -219,9 +219,10 @@ gives `0, 1`.
 Only a list in parentheses is supported. A subquery and a table name on the right
 side give a value in SQLite and an error here, and so does a row value on a side.
 
-A value that this engine does not compute is an error of arithmetic in `deferred`, and
-`computed` says why SQLite has a value there. `start` is the length of `deferred`
-before the left operand. Two results do not depend on such a value:
+A value that this engine does not compute is an error of arithmetic that a `Deferred`
+keeps, and `Deferred::computed` says why SQLite has a value there. `Compute::after` and
+`Compute::in_list` in `src/select/compute.rs` remove the errors that a result does not need.
+Two results do not depend on such a value:
 - An empty list. SQLite 3.46.1 gives `0, 1, 0, 0` for `SELECT
   9223372036854775807 + 1 IN (), 9223372036854775807 + 1 NOT IN (),
   1 = 9223372036854775807 + 1 IN (), 2 * (9223372036854775807 + 1) IN ()`. It does not
@@ -245,7 +246,7 @@ be written here. For `abs(-9223372036854775807 - 1)` as `E`, SQLite 3.46.1 gives
 A list has no limit on its length here. SQLite 3.46.1 gives 1 for a list of 2001
 elements, so the limit of the result columns is not a limit of the list.
 
-The height, measured on SQLite 3.46.1 with the `H` and `G` of the section `Node`,
+The height, measured on SQLite 3.46.1 with the `H` and `G` of the section `Shape`,
 and with `F` of height 998:
 - A list of two or more elements: the height of the highest of `x` and the elements,
   plus 1. `H IN (1, 2)`, `1 IN (2, H)`, `1 IN (H, 2)` and `- (G IN (1, 2))` are errors,
@@ -266,7 +267,7 @@ and with `F` of height 998:
   works. The 0 is the literal 0 for `AND`: `H AND 1 IN ()` and `1 IN () AND H` work,
   and `H AND 1 NOT IN ()` and `H AND 1 IN (2)` are errors.
 
-A comment in the function body, above the lines that count one element with one level more:
+A comment in the body of `Rules::after` in `src/select/rules.rs`, above the lines that count one element with one level more:
 
 The unary `+` that SQLite's parser puts on one constant element.
 An element with a column in it is not constant. Measured on SQLite 3.46.1 with a
@@ -312,7 +313,7 @@ typeof(MIN(CAST(1 AS REAL))), typeof(MAX(CAST(1 AS REAL))), typeof(SUM(CAST(1 AS
 `NULLIF` compares numbers: `SELECT NULLIF(CAST(1 AS REAL), 1), NULLIF(1, CAST(1 AS REAL)),
 NULLIF(0 * - CAST(1 AS REAL), 0)` gives NULL three times.
 
-A comment in the function body, above the error for an aggregate function in a statement with a table:
+A comment in the body of `Rules::aggregate` in `src/select/rules.rs`, above the error for an aggregate function in a statement with a table:
 
 "An aggregate sees one value" is the rule of a SELECT without FROM only. With the
 rows of a table an aggregate function needs all rows, and that is not built.
@@ -321,7 +322,7 @@ COUNT()" for `INSERT INTO t VALUES(COUNT(*), 1)`, and the same for `MAX(1)`.
 In a WHERE it gives "misuse of aggregate function MAX()" for
 `SELECT a FROM t WHERE MAX(a) > 0`.
 
-A comment in the function body, above the error for an aggregate function inside an aggregate function:
+A comment in the body of `Rules::aggregate`, above the error for an aggregate function inside an aggregate function:
 
 SQLite 3.49.1 gives "misuse of aggregate function COUNT()" for `SELECT MAX(COUNT(*))`.
 
@@ -424,13 +425,13 @@ an error too, with another text.
 
 A byte number in an error text is the place in the whole script.
 
-## Node
+## Shape
 
-In `src/select/value.rs`.
+In `src/select/rules.rs`. Before ticket #103 the item was `Node` in `src/select/value.rs`.
 
-An expression that the parser read: its value, and its height in SQLite's expression tree.
+What an operator needs to know of an operand: its height in SQLite's expression tree.
 
-The parser builds no tree, so each parse function returns the height with the value.
+The parser gives a tree, and `rules::check` computes the height of each expression from it.
 The rules are measured on SQLite 3.46.1. `H` is an expression of height 1000 (999 `~` before
 a literal, or a sum of 1000 terms), and `G` is one of height 999. SQLite gives
 "Expression tree is too large (maximum depth 1000)" for a height above 1000.
@@ -714,7 +715,7 @@ In `src/select/tables.rs`. The section `mod tables` has the tables of the measur
 `<item> {, <item>}`, where an item is `*`, `<table> . *` or `<expr> [[AS] <alias>]`.
 The items end at the token with the index `end`, which is the `FROM`.
 
-This reads each expression one time, with a row of NULLs. It finds each error that
+This reads each expression one time and checks its tree. It finds each error that
 does not depend on the values of a row: the syntax, the names and the heights.
 Measured: `SELECT * x FROM t`, `SELECT t.* AS x FROM t` and `SELECT (*) FROM t` are
 syntax errors, so a `*` has no alias and is no operand.

@@ -281,28 +281,49 @@ def show(groups, records, limit):
                     print("  (the rows are compared in order)")
                 print(f"  sqlite: {answer_text(theirs)}")
                 print(f"  lekha:  {answer_text(mine)}")
+                if kind == "wrong" and theirs[0] == "ok" and mine[0] == "ok":
+                    print(difference_text(theirs[1], mine[1], statements[index][1]))
+
+
+def difference_text(theirs, mine, ordered):
+    """The first row that differs, with its number from 1. The rows of a multiset are sorted first."""
+    where = ""
+    if not ordered:
+        # A value is (kind, value), so two values of one kind compare by value, and of two kinds by kind.
+        theirs = sorted(theirs)
+        mine = sorted(mine)
+        where = " of the sorted rows"
+    index = 0
+    while index < len(theirs) and index < len(mine) and theirs[index] == mine[index]:
+        index += 1
+    sqlite_row = row_text(theirs[index]) if index < len(theirs) else "no row"
+    lekha_row = row_text(mine[index]) if index < len(mine) else "no row"
+    return f"  first difference: row {index + 1}{where}: sqlite {sqlite_row}, lekha {lekha_row}"
 
 
 def answer_text(answer):
-    """One answer in short: the first 10 rows, with a quote around each text and a decimal point in each real."""
+    """One answer in short: the first 10 rows."""
     if answer[0] != "ok":
         return f"{answer[0]} {answer[1]}"
-    rows = []
-    for row in answer[1][:10]:
-        values = []
-        for kind, value in row:
-            if kind == "null":
-                values.append("NULL")
-            elif kind == "text":
-                values.append(repr(bytes.fromhex(value).decode("utf-8", "replace")))
-            elif kind == "blob":
-                values.append(f"x'{value}'")
-            else:
-                values.append(repr(value))
-        rows.append("(" + ", ".join(values) + ")")
+    rows = [row_text(row) for row in answer[1][:10]]
     if len(answer[1]) > 10:
         rows.append("...")
     return " ".join([f"ok {len(answer[1])}"] + rows)
+
+
+def row_text(row):
+    """One row in short, with a quote around each text and a decimal point in each real."""
+    values = []
+    for kind, value in row:
+        if kind == "null":
+            values.append("NULL")
+        elif kind == "text":
+            values.append(repr(bytes.fromhex(value).decode("utf-8", "replace")))
+        elif kind == "blob":
+            values.append(f"x'{value}'")
+        else:
+            values.append(repr(value))
+    return "(" + ", ".join(values) + ")"
 
 
 def check(counts, path):

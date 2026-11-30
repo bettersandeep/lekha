@@ -161,6 +161,7 @@ class CommandTest(unittest.TestCase):
             "  (the rows are compared in order)",
             "  sqlite: ok 1 (2, 'a')",
             "  lekha:  ok 1 (2.0, 'a')",
+            "  first difference: row 1: sqlite (2, 'a'), lekha (2.0, 'a')",
         ])
 
     def test_check(self):
@@ -194,6 +195,15 @@ class CommandTest(unittest.TestCase):
             code, output = run_main(*args)
             self.assertEqual(code, 1)
             self.assertIn("compare: the baseline has the group select, but this run does not", output)
+
+    def test_show_names_the_first_row_that_differs(self):
+        # The answers differ only after row 10, the cut of an answer.
+        sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 12) SELECT n FROM r /* fake: drop */"
+        records = compare.compare(FAKE, [("g", "g seed 1 case 0", [(sql, False)])])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            compare.show(["g"], records, 5)
+        self.assertIn("  first difference: row 12 of the sorted rows: sqlite (12), lekha no row", output.getvalue().splitlines())
 
     def test_check_fails_on_a_crash(self):
         with tempfile.TemporaryDirectory() as folder:

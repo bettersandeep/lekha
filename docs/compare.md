@@ -129,6 +129,8 @@ The second line counts each case where the first panic or broken answer of lekha
 `--show <n>` prints the first `<n>` statements of the classes `wrong` and `crash` of each group, then of `lekha-error`.
 Each one has the statements of its case up to it, with `>` in front of it, the class, the SQLite answer and the lekha answer.
 An answer shows the first 10 rows: `NULL`, an integer, a real with a decimal point or an exponent, a text in quotes, or a blob as `x'...'`.
+For a `wrong` statement with rows on both sides, the line `first difference:` shows the first row that differs, with its number from 1.
+The rows of a multiset are sorted first, so the number counts the sorted rows.
 
 ## Write the baseline
 

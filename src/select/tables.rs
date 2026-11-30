@@ -19,6 +19,7 @@ use super::index::{self, Index, NewKeys};
 use super::limit::{Cut, Limit};
 use super::order::{self, Order, Top};
 use super::subquery;
+use super::transaction::{Transaction, Undo};
 use super::value::{Cell, text_in_expression};
 use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, is_keyword};
 use crate::lexer::{Token, string_text};
@@ -33,8 +34,9 @@ pub(super) enum Type {
     Text,
 }
 
-/// One table of a database. A `BEGIN` keeps a copy of each table: the module `transaction`.
-#[derive(Clone)]
+/// One table of a database. Only the tests copy a table: a transaction keeps an undo log of
+/// the changes, in the module `transaction`.
+#[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct Table {
     pub(super) name: String,
     /// The names of the columns.
@@ -617,8 +619,14 @@ fn store(ty: Type, primary: bool, value: Cell) -> Result<Cell, Error> {
 /// When one row is an error, the table gets no row. A row with the primary key value of
 /// another row is the error of SQLite, and that check is before `NewKeys::check` for the
 /// unique indexes. It is one lookup in `Table::keys`: it does not read the rows.
+/// `at` is the place of the table, for the undo log of an open transaction.
 /// Measurements: `docs/sqlite-measurements.md`, section `add_rows`.
-pub(super) fn add_rows(table: &mut Table, rows: Vec<Vec<Cell>>) -> Result<(), Error> {
+pub(super) fn add_rows(
+    table: &mut Table,
+    at: usize,
+    rows: Vec<Vec<Cell>>,
+    transaction: &mut Transaction,
+) -> Result<(), Error> {
     let mut stored = Vec::with_capacity(rows.len());
     // The primary key values and the index keys of the rows of this statement.
     let mut keys = HashSet::new();
@@ -645,6 +653,14 @@ pub(super) fn add_rows(table: &mut Table, rows: Vec<Vec<Cell>>) -> Result<(), Er
         stored.push(row);
     }
     // Each row of the statement is right, so the statement adds all of them.
+    if transaction.is_open() && !stored.is_empty() {
+        transaction.record(Undo::Insert {
+            table: at,
+            rows: table.rows.len(),
+            keys: keys.iter().copied().collect(),
+            entries: index_keys.entries(),
+        });
+    }
     index_keys.commit(table);
     table.keys.extend(keys);
     table.rows.append(&mut stored);
@@ -657,7 +673,11 @@ pub(super) fn add_rows(table: &mut Table, rows: Vec<Vec<Cell>>) -> Result<(), Er
 /// where SQLite makes a table. A table name that exists, a column name two times and a
 /// table name that starts with `sqlite_` are errors, as in SQLite.
 /// Measurements: `docs/sqlite-measurements.md`, section `create`.
-pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<(), Error> {
+pub(super) fn create(
+    tables: &mut Vec<Table>,
+    transaction: &mut Transaction,
+    tokens: Vec<Token<'_>>,
+) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
     if !(parser.keyword("CREATE") && parser.keyword("TABLE")) {
         return Err(parser.unexpected());
@@ -730,6 +750,7 @@ pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<
         rows: Vec::new(),
         indexes: Vec::new(),
     });
+    transaction.record(Undo::CreateTable);
     Ok(())
 }
 
@@ -771,6 +792,7 @@ fn insert_columns(parser: &mut Parser<'_>, table: &Table) -> Result<Vec<usize>, 
 pub(super) fn insert(
     tables: &mut [Table],
     limits: &mut Limits,
+    transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
@@ -863,7 +885,7 @@ pub(super) fn insert(
             })
             .collect(),
     };
-    add_rows(&mut tables[at], rows)
+    add_rows(&mut tables[at], at, rows, transaction)
 }
 
 /// Runs `SELECT [ALL | DISTINCT] <items> FROM <tables> [WHERE <expr>]`, with the `GROUP BY`,

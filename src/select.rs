@@ -845,24 +845,26 @@ fn statement(
             if word.eq_ignore_ascii_case("INDEX") || word.eq_ignore_ascii_case("UNIQUE")
     );
     match first.as_str() {
+        // Each statement that changes stored data records its undo entry in an open
+        // transaction: `transaction::Undo` has the rule.
         "CREATE" if index => {
-            index::create_index(tables, tokens)?;
+            index::create_index(tables, transaction, tokens)?;
             Ok(Vec::new())
         }
         "CREATE" => {
-            tables::create(tables, tokens)?;
+            tables::create(tables, transaction, tokens)?;
             Ok(Vec::new())
         }
         "INSERT" => {
-            tables::insert(tables, limits, tokens)?;
+            tables::insert(tables, limits, transaction, tokens)?;
             Ok(Vec::new())
         }
         "DROP" => {
-            remove::drop(tables, tokens)?;
+            remove::drop(tables, transaction, tokens)?;
             Ok(Vec::new())
         }
         "DELETE" => {
-            remove::delete(tables, tokens)?;
+            remove::delete(tables, transaction, tokens)?;
             Ok(Vec::new())
         }
         // A `SELECT` without `FROM` reads no table, so it adds only the row combinations of

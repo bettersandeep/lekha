@@ -12,13 +12,15 @@ use std::collections::HashSet;
 
 use super::Parser;
 use super::tables::{Key, Table, key, unique_failed};
+use super::transaction::{Transaction, Undo};
 use super::value::Cell;
 use crate::Error;
 use crate::lexer::Token;
 
 /// One index of a table. It lives in its table, so a table that is gone has no index.
+/// Only the tests copy an index: a transaction keeps an undo log (module `transaction`).
 /// Measurements: `docs/sqlite-measurements.md`, section `Index`.
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
 pub(super) struct Index {
     pub(super) name: String,
     /// The columns of the index, as indexes of the columns of its table, in their order.
@@ -50,6 +52,28 @@ impl Index {
         if self.unique.is_some() {
             let keys = rows.iter().filter_map(|row| self.entry(row)).collect();
             self.unique = Some(keys);
+        }
+    }
+
+    /// Adds the key of a row to a unique index: the undo of a `DELETE` puts the row back.
+    /// An index that is not unique keeps no key, so it reads no value of the row.
+    pub(super) fn add_row(&mut self, row: &[Cell]) {
+        if self.unique.is_none() {
+            return;
+        }
+        if let Some(entry) = self.entry(row)
+            && let Some(seen) = &mut self.unique
+        {
+            seen.insert(entry);
+        }
+    }
+
+    /// Removes the keys of a unique index that an `INSERT` added: the undo of that `INSERT`.
+    pub(super) fn remove_entries(&mut self, entries: Vec<Vec<Key>>) {
+        if let Some(seen) = &mut self.unique {
+            for entry in &entries {
+                seen.remove(entry);
+            }
         }
     }
 }
@@ -95,6 +119,15 @@ impl NewKeys {
         Ok(())
     }
 
+    /// The keys of the new rows for each index of the table, for the undo log of an open
+    /// transaction. An index that is not unique has none.
+    pub(super) fn entries(&self) -> Vec<Vec<Vec<Key>>> {
+        self.0
+            .iter()
+            .map(|new| new.iter().cloned().collect())
+            .collect()
+    }
+
     /// Adds the keys to the indexes of the table. The caller adds the rows.
     pub(super) fn commit(self, table: &mut Table) {
         for (index, new) in table.indexes.iter_mut().zip(self.0) {
@@ -110,7 +143,11 @@ impl NewKeys {
 /// SQLite come in its order: the table, the name of the index, and then the columns.
 /// A unique index is an error when two rows of the table are equal in each of its columns.
 /// Measurements: `docs/sqlite-measurements.md`, section `create_index`.
-pub(super) fn create_index(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(), Error> {
+pub(super) fn create_index(
+    tables: &mut [Table],
+    transaction: &mut Transaction,
+    tokens: Vec<Token<'_>>,
+) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
     if !parser.keyword("CREATE") {
         return Err(parser.unexpected());
@@ -198,6 +235,7 @@ pub(super) fn create_index(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Resu
         index.unique = Some(keys);
     }
     table.indexes.push(index);
+    transaction.record(Undo::CreateIndex { table: at });
     Ok(())
 }
 

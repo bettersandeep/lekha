@@ -442,3 +442,376 @@ fn limits_count_inside_a_transaction_and_a_rollback_gives_back_nothing() {
         "error: the result has more than 50 rows"
     );
 }
+
+// Tests of ticket #215: the undo log in place of a copy at `BEGIN`.
+
+use super::{Transaction, Undo};
+use crate::select::{Limits, Table, execute_statement};
+
+/// Runs one statement on the tables, with no limit, and gives its error text.
+fn step(tables: &mut Vec<Table>, transaction: &mut Transaction, sql: &str) -> Result<(), String> {
+    execute_statement(tables, &mut Limits::default(), transaction, sql)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+/// The entries of the log as text, in their order. `None` when no transaction is open.
+fn entries(transaction: &Transaction) -> Option<Vec<String>> {
+    let log = transaction.log.as_ref()?;
+    let text = |undo: &Undo| match undo {
+        Undo::Insert {
+            table,
+            rows,
+            keys,
+            entries,
+        } => {
+            let mut keys = keys.clone();
+            keys.sort_unstable();
+            let entries: Vec<usize> = entries.iter().map(Vec::len).collect();
+            format!("insert {table} {rows} {keys:?} {entries:?}")
+        }
+        Undo::Delete { table, removed } => {
+            let places: Vec<usize> = removed.iter().map(|(at, _)| *at).collect();
+            format!("delete {table} {places:?}")
+        }
+        Undo::CreateTable => "create table".to_string(),
+        Undo::DropTable { at, table } => format!("drop table {at} {}", table.name),
+        Undo::CreateIndex { table } => format!("create index {table}"),
+        Undo::DropIndex { table, at, index } => format!("drop index {table} {at} {}", index.name),
+    };
+    Some(log.iter().map(text).collect())
+}
+
+#[test]
+fn begin_starts_an_empty_log_and_each_change_adds_one_entry() {
+    let mut tables = Vec::new();
+    let mut transaction = Transaction::default();
+    for sql in [
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)",
+        "CREATE UNIQUE INDEX ib ON t(b)",
+        "CREATE INDEX ia ON t(a)",
+        "INSERT INTO t VALUES(1, 1), (2, 2), (3, 3)",
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    // No transaction, no log.
+    assert_eq!(entries(&transaction), None);
+    assert_eq!(step(&mut tables, &mut transaction, "BEGIN"), Ok(()));
+    assert_eq!(entries(&transaction), Some(Vec::new()));
+    let mut want: Vec<String> = Vec::new();
+    for (sql, entry) in [
+        // The rows of before, the keys, and the keys of the unique index `ib`. The index
+        // `ia` is not unique, so it has no keys.
+        (
+            "INSERT INTO t VALUES(4, 4), (5, 5)",
+            "insert 0 3 [4, 5] [2, 0]",
+        ),
+        ("DELETE FROM t WHERE a = 2 OR a = 4", "delete 0 [1, 3]"),
+        ("CREATE TABLE u(c INTEGER)", "create table"),
+        ("INSERT INTO u SELECT a FROM t", "insert 1 0 [] []"),
+        ("CREATE INDEX ic ON u(c)", "create index 1"),
+        ("DROP INDEX ib", "drop index 0 0 ib"),
+        ("DROP TABLE u", "drop table 1 u"),
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+        want.push(entry.to_string());
+        assert_eq!(entries(&transaction).as_ref(), Some(&want), "{sql}");
+    }
+    // A statement that is an error, and a statement that changes no row, add no entry.
+    for sql in [
+        "INSERT INTO t VALUES(6, 6), (1, 7), (8, 8)",
+        "DELETE FROM t WHERE CASE WHEN a = 3 THEN abs(-9223372036854775807 - 1) ELSE 0 END",
+        "DROP TABLE nosuch",
+        "DROP INDEX ib",
+        "CREATE TABLE t(x INTEGER)",
+        "CREATE INDEX ia ON t(b)",
+        "DELETE FROM t WHERE a > 100",
+        "INSERT INTO t SELECT a, b FROM t WHERE 0",
+        "DROP TABLE IF EXISTS nosuch",
+        "SELECT a FROM t",
+        "BEGIN",
+    ] {
+        let _ = step(&mut tables, &mut transaction, sql);
+        assert_eq!(entries(&transaction).as_ref(), Some(&want), "{sql}");
+    }
+    assert_eq!(step(&mut tables, &mut transaction, "COMMIT"), Ok(()));
+    assert_eq!(entries(&transaction), None);
+    assert_eq!(
+        step(&mut tables, &mut transaction, "INSERT INTO t VALUES(2, 4)"),
+        Ok(())
+    );
+    assert_eq!(entries(&transaction), None);
+}
+
+/// The order of the rows after a `ROLLBACK` of a `DELETE`. Measured on SQLite 3.46.1 with
+/// `SELECT a FROM t NOT INDEXED`: `docs/sqlite-measurements.md`, section `mod transaction`.
+#[test]
+fn rollback_gives_back_the_rows_in_their_order_and_each_unique_check() {
+    let mut db = Database::new();
+    check(
+        &mut db,
+        &[
+            ("CREATE TABLE t(a INTEGER)", ""),
+            ("INSERT INTO t VALUES(5), (1), (4), (2), (3)", ""),
+            ("BEGIN", ""),
+            ("DELETE FROM t WHERE a = 1 OR a = 2", ""),
+            ("INSERT INTO t VALUES(1)", ""),
+            ("SELECT a FROM t", "5 | 4 | 3 | 1"),
+            ("ROLLBACK", ""),
+            ("SELECT a FROM t", "5 | 1 | 4 | 2 | 3"),
+            // The keys of a unique index come back with the rows.
+            ("CREATE UNIQUE INDEX ia ON t(a)", ""),
+            ("BEGIN", ""),
+            ("DELETE FROM t WHERE a = 1 OR a = 2", ""),
+            ("INSERT INTO t VALUES(1)", ""),
+            ("DROP INDEX ia", ""),
+            ("ROLLBACK", ""),
+            (
+                "INSERT INTO t VALUES(1)",
+                "error: UNIQUE constraint failed: t.a",
+            ),
+            ("INSERT INTO t VALUES(6)", ""),
+            ("SELECT count(*) FROM t", "6"),
+            // The keys of an `INTEGER PRIMARY KEY`: an undone `INSERT` frees its keys, and an
+            // undone `DELETE` takes its keys back.
+            ("CREATE TABLE p(k INTEGER PRIMARY KEY, a INTEGER)", ""),
+            ("INSERT INTO p VALUES(3, 0), (1, 0), (2, 0)", ""),
+            ("BEGIN", ""),
+            ("INSERT INTO p VALUES(4, 0)", ""),
+            ("DELETE FROM p WHERE k = 1", ""),
+            ("INSERT INTO p VALUES(1, 9)", ""),
+            ("ROLLBACK", ""),
+            (
+                "INSERT INTO p VALUES(1, 0)",
+                "error: UNIQUE constraint failed: p.k",
+            ),
+            ("INSERT INTO p VALUES(4, 0)", ""),
+            ("SELECT count(*) FROM p", "4"),
+        ],
+    );
+}
+
+/// Ticket #215, review round 1: the undo of a `DELETE` puts the rows back in place. The rows
+/// keep their vector, so no new vector is made and the rows before the first place of the
+/// `DELETE` do not move, and the rows come back at their places with their keys.
+#[test]
+fn rollback_of_a_delete_puts_the_rows_back_in_their_vector() {
+    let mut tables = Vec::new();
+    let mut transaction = Transaction::default();
+    for sql in [
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)",
+        "CREATE UNIQUE INDEX ib ON t(b)",
+        "CREATE INDEX ia ON t(a)",
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    let rows: Vec<String> = (1..=1000).map(|a| format!("({a}, {})", 2000 - a)).collect();
+    let sql = format!("INSERT INTO t VALUES{}", rows.join(", "));
+    assert_eq!(step(&mut tables, &mut transaction, &sql), Ok(()));
+    let before = tables.clone();
+    let buffer = tables[0].rows.as_ptr();
+    for sql in [
+        "BEGIN",
+        "DELETE FROM t WHERE a = 900 OR a = 901 OR a > 995 OR a = 950",
+        "DELETE FROM t WHERE a = 920",
+        "ROLLBACK",
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    assert!(tables == before);
+    assert_eq!(tables[0].rows.as_ptr(), buffer);
+    // The first and the last row of the table come back too.
+    for sql in ["BEGIN", "DELETE FROM t WHERE a = 1 OR a = 1000", "ROLLBACK"] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    assert!(tables == before);
+    assert_eq!(tables[0].rows.as_ptr(), buffer);
+}
+
+/// Numbers with a fixed seed: the generator of the test
+/// `real_text_of_18_digits_is_the_text_of_the_exact_number` in `src/lib.rs`.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+
+    fn pick<'a>(&mut self, words: &[&'a str]) -> &'a str {
+        words[self.below(words.len() as u64) as usize]
+    }
+}
+
+/// One row of `VALUES` for a table `(a, b, c)`. A NULL in `a` is an error when `a` is the
+/// primary key, and the text `'x'` in `a` is an error in each table.
+fn values(numbers: &mut Numbers) -> String {
+    let a = match numbers.below(24) {
+        0 => "NULL".to_string(),
+        1 => "'x'".to_string(),
+        _ => numbers.below(12).to_string(),
+    };
+    let b = match numbers.below(6) {
+        0 => "NULL".to_string(),
+        _ => numbers.below(20).to_string(),
+    };
+    let c = match numbers.below(4) {
+        0 => "NULL".to_string(),
+        c => format!("'c{c}'"),
+    };
+    format!("({a}, {b}, {c})")
+}
+
+/// One statement of a generated script, on the tables `t0` to `t2` and the indexes `i0` to
+/// `i2`. Many of them are errors: a table that exists, a key clash, a name that is gone.
+fn generated(numbers: &mut Numbers) -> String {
+    let table = format!("t{}", numbers.below(3));
+    let other = format!("t{}", numbers.below(3));
+    let index = format!("i{}", numbers.below(3));
+    match numbers.below(30) {
+        0 => format!("CREATE TABLE {table}(a INTEGER PRIMARY KEY, b INTEGER, c TEXT)"),
+        1 => format!("CREATE TABLE {table}(a INTEGER, b INTEGER, c TEXT)"),
+        2 => format!("DROP TABLE {table}"),
+        3 => format!("DROP TABLE IF EXISTS {table}"),
+        4 | 5 => {
+            let columns = numbers.pick(&["b", "c, b", "a"]);
+            format!("CREATE INDEX {index} ON {table}({columns})")
+        }
+        6 | 7 => {
+            let columns = numbers.pick(&["b", "b, c", "c"]);
+            format!("CREATE UNIQUE INDEX {index} ON {table}({columns})")
+        }
+        8 | 9 => format!("DROP INDEX {index}"),
+        10..=15 => {
+            let count = 1 + numbers.below(4);
+            let rows: Vec<String> = (0..count).map(|_| values(numbers)).collect();
+            format!("INSERT INTO {table} VALUES{}", rows.join(", "))
+        }
+        // The third row of four has the values of the first: a key clash in a middle row.
+        16 => {
+            let first = values(numbers);
+            let second = values(numbers);
+            let fourth = values(numbers);
+            format!("INSERT INTO {table} VALUES{first}, {second}, {first}, {fourth}")
+        }
+        17 | 18 => {
+            let add = numbers.below(10);
+            let filter = numbers.pick(&["", " WHERE b > 10", " WHERE a < 5"]);
+            format!("INSERT INTO {table} SELECT a + {add}, b, c FROM {other}{filter}")
+        }
+        19..=22 => {
+            let filter = numbers.pick(&[
+                "",
+                " WHERE b > 10",
+                " WHERE a < 6",
+                " WHERE a = b",
+                " WHERE CASE WHEN a = 3 THEN abs(-9223372036854775807 - 1) ELSE a > 4 END",
+            ]);
+            format!("DELETE FROM {table}{filter}")
+        }
+        23 => format!("SELECT a, b, c FROM {table}"),
+        24..=26 => numbers
+            .pick(&[
+                "BEGIN",
+                "BEGIN TRANSACTION",
+                "BEGIN DEFERRED",
+                "BEGIN DEFERRED TRANSACTION",
+                "BEGIN IMMEDIATE",
+                "BEGIN IMMEDIATE TRANSACTION",
+                "BEGIN EXCLUSIVE",
+                "begin exclusive transaction",
+            ])
+            .to_string(),
+        27 => numbers
+            .pick(&["COMMIT", "COMMIT TRANSACTION", "END", "end transaction"])
+            .to_string(),
+        _ => numbers
+            .pick(&["ROLLBACK", "ROLLBACK TRANSACTION", "rollback"])
+            .to_string(),
+    }
+}
+
+/// The kind of each entry of the log, as an index of the six kinds.
+fn kinds(transaction: &Transaction) -> Vec<usize> {
+    let kind = |undo: &Undo| match undo {
+        Undo::Insert { .. } => 0,
+        Undo::Delete { .. } => 1,
+        Undo::CreateTable => 2,
+        Undo::DropTable { .. } => 3,
+        Undo::CreateIndex { .. } => 4,
+        Undo::DropIndex { .. } => 5,
+    };
+    transaction.log.iter().flatten().map(kind).collect()
+}
+
+/// The old way of ticket #210 is the oracle: a full copy of the tables at each `BEGIN`.
+/// After each `ROLLBACK` the tables are equal to that copy: the rows in their order, the
+/// keys, and the indexes in their order with their keys. A statement that is an error
+/// changes no table and adds no entry, and `COMMIT` and `END` change no table.
+#[test]
+fn rollback_gives_back_the_copy_of_the_begin_in_1000_generated_scripts() {
+    let mut numbers = Numbers(215);
+    // The rollbacks that undid a change, and the entries of each kind that they undid.
+    let mut undone = 0;
+    let mut undone_kinds = [0usize; 6];
+    let mut errors = 0;
+    // Each script starts with two tables that have rows, one of them with a primary key.
+    let setup = [
+        "CREATE TABLE t0(a INTEGER PRIMARY KEY, b INTEGER, c TEXT)",
+        "CREATE TABLE t1(a INTEGER, b INTEGER, c TEXT)",
+        "INSERT INTO t0 VALUES(1, 1, 'c1'), (2, 12, 'c2'), (3, 3, 'c3'), (4, 14, NULL)",
+        "INSERT INTO t1 VALUES(1, 1, 'c1'), (2, 12, 'c2'), (3, 3, 'c3'), (4, NULL, 'c1')",
+    ];
+    for script in 0..1000 {
+        let mut tables: Vec<Table> = Vec::new();
+        let mut transaction = Transaction::default();
+        let mut copy: Option<Vec<Table>> = None;
+        let mut statements: Vec<String> = Vec::new();
+        let script_sql = setup
+            .iter()
+            .map(|sql| sql.to_string())
+            .chain(std::iter::repeat_with(|| generated(&mut numbers)))
+            .take(setup.len() + 60);
+        for sql in script_sql {
+            statements.push(sql.clone());
+            let at = format!("script {script}: {}", statements.join("; "));
+            let before = tables.clone();
+            let logged = kinds(&transaction);
+            let was_open = transaction.is_open();
+            if step(&mut tables, &mut transaction, &sql).is_err() {
+                errors += 1;
+                assert!(tables == before, "{at}");
+                assert_eq!(kinds(&transaction), logged, "{at}");
+                assert_eq!(transaction.is_open(), was_open, "{at}");
+                continue;
+            }
+            match (was_open, transaction.is_open()) {
+                (false, true) => copy = Some(tables.clone()),
+                (true, false) => {
+                    let copy = copy.take().expect("a copy for each BEGIN");
+                    if sql.to_ascii_uppercase().starts_with("ROLLBACK") {
+                        assert!(tables == copy, "{at}");
+                        if before != copy {
+                            undone += 1;
+                        }
+                        for kind in logged {
+                            undone_kinds[kind] += 1;
+                        }
+                    } else {
+                        assert!(tables == before, "{at}");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Each kind of entry was undone often enough to matter.
+    println!("undo log oracle: undone {undone}, kinds {undone_kinds:?}, errors {errors}");
+    assert!(
+        undone >= 1000 && undone_kinds.iter().all(|count| *count >= 100),
+        "undone {undone}, kinds {undone_kinds:?}, errors {errors}"
+    );
+}

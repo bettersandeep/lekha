@@ -21,6 +21,33 @@ The runner never merges.
   `testdata/` holds real review records of Qodo.
 - `com.yantra.tick.plist`, `install.sh`, `uninstall.sh`: the launchd user agent that starts the runner on a Mac.
 
+## Before the first ticket
+
+A new person needs these things one time. The order is the order of the work.
+
+1. A Mac or a Linux machine with Docker, git and Python 3.
+   The runner uses only the standard library of Python.
+   `install.sh` and the launchd agent are for a Mac. On Linux, start `python3 yantra/runner.py tick` from cron or from a systemd timer.
+2. Your own repository. `REPO` at the top of `yantra/runner.py` is `bettersandeep/lekha`.
+   In a fork, change that line to your repository first. If you do not, the runner reads the tickets of the original and cannot push.
+3. The GitHub command line `gh`, from https://cli.github.com, and `gh auth login` with an account that can push branches, open pull requests and edit issues in the repository.
+   `runner.py check-ticket` and `runner.py run` stop when `gh auth status` fails.
+4. Claude Code, the command line `claude`, from https://claude.com/claude-code, with a login.
+   The runner starts it headless, one time for each round of a ticket.
+5. A Qodo account, from https://www.qodo.ai, with these three parts:
+   - The Qodo GitHub App on the repository, so that Qodo reviews each pull request.
+   - The command line `qodo` with a login. The runner stops when `qodo read whoami --json` fails. It uses `qodo review` for the review before the commit, and `qodo read pr-review-session findings` to read the review of a pull request.
+   - Optional: in the Qodo portal, page "Workflows", one workflow that adds the label `Qodo approved` when a review has no finding at Medium or higher, and one approval guard for the path `yantra/**`. The runner does not need them. They are the second gate of this repo: a clean pull request gets the label, and a change to the runner never gets it.
+6. The Docker images of the section "Images" below.
+7. The 618 test files of the section "The whole suite" below, in the state directory.
+8. In the settings of the repository on GitHub:
+   - Branch protection for `main`: a pull request is necessary, the status checks `test` and `guard` are required, administrators are included, and no force push.
+   - Pages with the source "GitHub Actions", for the live page. `site/README.md` has the details.
+   - One label by hand: `ticket`, with `gh label create ticket`. Each issue that the runner can take has it. The runner makes `agent-go`, `agent-working`, `ready-for-human` and `needs-human` when they are missing.
+9. One ticket, as the section "A ticket" says. Check it with `python3 yantra/runner.py check-ticket <number>`, then put the label `agent-go` on it.
+
+These steps have no script: the accounts and logins of steps 3 to 5, the portal setup of step 5, and the settings of step 8.
+
 ## A ticket
 
 A ticket is an open GitHub issue with the label `ticket`.
@@ -206,9 +233,14 @@ A container that runs the code of an agent never gets them, so the runner refuse
   ```
   git clone https://github.com/gregrahn/sqllogictest /tmp/sqllogictest
   git -C /tmp/sqllogictest checkout c93ac416f05635ff5cc490009add936d9753d01d
-  mkdir -p ~/.local/state/yantra/slt-suite
-  cp -R /tmp/sqllogictest/test/evidence /tmp/sqllogictest/test/index /tmp/sqllogictest/test/random /tmp/sqllogictest/test/select*.test ~/.local/state/yantra/slt-suite/
+  awk '{print $2}' tests/slt/FULLSUITE.SHA256 | while read -r file; do
+    mkdir -p ~/.local/state/yantra/slt-suite/"$(dirname "$file")"
+    cp /tmp/sqllogictest/test/"$file" ~/.local/state/yantra/slt-suite/"$file"
+  done
   ```
+
+  Run it in the repo. It copies only the 618 files of the list.
+  A copy of the whole folder `test/` also brings the four files that no agent sees, and then the runner stops.
 
 - Before each use, the runner checks each file against `tests/slt/FULLSUITE.SHA256` of `origin/main`: when the clone is made, and again before each run of the check.
   A missing file, a wrong sha256 or a `.test` file that the list does not have stops the run as `needs-human`.
@@ -469,15 +501,17 @@ The runner needs three Docker images. It never pulls an image itself, so make th
 ```
 docker build -t yantra-rust:1.96.1 -f yantra/rust.Dockerfile yantra
 docker pull golang:1.23
-docker pull python:3.13-slim
 docker pull python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
+docker tag python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50 python:3.13-slim
 ```
 
 `yantra-rust:1.96.1` runs the build checks of the three crates, and it builds lekha for the comparison with SQLite.
 `golang:1.23` runs the guard, because it has git and sha256sum.
 `python:3.13-slim` runs the Python tests of `site/` and of `yantra/`, and it is for `yt sqlite`.
-The comparison with SQLite uses it with the digest of CI, so it is pulled by the tag and by the digest.
-A pull by the digest does not set the tag.
+The comparison with SQLite uses it with the digest of CI.
+A pull by the digest does not set the tag, so the last command gives the tag to that same image.
+A plain `docker pull python:3.13-slim` can bring a newer image with another SQLite: the comparison then still uses the digest, and `yt sqlite` uses the newer one.
+The live page needs one more image, `lekha-wasm:1.96.1`. `site/README.md`, section "Build", has its command.
 A run does not start when one of the images is missing, also the digest of `python:3.13-slim`.
 A cleanup of unused Docker images removes them, and then they must be made again.
 

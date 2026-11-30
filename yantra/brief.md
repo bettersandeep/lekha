@@ -58,7 +58,12 @@ The paths of this run and the ticket are below this brief.
   The output has a line `skipped: <test>: <reason>` for it, and CI runs that test.
   Each container works on a copy, so it changes no file.
   Apply a format change with an edit of the file.
+  After the five, it runs the comparison with SQLite, as `yt compare 20` does.
+  When it fails, the line is `yt check: FAILED: compare with SQLite`.
 - `yt failures <n>`: the first `<n>` failing test records of the sqllogictest files, with the SQL, the expected result and the result.
+- `yt compare <n>`: builds lekha, runs the generated SQL of `ci/compare/` on lekha and on the real SQLite, and checks the numbers against `tests/compare/baseline.txt`.
+  For each group, it shows the first `<n>` statements of the classes `wrong` and `crash`, then of `lekha-error`.
+  `<n>` must be a number.
 - `yt sqlite <file>`: asks the real SQLite.
   `<file>` is a file in the clone, for example `.yt/q.sql`.
   Each line of the file is one SQL statement.
@@ -76,6 +81,15 @@ It does not trust the report.
 - The only real SQLite is `yt sqlite`.
   Its first output line gives the SQLite version.
 - If `yt sqlite` says that the image is not on this machine, say so in the report and do not guess the behaviour.
+
+## The comparison with SQLite
+
+- `yt compare 20` shows the statements where lekha and SQLite differ.
+- A `wrong` statement is a guessed value and is never allowed.
+- A `lekha-error` statement is allowed and is the backlog.
+- When `agree` goes up, write the new number in `tests/compare/baseline.txt`.
+- The runner fails the check when, for a group, `agree` is lower or `wrong` is higher than on `main`.
+  `docs/compare.md` tells how to read the report.
 
 ## The baseline
 

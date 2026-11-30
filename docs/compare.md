@@ -8,6 +8,8 @@ The generator writes SQL for these parts too.
 ## The oracle
 
 The oracle is SQLite 3.46.1, the `sqlite3` module of Python in the Docker image `python:3.13-slim`.
+CI pins that image by its digest, `python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50`, because a new image under the same tag can have another SQLite.
+A change of the digest is a change of the oracle.
 It is the same SQLite as `yt sqlite` and as each measurement in `docs/sqlite-measurements.md`.
 `compare.py` stops with exit code 3 and a message when `sqlite3.sqlite_version` is not `3.46.1`.
 The oracle changes only in a pull request that changes the line `ORACLE` in `ci/compare/compare.py` and `tests/compare/baseline.txt` together.

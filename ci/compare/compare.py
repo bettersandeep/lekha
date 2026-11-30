@@ -82,9 +82,16 @@ def run_lekha(binary, cases):
     except subprocess.TimeoutExpired as error:
         output = error.stdout or b""
         end_note = f"no output within the time limit of {TIME_LIMIT} seconds"
-    lines = output.decode("utf-8", "replace").split("\n")
-    if lines[-1] == "":
-        lines.pop()
+    raw_lines = output.split(b"\n")
+    if raw_lines[-1] == b"":
+        raw_lines.pop()
+    lines = []
+    for raw in raw_lines:
+        try:
+            lines.append(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            # A line that is not UTF-8 gets a text that no form of the protocol accepts, so its statement is a crash.
+            lines.append(f"\0the line is not UTF-8: {raw!r}")
     answers = []
     at = 0
     for statements in cases:

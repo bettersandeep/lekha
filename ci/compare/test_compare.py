@@ -37,6 +37,15 @@ def run_cases(*cases):
     return classes
 
 
+def script_lekha(folder, body):
+    """A fake lekha that is a shell script with this body. Returns its path."""
+    path = os.path.join(folder, "lekha")
+    with open(path, "w", encoding="utf-8") as file:
+        file.write("#!/bin/sh\ncat >/dev/null\n" + body)
+    os.chmod(path, 0o755)
+    return path
+
+
 def run_main(*args):
     """The exit code and the standard output of compare.py with these arguments."""
     output = io.StringIO()
@@ -103,6 +112,13 @@ class ClassTest(unittest.TestCase):
                 "real 1e20": ("real", 1e20), "real -0.0": ("real", -0.0), "real 1.5e-7": ("real", 1.5e-7), "real -inf": ("real", float("-inf"))}
         for line, value in good.items():
             self.assertEqual(compare.read_value(line), value, line)
+
+    def test_output_that_is_not_utf8_is_a_crash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lekha = script_lekha(folder, "printf 'error \\377\\nend\\n'\n")
+            records = compare.compare(lekha, [("g", "0", [("SELECT nosuch()", False)])])
+        self.assertEqual(records[0][4], "crash")
+        self.assertIn("not UTF-8", records[0][6][1])
 
 
 class CommandTest(unittest.TestCase):
@@ -171,10 +187,7 @@ class CommandTest(unittest.TestCase):
 
     def test_check_fails_on_a_crash(self):
         with tempfile.TemporaryDirectory() as folder:
-            silent = os.path.join(folder, "lekha")
-            with open(silent, "w", encoding="utf-8") as file:
-                file.write("#!/bin/sh\ncat >/dev/null\n")
-            os.chmod(silent, 0o755)
+            silent = script_lekha(folder, "")
             baseline = os.path.join(folder, "baseline.txt")
             with open(baseline, "w", encoding="utf-8") as file:
                 file.write("select 0 0\n")

@@ -19,13 +19,15 @@ The comments of the unit tests are not in this file.
 
 In `src/select.rs`: the module comment.
 
-Each function argument is computed, so an error in an argument is an error for the statement.
+Before ticket #199 each function argument and each part of a `CASE` was computed.
 SQLite 3.49.1 does not compute the arguments of `COALESCE` after the first one that is not NULL:
-`SELECT COALESCE(1, abs(-9223372036854775807 - 1))` gives 1 there and an error here.
-
-Each part of a `CASE` is computed too, by the same decision as for `COALESCE`.
-SQLite 3.46.1 does not compute the parts after the first match:
-`SELECT CASE WHEN 1 THEN 2 ELSE abs(-9223372036854775807 - 1) END` gives 2 there and an error here.
+`SELECT COALESCE(1, abs(-9223372036854775807 - 1))` gives 1 there.
+SQLite 3.46.1 does not compute the parts of a `CASE` after the first match:
+`SELECT CASE WHEN 1 THEN 2 ELSE abs(-9223372036854775807 - 1) END` gives 2 there.
+Since ticket #199 the engine gives the same two values. A `CASE`, `COALESCE`, a list of `IN`
+and an `AND` or `OR` in a condition of a `CASE` compute their parts up to the one that decides.
+The sections `Parser::case`, `Parser::call`, `Parser::expr`, `Parser::in_list` and
+`Compute::holds` have the measurements.
 
 ## MAX_DEPTH
 
@@ -71,7 +73,8 @@ typeof((-9223372036854775807 - 1) / -1), typeof(- (-9223372036854775807 - 1)),
 typeof(9223372036854775807 * 2), typeof(-9223372036854775807 - 2)`, and `real` for the
 `typeof` of the product of 17 times `CAST(9223372036854775807 AS REAL)`.
 So the statement is an error when a result needs that value, and it is not an error
-when SQLite's result does not depend on it. Only an `IN` removes such an error.
+when SQLite's result does not depend on it. An `IN` removes such an error, and since ticket
+#199 an `AND` or an `OR` whose other operand decides: the section `Parser::expr`.
 The NULL is a placeholder: a statement with an error that is left returns no value.
 
 ## Parser::expr
@@ -90,7 +93,55 @@ The three-valued logic is from https://www.sqlite.org/nulls.html and from SQLite
 `SELECT NULL OR 1, 1 OR NULL, NULL OR 0, 0 OR NULL, NULL OR NULL` gives
 `1, 1, NULL, NULL, NULL`.
 A value is true when it is not 0 and not NULL: `SELECT 0 OR - 3` gives 1.
-The right operand is computed in each case, so an error in it is an error for the statement.
+
+Ticket #199 measured when SQLite computes the right operand, on SQLite 3.46.1 with `yt sqlite`.
+`E` is `abs(-9223372036854775807 - 1)`, which is "integer overflow" in SQLite too. `t(a, b)` has
+the rows `(1, 10)`, `(2, 20)` and `(NULL, 30)`, and `R` is `abs(-9223372036854775807 - (b = 10))`:
+"integer overflow" on the row with `b = 10`, and 9223372036854775807 on the other rows.
+
+Outside a condition (an item, an operand, a `WHEN` of a `CASE` with a base) SQLite computes
+both operands, but for an `AND` with the literal 0 (the section `Parser::and`):
+- `SELECT 1 OR E`, `SELECT E OR 1`, `SELECT NULL AND E`, `SELECT 1 AND E`, `SELECT 0 OR E` and
+  `SELECT NULL OR E` give "integer overflow".
+- `SELECT a, a = 1 OR R FROM t`, `SELECT a, a <> 1 AND R FROM t`, `SELECT a, 1 OR R FROM t`,
+  `SELECT a, R OR a = 1 FROM t`, `SELECT a, NOT (a = 1 OR R) FROM t` and
+  `SELECT a, (a = 1 OR R) + 0 FROM t` give "integer overflow": the right operand is computed on
+  the row where the left one decides.
+- `SELECT 1 OR 9223372036854775807 + 1`, `SELECT 9223372036854775807 + 1 OR 1`,
+  `SELECT 1 - 1 AND 9223372036854775807 + 1` and `SELECT 9223372036854775807 + 1 AND 1 - 1` give
+  `1, 1, 0, 0`. The overflow is a real number there, and the other operand decides.
+- `SELECT 1 OR (SELECT a FROM u)` and `SELECT 1 OR (SELECT a FROM u GROUP BY a)` give 1 for a
+  table `u(a)` with the rows 1 and 2.
+So the engine computes both operands there. When one operand has no error and is 0 for an
+`AND`, or true for an `OR`, the errors of the other operand that `Deferred::computed` keeps are
+removed. So the engine gives the result of SQLite for each statement of the four points, but
+one: an error of `abs`, of a text and of a subquery stays, and `SELECT 1 OR (SELECT a FROM u
+GROUP BY a)` is an error here, because the order of the groups is not sure (the section `first`).
+
+In a condition SQLite computes the right operand only when the decision depends on it. A
+condition is a `WHEN` of a `CASE` without a base, a `WHERE` and a `HAVING`:
+- `SELECT a, CASE WHEN a = 1 OR R THEN 1 ELSE 0 END FROM t` gives `(1, 1)`, `(2, 1)` and
+  `(NULL, 1)`, and `SELECT a, CASE WHEN a <> 1 AND R THEN 1 ELSE 0 END FROM t` gives `(1, 0)`,
+  `(2, 1)` and `(NULL, 0)`.
+- `SELECT a FROM t WHERE a = 1 OR R` gives the three rows, `SELECT a FROM t WHERE a <> 1 AND R`
+  gives `2`, `SELECT a FROM t WHERE R AND a <> 1` gives "integer overflow", and
+  `SELECT a FROM t WHERE (a = 1 OR R) = 1` gives "integer overflow": under `=` the `OR` is an
+  operand.
+- `SELECT a FROM t GROUP BY a HAVING a <> 1 AND abs(-9223372036854775807 - (a = 1))` gives `2`.
+The section `Parser::case` has the rule of a condition of a `CASE`, and the engine follows it.
+
+A `WHERE` does not follow it here. SQLite's planner picks the order of the terms of a `WHERE`,
+so the order of the tokens does not tell which term SQLite computes first:
+- A term with no column is computed one time before the rows: `SELECT a FROM t WHERE a = 5 AND
+  E`, `SELECT a FROM t WHERE a = 5 AND E > 0` and `SELECT a FROM e WHERE E` (a table `e` with no
+  row) give "integer overflow".
+- A term with a subquery that names the outer query comes after the other terms:
+  `SELECT a FROM t WHERE (SELECT abs(-9223372036854775807 - (t.b = 10))) AND a <> 1` gives `2`.
+- `SELECT a FROM t WHERE a = 1 OR a = 2 OR abs(-9223372036854775807 - (b = 30))` gives "integer
+  overflow".
+So the engine computes both operands of `AND` and `OR` in a `WHERE` and in a `HAVING`: it gives
+"integer overflow" for `SELECT a FROM t WHERE a <> 1 AND R`, where SQLite gives `2`. An error and
+never a value that SQLite does not give.
 
 ## Parser::and
 
@@ -105,6 +156,22 @@ A `NOT` is read in `unary`, and the comment there says why.
 
 An `AND` with the integer literal 0 as an operand is the literal 0 for SQLite's parser,
 with height 1. The section `Shape` has the queries.
+
+So SQLite computes no operand of such an `AND`, and it does not read the names in them.
+Measured on SQLite 3.46.1 for ticket #199, with `E` as `abs(-9223372036854775807 - 1)`, the table
+`t` and `R` of the section `Parser::expr`, and a table `u(a)` with the rows 1 and 2:
+- `SELECT 0 AND E`, `SELECT E AND 0`, `SELECT 0 AND 9223372036854775807 + 1`,
+  `SELECT 0 AND (SELECT a FROM u)`, `SELECT (1 IN ()) AND E`, `SELECT E AND (2 IN ())` and
+  `SELECT 1 IN (1, E) AND 0` give 0, and `SELECT a, 0 AND R FROM t` gives 0 for each row.
+- `SELECT 0 AND nosuch`, `SELECT nosuch AND 0`, `SELECT 0 AND (SELECT nosuch FROM u)`,
+  `SELECT 0 AND (SELECT a FROM nosuch)`, `SELECT 0 AND abs(1, 2)` and
+  `SELECT 0 AND max(count(*))` give 0, and `SELECT a, 0 AND nosuch FROM t` gives 0 for each row.
+- `SELECT CASE WHEN 0 AND E THEN 1 ELSE 2 END` gives 2, and `SELECT a FROM t WHERE 0 AND E`
+  gives no row.
+The function `zero` in `src/select/compute.rs` is the rule of such an `AND`, and `Compute::value`
+computes no operand of it: the statements of the first and third points give the values of
+SQLite here. The parser reads the names, and `rules` checks each part, before a value is
+computed, so the second point is an error here: "no such column: nosuch" for the table `t`.
 
 ## Parser::equality
 
@@ -244,10 +311,43 @@ This is not the rule for an element that is an error in SQLite too. For
 `abs(-9223372036854775807 - 1)` as `E`, SQLite 3.46.1 gives 1 for
 `1 IN (1, E)` and "integer overflow" for `1 IN (E, 1)`, `1 IN (2, 1, E)` and
 `NULL IN (1, E)`. Since ticket #119 the engine has `abs`. Its overflow is an error that
-stays, and each element is computed here, so the four are "integer overflow" here: the
-section `abs`. An error of a subquery stays in the same way: the section `Compute::subquery`.
+stays, as the error of a subquery (the section `Compute::subquery`).
 A list has no limit on its length here. SQLite 3.46.1 gives 1 for a list of 2001
 elements, so the limit of the result columns is not a limit of the list.
+
+Which elements SQLite computes, measured on SQLite 3.46.1 for ticket #199 with `E`, and with the
+table `t` and `R` of the section `Parser::expr`:
+- It computes the elements in order and stops at the first one that is equal:
+  `SELECT 1 IN (1, E)`, `SELECT 1 NOT IN (1, E)` and `SELECT a, a IN (1, E) FROM t WHERE a = 1`
+  give `1`, `0` and `(1, 1)`. `SELECT a, a IN (1, R) FROM t`, `SELECT a, 1 IN (a, R) FROM t` and
+  `SELECT a, a IN (1, 2, R) FROM t` give `(1, 1)` on the row with the error, and
+  `SELECT a, a IN (NULL, 1, R) FROM t` gives `(1, 1)`, `(2, NULL)` and `(NULL, NULL)`.
+  `SELECT a, a IN (2, R, 1) FROM t` gives "integer overflow".
+- With a list of three or more elements that is constant, it computes each element:
+  `SELECT 1 IN (2, 1, E)`, `SELECT 1 IN (1, 2, E)`, `SELECT 1 IN (1, 2, 3, E)`,
+  `SELECT 1 IN (1, NULL, E)`, `SELECT NULL IN (1, 2, E)`, `SELECT 1 IN (1, 1.5, E)`,
+  `SELECT 1 IN (1, 2, - E)`, `SELECT 1 IN (1, 2, 1 + E)`, `SELECT 1 IN (1, 2, CAST(E AS REAL))`,
+  `SELECT 1 IN (1, 2, COALESCE(NULL, E))`, `SELECT 1 IN (1, 2, CASE WHEN 0 THEN 3 ELSE E END)`
+  and, for a table `w(a)` with the row 1 two times, `SELECT a, a IN (1, 2, E) FROM w WHERE a = 1`
+  give "integer overflow". `SELECT 1 IN (1, 2, CASE WHEN 1 THEN 3 ELSE E END)` gives 1, and
+  `SELECT a, a IN (1, 2, E) FROM w WHERE 0` gives no row.
+- A column, a subquery, an `EXISTS` and an aggregate function make the list not constant:
+  `SELECT 1 IN (1, (SELECT E))`, `SELECT 1 IN (1, 2, (SELECT E))`,
+  `SELECT 1 IN (1, 2, 3, (SELECT E))`, `SELECT 1 IN ((SELECT 1), 2, E)`,
+  `SELECT 1 IN (1, 2, EXISTS (SELECT E))`, `SELECT 1 IN (1, 2, abs(-9223372036854775807 -
+  COUNT(*)))` and `SELECT 1 IN (1, 2, abs(-9223372036854775805 - COUNT(*))) FROM t` give 1.
+  `SELECT a, a IN (1, 2, (SELECT abs(-9223372036854775807 - (t.b = 10)))) FROM t` gives `(1, 1)`,
+  `(2, 1)` and `(NULL, NULL)`.
+- `IN ()` and an `AND` with the literal 0 are literals for SQLite's parser, so constant:
+  `SELECT a IN (1, 2, (0 AND a), E) FROM w`, `SELECT a IN (1, 2, a IN (), E) FROM w` and
+  `SELECT a IN (1, 2, a NOT IN (), E) FROM w` give "integer overflow", and
+  `SELECT a IN (1, 2, (1 AND a), E) FROM w` gives 1 for each row. `SELECT 1 IN (1, 2, 0 AND E)`
+  gives 1, and `SELECT 1 IN (1, 2, (0 AND E), E)` gives "integer overflow".
+- `SELECT 1 IN (1, (SELECT a FROM u GROUP BY a))` gives 1 for a table `u(a)` with 1 and 2, and
+  `SELECT a, 1 IN (1, nosuch) FROM t` gives "no such column: nosuch".
+`Compute::in_list` follows these rules, and the function `constant` there is the rule of a
+constant list. The engine gives the result of SQLite for each statement above.
+An `IN` in a `WHERE` and in a `HAVING` can compute each element: the section `Compute::holds`.
 
 The height, measured on SQLite 3.46.1 with the `H` and `G` of the section `Shape`,
 and with `F` of height 998:
@@ -608,8 +708,10 @@ first row, when the subquery has no aggregate function and no `GROUP BY`. An ope
 the first row when the order of the rows is sure with no `ORDER BY`, and at the second one
 when it is not: the section `first`. With an aggregate function, a `GROUP BY` or an
 `ORDER BY`, it reads each row combination. The count has the whole product of each run.
-Each error of a subquery is an error of the statement, and no `IN` removes it:
-`SELECT 1 IN (1, (SELECT a FROM u GROUP BY a))` gives 1 there and an error here.
+Each error of a subquery that runs is an error of the statement, and no `IN` removes it.
+Since ticket #199 a subquery in a part that is not computed does not run, and adds nothing to
+the count: `SELECT 1 IN (1, (SELECT a FROM u GROUP BY a))` gives 1 there and here, and so does
+`SELECT CASE WHEN 1 THEN 1 ELSE (SELECT a FROM u GROUP BY a) END` (the section `Parser::case`).
 An `EXISTS` does not compute the items of its subquery: the section `Plan::run`.
 
 The two limits of the database are limits of this engine, so no measurement of SQLite is
@@ -626,6 +728,45 @@ expressions. With the `T(n)` of that section:
   `T(997)` are errors.
 - `SELECT 1 FROM t WHERE T(997) (SELECT 1)` works and with `T(998)` it is an error.
 The engine follows these rules.
+
+## Compute::holds
+
+In `src/select/compute.rs`. Ticket #199. The value of a `WHERE` and of a `HAVING`, for
+`Plan::run` and `Groups::rows` in `src/select/tables.rs` and `src/select/group.rs`, and for
+`kept` in `src/select/remove.rs`.
+
+SQLite can read an `IN` of a `WHERE` with an index, and then it computes each element of the
+list, also after the first equal one. In each other place a list stops at the first equal
+element: the section `Parser::in_list`.
+Measured on SQLite 3.46.1 with `yt sqlite`, `E` as `abs(-9223372036854775807 - 1)`, a table `w(a)`
+with the row 1 two times, and a table `v(a)` with the row 1:
+- With no index: `SELECT a FROM w WHERE a IN (1, E)` gives the two rows,
+  `SELECT a FROM w GROUP BY a HAVING a IN (1, E)` gives `1`, and `DELETE FROM v WHERE a IN (1, E)`
+  removes the row.
+- After `CREATE INDEX wi ON w(a)`: `SELECT a FROM w WHERE a IN (1, E)`,
+  `SELECT a FROM w WHERE a IN (1, E) AND a > 0`, `SELECT a FROM w WHERE 1 = 1 AND a IN (1, E)`,
+  `SELECT a FROM w WHERE a IN (1, E) OR a = 5`, `SELECT a FROM w WHERE a IN (1, (SELECT E))`,
+  `SELECT a FROM w WHERE a = 1 OR a = E`, `SELECT a FROM w GROUP BY a HAVING a IN (1, E)` and
+  `DELETE FROM w WHERE a IN (1, E)` give "integer overflow", and the `DELETE` removes no row.
+- With the index, these do not read it: `SELECT a, a IN (1, E) FROM w` gives `(1, 1)` two times,
+  `SELECT a FROM w WHERE a + 0 IN (1, E)`, `SELECT a FROM w WHERE (a IN (1, E)) = 1`,
+  `SELECT a FROM w WHERE CASE WHEN a IN (1, E) THEN 1 END` and
+  `SELECT a FROM w WHERE COALESCE(a, E)` give the two rows, and
+  `SELECT a FROM w WHERE a NOT IN (1, E)` and `SELECT a FROM w WHERE NOT (a IN (1, E))` give no
+  row.
+- An `INTEGER PRIMARY KEY`: for `p(id INTEGER PRIMARY KEY, v INTEGER)` with the row `(1, 5)`,
+  `SELECT v FROM p WHERE id IN (1, E)` gives "integer overflow" and
+  `SELECT v FROM p WHERE v IN (5, E)` gives `5`.
+- With a column of the same table in the list there is no index: `SELECT a FROM t WHERE a IN
+  (1, R)` gives `1` for the `t` and `R` of the section `Parser::expr`.
+
+This engine does not know which `IN` SQLite reads with an index. So each `IN` with a column on
+its left and a list, with only `AND` and `OR` above it in a `WHERE` or a `HAVING`, computes each
+element here. That gives the results of SQLite with the index, and an error where SQLite reads
+no index and gives rows: `SELECT a FROM w WHERE a IN (1, E)` with no index,
+`SELECT v FROM p WHERE v IN (5, E)` and `SELECT a FROM t WHERE a IN (1, R)` are "integer
+overflow" here. `AND` and `OR` compute both operands in a `WHERE` and a `HAVING` here: the
+section `Parser::expr` says why.
 
 ## Plan::run
 
@@ -888,6 +1029,26 @@ typeof(MIN(CAST(1 AS REAL))), typeof(MAX(CAST(1 AS REAL))), typeof(SUM(CAST(1 AS
 `NULLIF` compares numbers: `SELECT NULLIF(CAST(1 AS REAL), 1), NULLIF(1, CAST(1 AS REAL)),
 NULLIF(0 * - CAST(1 AS REAL), 0)` gives NULL three times.
 
+`COALESCE` computes its arguments in order up to the first one that is not NULL. Measured on
+SQLite 3.46.1 for ticket #199, with `E`, `t` and `R` of the section `Parser::expr`:
+- `SELECT COALESCE(1, E)`, `SELECT COALESCE(NULL, 1, E)`, `SELECT COALESCE(1, (SELECT a FROM u))`,
+  `SELECT COALESCE(1, (SELECT a FROM u GROUP BY a))` and
+  `SELECT COALESCE(1, 9223372036854775807 + 1)` give 1, and
+  `SELECT COALESCE(NULL, NULL, 2, E)` gives 2.
+- `SELECT COALESCE(NULL, E, 1)` and `SELECT COALESCE(E, 1)` give "integer overflow".
+- `SELECT a, COALESCE(a, R) FROM t` and `SELECT a, COALESCE(NULL, a, R) FROM t` give `(1, 1)`,
+  `(2, 2)` and `(NULL, 9223372036854775807)`. `SELECT a, COALESCE(a, abs(-9223372036854775807 -
+  (b = 30))) FROM t` gives "integer overflow": the row with NULL computes the second argument.
+- `SELECT COALESCE(NULL, 9223372036854775807 + 1, E)` gives `9.223372036854776e+18`.
+- `SELECT a, COALESCE(1, nosuch) FROM t` gives "no such column: nosuch",
+  `SELECT COALESCE(1, 2, COALESCE(3))` gives "wrong number of arguments to function COALESCE()",
+  and `SELECT COALESCE(1, ifnull(1, 2))` gives 1.
+`NULLIF` computes both arguments: `SELECT NULLIF(1, E)` gives "integer overflow".
+`Compute::start` in `src/select/compute.rs` follows this. The engine gives the result of SQLite
+for each statement above, but two: `COALESCE(NULL, 9223372036854775807 + 1, E)` is "integer
+overflow" here (the overflow is no value here, so `COALESCE` stops with its error), and
+`ifnull` is no function here.
+
 A comment in the body of `Rules::aggregate` in `src/select/rules.rs`, above the error for an aggregate function in a statement with a table:
 
 "An aggregate sees one value" is the rule of a SELECT without FROM only. With the
@@ -947,7 +1108,8 @@ The overflow is an error in SQLite, and not a value that this engine does not co
 `Deferred::stays` keeps it, and no `IN` removes it. SQLite does not compute each `abs`:
 `SELECT COALESCE(1, abs(-9223372036854775807 - 1))` and
 `SELECT 1 IN (1, abs(-9223372036854775807 - 1))` give 1 there, and
-`SELECT abs(-9223372036854775807 - 1) IN ()` gives 0. The three are "integer overflow" here.
+`SELECT abs(-9223372036854775807 - 1) IN ()` gives 0. Since ticket #199 the first two give 1
+here too, because the `abs` is not computed. The third one is "integer overflow" here.
 `SELECT 1 IN (abs(-9223372036854775807 - 1), 1)` gives "integer overflow" there and here.
 An overflow in the argument is a real number in SQLite: `SELECT typeof(abs(9223372036854775807
 + 1))` gives `real`. It is an error here, as each integer overflow is.
@@ -994,7 +1156,78 @@ CASE 1 WHEN NULL THEN 1 WHEN 1 THEN 5 END`.
 It gives a syntax error for a CASE with no WHEN, for a WHEN with no THEN, for a second
 ELSE, for a WHEN after the ELSE and for a missing END.
 
-Each part is computed, so an error in a part that SQLite does not compute is an error here.
+Which parts SQLite computes, measured on SQLite 3.46.1 for ticket #199 with `yt sqlite`, with
+`E`, `t` and `R` of the section `Parser::expr`, and a table `u(a)` with the rows 1 and 2.
+It computes the base, then the conditions in order up to the first that matches, and then the
+result of that branch only, or the ELSE:
+- `SELECT CASE WHEN 1 THEN 1 ELSE E END`, `... ELSE abs(-9223372036854775808) END`,
+  `... ELSE 9223372036854775807 + 1 END`, `... ELSE (SELECT a FROM u) END` and
+  `... ELSE (SELECT a FROM u GROUP BY a) END` give 1.
+- `SELECT CASE WHEN 0 THEN E ELSE 2 END`, `CASE WHEN 0 THEN 9223372036854775807 + 1 ELSE 2 END`
+  and `CASE WHEN 0 THEN (SELECT a FROM u GROUP BY a) ELSE 2 END` give 2.
+- A later `WHEN` is not computed: `SELECT CASE WHEN 1 THEN 1 WHEN E THEN 2 END`,
+  `CASE WHEN 1 THEN 1 WHEN 9223372036854775807 + 1 THEN 2 END`,
+  `CASE WHEN 1 THEN 1 WHEN (SELECT a FROM u GROUP BY a) THEN 2 END`,
+  `CASE WHEN 1 THEN 1 WHEN 1 THEN E END`, `CASE 1 WHEN 1 THEN 1 WHEN E THEN 2 END` and
+  `CASE 1 WHEN 1 THEN 1 WHEN 2 THEN E ELSE E END` give 1, and
+  `CASE 2 WHEN 1 THEN E WHEN 2 THEN 5 END` gives 5.
+- `SELECT CASE WHEN 0 THEN 1 WHEN E THEN 2 END`, `SELECT CASE E WHEN 1 THEN 2 END` and
+  `SELECT CASE NULL WHEN E THEN 1 ELSE 2 END` give "integer overflow": a NULL base does not stop
+  the `WHEN` values.
+- For each row: `SELECT a, CASE WHEN a = 1 THEN 1 ELSE E END FROM t` gives "integer overflow",
+  `SELECT a, CASE WHEN a > 0 THEN 1 ELSE E END FROM t WHERE a IS NOT NULL` gives `(1, 1)` and
+  `(2, 1)`, `SELECT a, CASE WHEN a = 1 THEN 1 WHEN R THEN 2 END FROM t` gives `(1, 1)`, `(2, 2)`
+  and `(NULL, 2)`, and `SELECT a, CASE WHEN a IS NULL THEN R ELSE a END FROM t` gives `(1, 1)`,
+  `(2, 2)` and `(NULL, 9223372036854775807)`. So a constant `abs` in a branch is not computed
+  once before the rows.
+- The argument of an aggregate function is computed for each row, in each branch:
+  `SELECT CASE WHEN 1 THEN 1 ELSE SUM(R) END FROM t` and
+  `SELECT CASE WHEN COUNT(*) THEN 1 ELSE SUM(R) END FROM t` give "integer overflow".
+- SQLite reads each name before it computes a value: `SELECT CASE WHEN 1 THEN 1 ELSE nosuch END`,
+  `... ELSE (SELECT nosuch FROM u) END`, `... ELSE (SELECT a FROM nosuch) END`,
+  `... ELSE nosuch(1) END`, `... ELSE abs(1, 2) END`, `... ELSE max(count(*)) END` and
+  `SELECT CASE WHEN 0 THEN nosuch ELSE 1 END` give "no such column: nosuch", "no such table:
+  nosuch", "no such function: nosuch", "wrong number of arguments to function abs()" and
+  "misuse of aggregate function count()". Those are errors here too.
+- `SELECT CASE WHEN 9223372036854775807 + 1 THEN 1 ELSE 2 END` and
+  `SELECT CASE WHEN 9223372036854775807 + 1 > 0 THEN 1 ELSE 2 END` give 1.
+
+A condition of a `CASE` without a base is a jump for SQLite: `AND`, `OR` and `BETWEEN` compute
+their right part only when the decision depends on it, and the operand of a `NOT` is a condition
+with the opposite rule for NULL. Measured with `E`:
+- `SELECT CASE WHEN 1 OR E THEN 1 END`, `CASE WHEN NOT NOT (1 OR E) THEN 1 ELSE 2 END`,
+  `CASE WHEN (1 OR E) AND 1 THEN 1 ELSE 2 END`, `CASE WHEN NOT (1 - 1 AND E) THEN 1 ELSE 2 END`,
+  `CASE WHEN 1 IN (1, E) THEN 1 ELSE 2 END` and `CASE WHEN 1 THEN 1 WHEN 1 OR E THEN 2 END`
+  give 1.
+- `CASE WHEN 1 - 1 AND E THEN 1 ELSE 2 END`, `CASE WHEN NULL AND E THEN 1 ELSE 2 END`,
+  `CASE WHEN NOT (1 OR E) THEN 1 ELSE 2 END` and `CASE WHEN NOT (NULL OR E) THEN 1 ELSE 2 END`
+  give 2.
+- `CASE WHEN NOT (NULL AND E) THEN 1 ELSE 2 END`, `CASE WHEN NULL OR E THEN 1 ELSE 2 END` and
+  `CASE WHEN 0 OR E THEN 1 ELSE 2 END` give "integer overflow".
+- Under another operator the `OR` is an operand: `CASE WHEN (1 OR E) = 1 THEN 1 ELSE 2 END` and
+  `CASE WHEN (1 OR E) IS NULL THEN 1 ELSE 2 END` give "integer overflow". So does a `WHEN` of a
+  `CASE` with a base: `SELECT CASE 1 WHEN 2 THEN 1 WHEN 1 OR E THEN 2 END`.
+- `BETWEEN` is `x >= low AND x <= high` with `x` computed one time:
+  `CASE WHEN 1 BETWEEN 2 AND E THEN 1 ELSE 2 END`, `CASE WHEN NULL BETWEEN 2 AND E THEN 1 ELSE
+  2 END` and `CASE WHEN 1 BETWEEN NULL AND E THEN 1 ELSE 2 END` give 2,
+  `CASE WHEN 1 NOT BETWEEN 2 AND E THEN 1 ELSE 2 END` and `CASE WHEN NOT 1 BETWEEN 2 AND E THEN
+  1 ELSE 2 END` give 1, and `CASE WHEN 3 BETWEEN 2 AND E THEN 1 ELSE 2 END`,
+  `CASE WHEN 1 BETWEEN E AND 0 THEN 1 ELSE 2 END` and
+  `CASE WHEN NOT (1 BETWEEN NULL AND E) THEN 1 ELSE 2 END` give "integer overflow".
+- `SELECT CASE WHEN 1 OR (SELECT a FROM u GROUP BY a) THEN 1 END` gives 1, and the rows of the
+  section `Parser::expr` with `CASE WHEN a = 1 OR R` and `CASE WHEN a <> 1 AND R`.
+So the decision of `x AND y` is the decision of `x` and of `y`, the decision of `x OR y` is the
+decision of `x` or of `y`, each with the same rule for NULL, and `y` is computed only when the
+decision of `x` does not decide. The decision of `NOT x` is the opposite of the decision of `x`
+with the opposite rule for NULL. A `WHEN` takes NULL as no match.
+
+`Compute::start` and `Compute::decide` in `src/select/compute.rs` follow these rules. The engine
+gives the result of SQLite for each statement above, but two:
+- The last point of the first list. A condition with an error that `Deferred::computed` keeps
+  stops the `CASE` with that error, so `CASE WHEN 9223372036854775807 + 1 THEN 1 ELSE 2 END` is
+  "integer overflow" here.
+- `ELSE abs(-9223372036854775808)`: the literal is an error of the lexer here (the section
+  `abs`).
 
 With real values, SQLite 3.46.1 gives `5, 5, 7, real, integer` for
 `SELECT CASE CAST(1 AS REAL) WHEN 1 THEN 5 ELSE 6 END,

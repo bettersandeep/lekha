@@ -20,7 +20,7 @@ use super::limit::{Cut, Limit};
 use super::order::{self, Order, Top};
 use super::subquery;
 use super::value::{Cell, text_in_expression};
-use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Num, Parser, Start, is_keyword};
+use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, is_keyword};
 use crate::lexer::{Token, string_text};
 use crate::{Error, Value};
 
@@ -1092,7 +1092,7 @@ impl<'a> Plan<'a> {
             }
         }
         let keep = match self.having {
-            Some(having) => compute.needed(having)?.is_some_and(Num::truth),
+            Some(having) => compute.holds(having)?,
             None => true,
         };
         if keep && presence {
@@ -1244,7 +1244,7 @@ impl<'a> Plan<'a> {
                 compute.row.extend_from_slice(&table.rows[index]);
             }
             let keep = match self.filter {
-                Some(filter) => compute.needed(filter)?.is_some_and(Num::truth),
+                Some(filter) => compute.holds(filter)?,
                 None => true,
             };
             if keep {

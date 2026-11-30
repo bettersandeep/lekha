@@ -1,8 +1,9 @@
 //! Computes the value of an expression tree for one row.
 //!
 //! `None` is the SQL NULL.
-//! Each function argument and each part of a `CASE` is computed, so an error in one of them
-//! is an error for the statement. SQLite does not compute each of them.
+//! As in SQLite, a `CASE` computes its parts up to the branch that it takes, `COALESCE` stops at
+//! the first argument that is not NULL, and a list of `IN` stops at the first equal element.
+//! `AND` and `OR` compute both operands, but in a condition of a `CASE`.
 //! The module `rules` checks a tree before its first value is computed.
 //! The comment of each parse function of `Parser` names the section of
 //! `docs/sqlite-measurements.md` with the measurements of the values of its expression.
@@ -22,8 +23,13 @@ pub(super) struct Compute<'t, 'a> {
     pub(super) row: Vec<Cell>,
     /// The errors of arithmetic that no result needed so far.
     pub(super) deferred: Deferred,
-    /// The operators above the left operands that are in work, for each `value` that runs.
-    chain: Vec<&'t After<'a>>,
+    /// The operators above the left operands that are in work, for each `value` that runs,
+    /// with the place of each one in the tree.
+    chain: Vec<(Id, &'t After<'a>)>,
+    /// The `IN` with a list that computes each element: `Compute::holds` has the rule.
+    full_lists: Vec<Id>,
+    /// The `WHERE` and the `HAVING` whose lists of `IN` are in `full_lists`.
+    planned: Vec<Id>,
     /// `None` in a statement without `FROM`: an aggregate function sees one value there.
     /// In a `SELECT` with `FROM` it has the value of each aggregate function that the module
     /// `aggregate` computed, and an aggregate function with no value here is an error.
@@ -47,6 +53,8 @@ impl<'t, 'a> Compute<'t, 'a> {
             row: Vec::new(),
             deferred: Deferred::default(),
             chain: Vec::new(),
+            full_lists: Vec::new(),
+            planned: Vec::new(),
             aggregates: None,
             limits: None,
             result_limit: false,
@@ -114,9 +122,39 @@ impl<'t, 'a> Compute<'t, 'a> {
         }
     }
 
+    /// True when the `WHERE` or the `HAVING` `id` keeps the row. Its value is computed as
+    /// each other expression, with one difference: an `IN` with a column on its left and a
+    /// list, with only `AND` and `OR` above it, computes each element of the list. SQLite can
+    /// read such an `IN` with an index, and then it computes each element.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Compute::holds`.
+    pub(super) fn holds(&mut self, id: Id) -> Result<bool, Error> {
+        if !self.planned.contains(&id) {
+            self.planned.push(id);
+            let mut todo = vec![id];
+            while let Some(at) = todo.pop() {
+                match self.tree.get(at) {
+                    Expr::After {
+                        left,
+                        rest: After::And(right) | After::Or(right),
+                    } => todo.extend([*left, *right]),
+                    Expr::After {
+                        left,
+                        rest: After::In { .. },
+                    } if matches!(self.tree.get(*left), Expr::Start(Start::Column { .. })) => {
+                        self.full_lists.push(at);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(self.needed(id)?.is_some_and(Num::truth))
+    }
+
     /// The value of the expression `id` for the row. An error of arithmetic is kept in
     /// `deferred`, and the value is then NULL.
     /// The left operands of a chain of operators are computed in a loop, from the first one.
+    /// An `AND` that is the literal 0 for SQLite's parser is 0, and no operand of it is
+    /// computed: `zero` has the rule.
     pub(super) fn value(&mut self, id: Id) -> Option<Num> {
         // Each error of this expression is after this mark.
         let start = self.deferred.mark();
@@ -125,10 +163,21 @@ impl<'t, 'a> Compute<'t, 'a> {
         let mut expr = tree.get(id);
         // The place of `expr` in the tree.
         let mut at = id;
+        // True under an `AND` of the chain that is not the literal 0: so no `AND` right under
+        // it is, and `zero` does not walk the chain again.
+        let mut checked = false;
         let mut value = loop {
             match expr {
                 Expr::After { left, rest } => {
-                    self.chain.push(rest);
+                    if let After::And(_) = rest {
+                        if !checked && zero(tree, at) {
+                            break Some(Num::Int(0));
+                        }
+                        checked = true;
+                    } else {
+                        checked = false;
+                    }
+                    self.chain.push((at, rest));
                     at = *left;
                     expr = tree.get(*left);
                 }
@@ -136,12 +185,87 @@ impl<'t, 'a> Compute<'t, 'a> {
             }
         };
         while self.chain.len() > base {
-            let Some(rest) = self.chain.pop() else {
+            let Some((at, rest)) = self.chain.pop() else {
                 break;
             };
-            value = self.after(rest, value, start);
+            value = self.after(at, rest, value, start);
         }
         value
+    }
+
+    /// The decision of a condition of a `CASE`: true when its value is true, and when it is
+    /// NULL and `null` is true. `None` when its value has an error, which stays in `deferred`.
+    /// As in SQLite, `AND`, `OR` and `BETWEEN` compute their right part only when the decision
+    /// depends on it, and the decision of `NOT x` is the opposite of the one of `x` with the
+    /// opposite `null`. The chain of left operands is taken in a loop, as in `value`.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::case`.
+    fn decide(&mut self, id: Id, null: bool) -> Option<bool> {
+        let tree = self.tree;
+        // The `AND`, `OR` and `NOT` above the left operand in work, each with its `null`.
+        let mut chain = Vec::new();
+        let mut at = id;
+        let mut null = null;
+        let mut checked = false;
+        let mut decision = loop {
+            match tree.get(at) {
+                Expr::After { left, rest } => match rest {
+                    After::And(_) if !checked && zero(tree, at) => break Some(false),
+                    After::And(_) | After::Or(_) | After::Not => {
+                        checked = matches!(rest, After::And(_));
+                        chain.push((rest, null));
+                        if let After::Not = rest {
+                            null = !null;
+                        }
+                        at = *left;
+                    }
+                    After::Between { low, high } => {
+                        break self.between(*left, *low, *high, null);
+                    }
+                    _ => break self.decided(at, null),
+                },
+                Expr::Start(Start::Not(operand)) => {
+                    break self.decide(*operand, !null).map(|decision| !decision);
+                }
+                Expr::Start(_) => break self.decided(at, null),
+            }
+        };
+        while let Some((rest, null)) = chain.pop() {
+            let known = decision?;
+            decision = match rest {
+                After::And(right) if known => self.decide(*right, null),
+                After::Or(right) if !known => self.decide(*right, null),
+                After::Not => Some(!known),
+                _ => Some(known),
+            };
+        }
+        decision
+    }
+
+    /// The decision of the expression `id` from its value, for `decide`.
+    fn decided(&mut self, id: Id, null: bool) -> Option<bool> {
+        let before = self.deferred.mark();
+        let value = self.value(id);
+        (self.deferred.mark() == before).then(|| value.map_or(null, Num::truth))
+    }
+
+    /// The decision of `x BETWEEN low AND high` for `decide`: SQLite computes `x` one time,
+    /// and then `x >= low AND x <= high` as a condition, so `high` only when it decides.
+    fn between(&mut self, x: Id, low: Id, high: Id, null: bool) -> Option<bool> {
+        let before = self.deferred.mark();
+        let x = self.value(x);
+        let low = self.value(low);
+        let above_low = compare(Token::GreaterEqual, x, low);
+        let above_low = self.deferred.computed(above_low);
+        if self.deferred.mark() != before {
+            return None;
+        }
+        if !above_low.map_or(null, Num::truth) {
+            return Some(false);
+        }
+        let high = self.value(high);
+        let below_high = compare(Token::LessEqual, x, high);
+        let below_high = self.deferred.computed(below_high);
+        (self.deferred.mark() == before).then(|| below_high.map_or(null, Num::truth))
     }
 
     /// The value of an expression that does not start with an operand. `at` is its place.
@@ -203,6 +327,19 @@ impl<'t, 'a> Compute<'t, 'a> {
                 {
                     return value;
                 }
+                // The first argument that is not NULL, as in SQLite: no argument after it is
+                // computed. An argument with an error stops it too, and the error stays.
+                // Measurements: `docs/sqlite-measurements.md`, section `Parser::call`.
+                if *function == Function::Coalesce && args.len() >= 2 {
+                    for arg in args {
+                        let before = self.deferred.mark();
+                        let value = self.value(*arg);
+                        if value.is_some() || self.deferred.mark() != before {
+                            return value;
+                        }
+                    }
+                    return None;
+                }
                 let args: Vec<_> = args.iter().map(|arg| self.value(*arg)).collect();
                 let result = call(name, *function, &args);
                 // The overflow of `abs` is an error in SQLite too, so no `IN` removes it.
@@ -225,23 +362,33 @@ impl<'t, 'a> Compute<'t, 'a> {
                 whens,
                 otherwise,
             } => {
+                // The base, the conditions in order up to the first that matches, and the
+                // result of that branch only, or the ELSE. A part with an error stops the
+                // `CASE`: the branch is not known, and the error stays in `deferred`.
+                // Measurements: `docs/sqlite-measurements.md`, section `Parser::case`.
+                let before = self.deferred.mark();
                 let base = (*base).map(|base| self.value(base));
-                // The THEN of the first WHEN that matched.
-                let mut found = None;
+                if self.deferred.mark() != before {
+                    return None;
+                }
                 for (when, then) in whens {
-                    let when = self.value(*when);
-                    let then = self.value(*then);
-                    let matched = match (base, when) {
-                        (None, when) => when.is_some_and(Num::truth),
-                        (Some(Some(base)), Some(when)) => equal(base, when),
-                        (Some(_), _) => false,
+                    let matched = match base {
+                        None => self.decide(*when, false),
+                        Some(base) => {
+                            let when = self.value(*when);
+                            (self.deferred.mark() == before).then(|| match (base, when) {
+                                (Some(base), Some(when)) => equal(base, when),
+                                _ => false,
+                            })
+                        }
                     };
-                    if matched && found.is_none() {
-                        found = Some(then);
+                    match matched {
+                        Some(true) => return self.value(*then),
+                        Some(false) => {}
+                        None => return None,
                     }
                 }
-                let otherwise = (*otherwise).and_then(|otherwise| self.value(otherwise));
-                found.unwrap_or(otherwise)
+                (*otherwise).and_then(|otherwise| self.value(otherwise))
             }
             // `rules::check` gives this error before a value is computed.
             Start::Broken { error, .. } => self.deferred.computed(Err(Error(error.clone()))),
@@ -249,8 +396,9 @@ impl<'t, 'a> Compute<'t, 'a> {
     }
 
     /// The value of an operator after its left operand, which has the value `left`.
-    /// `start` is the mark of `deferred` before the left operand.
-    fn after(&mut self, rest: &After<'_>, left: Option<Num>, start: usize) -> Option<Num> {
+    /// `at` is the place of the operator in the tree, and `start` is the mark of `deferred`
+    /// before the left operand.
+    fn after(&mut self, at: Id, rest: &After<'_>, left: Option<Num>, start: usize) -> Option<Num> {
         match rest {
             After::Arithmetic(op, right) => {
                 let right = self.value(*right);
@@ -260,14 +408,23 @@ impl<'t, 'a> Compute<'t, 'a> {
                 let right = self.value(*right);
                 self.deferred.computed(compare(*op, left, right))
             }
-            // The three-valued logic. The right operand is computed in each case.
+            // The three-valued logic. The right operand is computed in each case, as SQLite
+            // does outside a condition. An operand that is 0 decides an `AND`, and one that is
+            // true decides an `OR`: the errors of the other one are then removed.
+            // Measurements: `docs/sqlite-measurements.md`, section `Parser::expr`.
             After::And(right) => {
+                let middle = self.deferred.mark();
                 let right = self.value(*right);
-                truth_value(and(left.map(Num::truth), right.map(Num::truth)))
+                let (left, right) = (left.map(Num::truth), right.map(Num::truth));
+                self.decides(start, middle, left, right, false);
+                truth_value(and(left, right))
             }
             After::Or(right) => {
+                let middle = self.deferred.mark();
                 let right = self.value(*right);
-                match (left.map(Num::truth), right.map(Num::truth)) {
+                let (left, right) = (left.map(Num::truth), right.map(Num::truth));
+                self.decides(start, middle, left, right, true);
+                match (left, right) {
                     (Some(true), _) | (_, Some(true)) => Some(Num::Int(1)),
                     (Some(false), Some(false)) => Some(Num::Int(0)),
                     _ => None,
@@ -285,7 +442,7 @@ impl<'t, 'a> Compute<'t, 'a> {
                 let below_high = self.deferred.computed(below_high);
                 truth_value(and(above_low.map(Num::truth), below_high.map(Num::truth)))
             }
-            After::In { list } => self.in_list(left, list),
+            After::In { list } => self.in_list(at, left, list),
             After::InSelect { index, .. } => self.in_select(left, *index, start),
             // An empty list does not need its left operand, so the errors of it are removed.
             After::EmptyIn { not } => {
@@ -296,11 +453,36 @@ impl<'t, 'a> Compute<'t, 'a> {
         }
     }
 
-    /// The value of `x IN ( list )` for a list with one element or more: the matrix of
-    /// section 8 of https://www.sqlite.org/lang_expr.html.
-    /// An element that is equal removes the errors of the elements.
+    /// Removes the errors of the operand of an `AND` or an `OR` that the result does not need:
+    /// the other operand has the value `decider` (0 for `AND`, true for `OR`) and no error.
+    /// `start` is the mark before the left operand and `middle` the mark before the right one.
+    /// An error that stays, such as the overflow of `abs`, is an error in SQLite too.
+    fn decides(
+        &mut self,
+        start: usize,
+        middle: usize,
+        left: Option<bool>,
+        right: Option<bool>,
+        decider: bool,
+    ) {
+        if middle == start && left == Some(decider) {
+            self.deferred.forget(middle);
+        } else if self.deferred.mark() == middle && right == Some(decider) {
+            self.deferred.forget(start);
+        }
+    }
+
+    /// The value of `x IN ( list )` for a list with one element or more: the matrix of section
+    /// 8 of https://www.sqlite.org/lang_expr.html. `at` is the place of the `IN`. As in SQLite,
+    /// the elements are computed up to the first equal one, which removes the errors before it.
+    /// Each element is computed for a constant list of three or more (`constant`), and for an
+    /// `IN` that SQLite can read with an index (`Compute::holds`), as SQLite does.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::in_list`.
-    fn in_list(&mut self, x: Option<Num>, list: &[Id]) -> Option<Num> {
+    fn in_list(&mut self, at: Id, x: Option<Num>, list: &[Id]) -> Option<Num> {
+        let tree = self.tree;
+        let full = self.full_lists.contains(&at);
+        // True when each element is computed. It is known at the first equal element.
+        let mut each = None;
         // The mark of `deferred` before the list.
         let before_list = self.deferred.mark();
         let mut found = false;
@@ -315,6 +497,12 @@ impl<'t, 'a> Compute<'t, 'a> {
                     (_, None) => has_null = true,
                     (None, Some(_)) => {}
                 }
+            }
+            if found && each.is_none() {
+                each = Some(full || (list.len() > 2 && constant(tree, list)));
+            }
+            if each == Some(false) {
+                break;
             }
         }
         if found {
@@ -353,6 +541,85 @@ pub(super) fn truth_value(truth: Option<bool>) -> Option<Num> {
 /// `NOT NULL` is NULL, `NOT 0` is 1, and `NOT` of each other value is 0.
 fn not(value: Option<Num>) -> Option<Num> {
     value.map(|value| Num::Int(i64::from(!value.truth())))
+}
+
+/// True when the expression `id` is the integer literal 0 for SQLite's parser: the literal 0,
+/// an `AND` with such an operand, and `IN ()`. It is the `zero` of `Shape` in the module `rules`.
+/// SQLite's parser replaces such an `AND` with the literal 0, so it computes no operand of it.
+/// The chain of left operands is walked in a loop. Sections `Parser::and` and `Shape` of
+/// `docs/sqlite-measurements.md`.
+fn zero(tree: &Tree<'_>, mut id: Id) -> bool {
+    loop {
+        match tree.get(id) {
+            Expr::Start(Start::Integer(0)) => return true,
+            Expr::After {
+                rest: After::EmptyIn { not },
+                ..
+            } => return !not,
+            Expr::After {
+                left,
+                rest: After::And(right),
+            } => {
+                if zero(tree, *right) {
+                    return true;
+                }
+                id = *left;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// True when each element of `list` is constant for SQLite: it has no column, no column of
+/// the query around it, no aggregate function and no subquery. An `IN ()` and an `AND` that is
+/// the literal 0 (`zero`) are literals there, also with a column in them. It walks with a list.
+/// Measurements: `docs/sqlite-measurements.md`, section `Parser::in_list`.
+fn constant(tree: &Tree<'_>, list: &[Id]) -> bool {
+    let mut todo = list.to_vec();
+    while let Some(id) = todo.pop() {
+        match tree.get(id) {
+            Expr::Start(
+                Start::Column { .. }
+                | Start::Outer { .. }
+                | Start::Subquery { .. }
+                | Start::CountStar { .. },
+            )
+            | Expr::After {
+                rest: After::InSelect { .. },
+                ..
+            } => return false,
+            Expr::Start(Start::Call { function, .. }) if function.is_aggregate() => {
+                return false;
+            }
+            Expr::After {
+                rest: After::EmptyIn { .. },
+                ..
+            } => {}
+            Expr::After {
+                left,
+                rest: After::And(right),
+            } => {
+                if zero(tree, id) {
+                    continue;
+                }
+                // No `AND` of the chain of left operands is the literal 0 either, so the
+                // chain goes into the list without a second `zero` for each `AND` of it.
+                todo.push(*right);
+                let mut left = *left;
+                while let Expr::After {
+                    left: next,
+                    rest: After::And(right),
+                } = tree.get(left)
+                {
+                    todo.push(*right);
+                    left = *next;
+                }
+                todo.push(left);
+            }
+            _ => tree.parts(id, &mut todo),
+        }
+    }
+    true
 }
 
 /// The value of `abs ( arg )`, the function of https://www.sqlite.org/lang_corefunc.html#abs:

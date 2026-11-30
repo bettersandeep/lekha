@@ -8,7 +8,7 @@
 use super::index;
 use super::tables::{Source, Table};
 use super::value::Cell;
-use super::{Compute, Num, Parser};
+use super::{Compute, Parser};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -124,7 +124,7 @@ fn kept<'a>(tables: &'a [Table], tokens: Vec<Token<'a>>) -> Result<(usize, Vec<b
     for row in &table.rows {
         compute.row.clear();
         compute.row.extend_from_slice(row);
-        kept.push(!compute.needed(filter)?.is_some_and(Num::truth));
+        kept.push(!compute.holds(filter)?);
     }
     Ok((at, kept))
 }

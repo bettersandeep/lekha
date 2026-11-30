@@ -15,7 +15,7 @@ use super::aggregate::{Aggregates, Chosen, find, find_outside};
 use super::order::{Order, compare_keys, integer};
 use super::tables::{Item, Key, Output, Rows, Slot, key, lookup};
 use super::tree::{Expr, Function, Id, Start, Tree};
-use super::value::{Cell, Num, text_in_expression};
+use super::value::{Cell, text_in_expression};
 use super::{Compute, Error, Parser};
 use crate::lexer::Token;
 
@@ -452,7 +452,7 @@ impl Groups<'_> {
                 return Err(error);
             }
             let keep = match self.grouping.having {
-                Some(having) => compute.needed(having)?.is_some_and(Num::truth),
+                Some(having) => compute.holds(having)?,
                 None => true,
             };
             if keep && presence {

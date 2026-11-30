@@ -198,9 +198,11 @@ fn delete_with_an_error_removes_no_row() {
             "DELETE FROM t WHERE 9223372036854775804 + pk > 0",
             "error: integer overflow",
         ),
+        // Ticket #199: no row has `pk = 9`, so the `AND` is 0 for each row and the result does
+        // not need the overflow. SQLite gives no error, and the engine too.
         (
             "DELETE FROM t WHERE pk = 9 AND 9223372036854775807 + pk < 0",
-            "error: integer overflow",
+            "",
         ),
     ] {
         assert_eq!(run(&mut tables, sql), want, "{sql}");

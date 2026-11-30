@@ -8,7 +8,7 @@
 //! `docs/sqlite-measurements.md` with the measurements of the values of its expression.
 
 use super::tree::{After, Expr, Function, Id, Start, Tree};
-use super::value::{Deferred, Num, apply, compare, equal, overflow};
+use super::value::{Cell, Deferred, Num, apply, compare, equal, overflow};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -17,7 +17,7 @@ pub(super) struct Compute<'t, 'a> {
     tree: &'t Tree<'a>,
     /// The row that the columns have their values from: the rows of the tables of the
     /// `FROM`, one after the other. It is empty when the statement has no `FROM`.
-    pub(super) row: Vec<Option<i64>>,
+    pub(super) row: Vec<Cell>,
     /// The errors of arithmetic that no result needed so far.
     pub(super) deferred: Deferred,
     /// The operators above the left operands that are in work, for each `value` that runs.
@@ -37,7 +37,8 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// The value of the expression `id` for the row, when a result needs it.
     /// A value that the engine does not compute is an error. `Deferred::computed` has the rule.
     pub(super) fn needed(&mut self, id: Id) -> Result<Option<Num>, Error> {
-        self.deferred.forget(0);
+        // Each error of an expression before this one is gone: `first` takes all out.
+        self.deferred.first();
         let value = self.value(id);
         match self.deferred.first() {
             Some(error) => Err(error),
@@ -76,9 +77,15 @@ impl<'t, 'a> Compute<'t, 'a> {
     fn start(&mut self, start: &Start<'_>) -> Option<Num> {
         match start {
             Start::Integer(integer) => Some(Num::Int(*integer)),
+            Start::Real(real) => Some(Num::Real(*real)),
             Start::Null => None,
             Start::Column { index, .. } => match self.row.get(*index) {
-                Some(value) => value.map(Num::Int),
+                Some(Cell::Null) => None,
+                Some(Cell::Int(integer)) => Some(Num::Int(*integer)),
+                Some(Cell::Real(real)) => Some(Num::Real(*real)),
+                // A text value in an expression. SQLite gives a value. No `IN` removes
+                // this error.
+                Some(Cell::Text(_)) => self.deferred.text(),
                 None => {
                     let error = Error(format!("the row has no column {index}"));
                     self.deferred.computed(Err(error))

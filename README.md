@@ -57,10 +57,10 @@ let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1)
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Statements | `CREATE TABLE` with `INTEGER` columns, `INSERT ... VALUES`, `SELECT`, and a script of statements with `;` between them | `UPDATE`, `DELETE`, `DROP`, storage on disk |
+| Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns and an `INTEGER PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT` with a column list, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, and a script of statements with `;` between them | `UPDATE`, views, triggers, storage on disk |
 | `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT` | `JOIN ... ON`, `GROUP BY`, `ORDER BY`, `LIMIT`, subqueries, aggregates over the rows of a table |
-| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list, `CASE`, `CAST`, `COALESCE`, `NULLIF` | Text, `LIKE`, bit operators, real literals such as `1.5` |
-| Values | Integers, real numbers, NULL | Text and blobs |
+| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list, `CASE`, `CAST`, `COALESCE`, `NULLIF`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
+| Values | Integers, real numbers, NULL, and text that a table stores and a `SELECT` gives back | Text as an operand, and blobs |
 
 Each thing that is not built gives an error.
 The [Reference](#reference) has the exact rules.
@@ -207,12 +207,12 @@ Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.
 Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 Score: 7579 of 10012 records pass in `random/aggregates/slt_good_0.test`.
 Score: 12 of 10012 records pass in `random/groupby/slt_good_0.test`.
-Score: 0 of 1032 records pass in `index/random/1000/slt_good_4.test`.
-Score: 0 of 4261 records pass in `index/commute/10/slt_good_10.test`.
-Score: 15 of 1031 records pass in `select2.test`.
-Score: 0 of 10907 records pass in `index/delete/1/slt_good_0.test`.
-Score: 0 of 10052 records pass in `index/orderby_nosort/10/slt_good_14.test`.
-Score: 0 of 10622 records pass in `index/view/10000/slt_good_0.test`.
+Score: 1032 of 1032 records pass in `index/random/1000/slt_good_4.test`.
+Score: 4161 of 4261 records pass in `index/commute/10/slt_good_10.test`.
+Score: 344 of 1031 records pass in `select2.test`.
+Score: 10907 of 10907 records pass in `index/delete/1/slt_good_0.test`.
+Score: 32 of 10052 records pass in `index/orderby_nosort/10/slt_good_14.test`.
+Score: 10112 of 10622 records pass in `index/view/10000/slt_good_0.test`.
 
 #### Test data
 
@@ -230,10 +230,11 @@ The sha256 of the file is `892136396d7de8e769775cacfef3c93a57f0bc961f0d7433ff5f1
 10,000 of its records fail today, each one because the engine has no `GROUP BY`.
 The sha256 of the file is `e7ee14a796828b90c09aa79d8b258950b38af6936679d69a29fbd8ea8d9dd876`.
 `tests/slt/index/random/1000/slt_good_4.test` is the file `test/index/random/1000/slt_good_4.test` from the same repository at the same commit.
-Its tables have a primary key, and columns for real numbers and for text. The engine cannot make these tables today, so no record of the file passes.
+Its tables have a primary key, and columns for real numbers and for text. It fills one table with 1,000 rows and copies them to four tables with indexes.
 The sha256 of the file is `33edf5431dfb42df5f8133e89a795592f3bbe6f5ca0c6c09b8fa1bce61b26c3d`.
 `tests/slt/index/commute/10/slt_good_10.test` is the file `test/index/commute/10/slt_good_10.test` from the same repository at the same commit.
 Its tables have a primary key and columns for real numbers and for text, and it makes indexes.
+100 of its records fail today, each one because the engine has no `IN` with a subquery.
 The sha256 of the file is `f910651a0a3c9a914a9c48875b78d1a61116efa85db6b13a6158906cdf9a20f5`.
 `tests/slt/select2.test` is the file `test/select2.test` from the same repository at the same commit.
 It fills one table with `INSERT` statements that have a column list, and its queries have `abs`, `CASE` and subqueries.
@@ -252,32 +253,86 @@ The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
 ### Statements
 
-The engine runs three statements: `CREATE TABLE`, `INSERT` and `SELECT`.
+The engine runs eight statements: `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX` and `SELECT`.
 It runs one statement, or a script of statements with a `;` between them.
+Each other statement is an error, for example `UPDATE`, `DROP VIEW` and `DROP TRIGGER`.
 
 #### Tables
 
-The tables live in the `Database` value, in memory.
+The tables and their indexes live in the `Database` value, in memory.
 A new `Database` has no tables, and nothing is written to a file.
-`Database::execute` gives an empty list of rows for `CREATE TABLE` and for `INSERT`.
-The rules of this part are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections of the items of `src/select/tables.rs`.
+`Database::execute` gives an empty list of rows for each statement that is not a `SELECT`.
+The rules of this part are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections of the items of `src/select/tables.rs`, `src/select/index.rs` and `src/select/remove.rs`.
 
 #### CREATE TABLE
 
-`CREATE TABLE <name> ( <column> INTEGER {, <column> INTEGER} )` makes a table with no rows.
-Each other form is an error: another type or no type, a constraint, `IF NOT EXISTS`, `TEMP`, `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`.
-A table name that exists, the same column name two times, and a table name that starts with `sqlite_` are errors, as in SQLite.
+`CREATE TABLE <name> ( <column> <type> {, <column> <type>} )` makes a table with no rows.
+A `<type>` is `INTEGER`, `FLOAT`, `TEXT` or `VARCHAR(<n>)`, where `<n>` is an integer literal. `VARCHAR(<n>)` is `TEXT`: the `<n>` has no effect, as in SQLite.
+One column at most is `<column> INTEGER PRIMARY KEY`.
+Each other form is an error: another type name such as `INT`, `REAL` and `BLOB`, no type, `VARCHAR` with no `(<n>)`, `UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY` after a type that is not `INTEGER`, `PRIMARY KEY` on two columns, `PRIMARY KEY (<columns>)` as a table constraint, `AUTOINCREMENT`, `IF NOT EXISTS`, `TEMP`, `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`.
+A table name that exists, a table name that an index has, the same column name two times, and a table name that starts with `sqlite_` are errors, as in SQLite.
 A name that is a SQLite keyword is an error for a table and for a column. SQLite accepts some keywords as a name, for example `key`.
 
 #### INSERT
 
-`INSERT INTO <name> VALUES ( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}` adds one row for each list.
+`INSERT INTO <name> VALUES ( <value> {, <value>} ) {, ( <value> {, <value>} )}` adds one row for each list.
 The number of values of each list must be the number of columns of the table.
-A value is an integer or NULL.
-A value that is a real number is an error. SQLite stores it.
+A `<value>` is an expression, or a string literal such as `'abc'`.
 An expression in `VALUES` cannot name a column, and an aggregate function is an error there, as in SQLite.
-A column list after the table name, `DEFAULT VALUES`, `INSERT ... SELECT`, `INSERT OR REPLACE`, `REPLACE INTO`, a schema name and `RETURNING` are errors.
+
+`INSERT INTO <name> SELECT ...` adds one row for each row of the result of the `SELECT`, which is each `SELECT` that the engine runs.
+The `SELECT` must give one value for each column of the table, also when it gives no row.
+The engine reads the rows of the `SELECT` before the table gets a row, so `INSERT INTO t SELECT * FROM t` adds each row of the table one time, as in SQLite.
+
+`INSERT INTO <name> ( <column> {, <column>} )` with `VALUES` or with a `SELECT` puts each value in the column with its name, and a column that the list does not name gets NULL.
+A name that is no column of the table and a wrong number of values are errors, as in SQLite.
+A column two times in the list is no error: the column gets the first of its values, as in SQLite.
+A list that does not name the `INTEGER PRIMARY KEY` column is an error. SQLite gives a new number to that column.
+
+What a column stores is what SQLite stores:
+- A column of the type `INTEGER` stores an integer. It stores a real number with no fraction as an integer, and each other real number as a real number.
+- A column of the type `FLOAT` stores a real number. It stores an integer as the nearest real number.
+- A column of the type `TEXT` or `VARCHAR(<n>)` stores a text, also one that is longer than `<n>`.
+- Each column that is not the primary key stores NULL.
+
+A text in a column of the type `INTEGER` or `FLOAT`, and a number in a column of the type `TEXT` or `VARCHAR(<n>)`, are errors. SQLite stores them.
+In the `INTEGER PRIMARY KEY` column, a value that another row of the table has is the error `UNIQUE constraint failed: <table>.<column>`, as in SQLite.
+A NULL, a real number and a text in that column are errors. SQLite gives a new number for NULL, and stores a real number with no fraction.
+
+`DEFAULT VALUES`, `INSERT OR REPLACE`, `REPLACE INTO`, a schema name and `RETURNING` are errors.
 When one row of a statement is an error, the statement adds no row.
+
+#### CREATE INDEX
+
+`CREATE INDEX <index> ON <table> ( <column> [ASC | DESC] {, <column> [ASC | DESC]} )` gives no rows.
+The engine keeps the name, the table and the columns of the index. It does not use an index to find rows, so an index changes the result of no `SELECT`.
+A table that does not exist, a column that does not exist, an index name that an index has and an index name that a table has are errors, with the text of SQLite.
+
+`CREATE UNIQUE INDEX` has the same form.
+It is an error when two rows of the table are equal in each column of the index.
+After it, an `INSERT` of a row that is equal to a row of the table in each column of the index is the error `UNIQUE constraint failed: <table>.<column>, <table>.<column>`, and the statement adds no row.
+A row with a NULL in a column of the index is equal to no row. The integer 1 and the real number 1.0 are equal. A text is equal to a text with the same bytes. All three are as in SQLite.
+A row that breaks the primary key and a unique index gives the error of the primary key, and a row that breaks two unique indexes gives the error of the newer one, as in SQLite.
+
+Each other form is an error: `IF NOT EXISTS`, an expression as an index column, `COLLATE`, a `WHERE` after the columns, and a schema name.
+
+#### DROP TABLE and DROP INDEX
+
+`DROP TABLE <name>` removes the table, its rows and each index of the table.
+After it, a `CREATE TABLE` with the same name works, and so does a `CREATE INDEX` with the name of an index of the old table.
+`DROP INDEX <name>` removes one index, and the unique check of that index is gone.
+A name that is no table gives `no such table: <name>`, and a name that is no index gives `no such index: <name>`, as in SQLite.
+With `IF EXISTS` after `TABLE` or `INDEX`, such a name is no error.
+`DROP VIEW`, `DROP TRIGGER` and a schema name are errors.
+
+#### DELETE
+
+`DELETE FROM <table>` removes each row of the table.
+`DELETE FROM <table> WHERE <expr>` removes each row for which the expression is true: not 0 and not NULL.
+The expression follows the rules of the `WHERE` of a `SELECT` on that one table: a name is a column of the table, and an aggregate function and a text value are errors.
+When the `WHERE` is an error for one row, the statement removes no row.
+After a `DELETE`, a new row can have the primary key value and the unique index values of a row that is gone.
+An alias for the table, `INDEXED BY`, `ORDER BY`, `LIMIT`, `RETURNING` and a schema name are errors.
 
 #### SELECT with FROM
 
@@ -315,6 +370,16 @@ The engine computes the items of a row only when the `WHERE` keeps the row.
 
 `DISTINCT` removes a row when an earlier row has the same values.
 For this, NULL is the same value as NULL, and an integer and a real number with the same value are the same value, as in SQLite.
+A row of a `DISTINCT` with a text value is the error `text in an expression is not supported`. SQLite compares the texts.
+
+#### Text values
+
+A column of a table can hold a text.
+A `SELECT` gives the text when the item is only that column, `x` or `t.x`, or a `*`.
+In each other place a text value is the error `text in an expression is not supported`: in an operator, in a function, in a `CASE`, in the `WHERE`, and in a row of a `DISTINCT`. SQLite gives a value there.
+A string literal is allowed in one place: as a whole value of the `VALUES` of an `INSERT`. In each other place it is the same error, so `SELECT 'a'` is an error.
+A string literal starts with `'` and ends at the next `'`, and `''` inside it is one `'`. A string with no end is an error, and so is a name in double quotes.
+An `IN` does not remove this error, as it removes an error of arithmetic: for a column `x` with a text value, `1 IN (1, x)` and `x IN ()` are errors. SQLite gives 1 and 0.
 
 #### Aggregate functions with FROM
 
@@ -324,6 +389,8 @@ SQLite gives a value in the items. The engine does not compute an aggregate over
 #### Size and speed
 
 The engine has no limit on the number of tables, of columns of a table or of rows.
+The check of a primary key value and of a unique index for a new row is one lookup. It does not read the rows of the table.
+A `DELETE` reads each row of its table one time.
 The engine reads the tokens of each expression one time and computes its value from a tree for each row combination, so a `SELECT` on large tables is slow.
 
 #### A table that does not exist
@@ -341,7 +408,8 @@ The script stops at the first statement that is an error, and the statements bef
 The error text then starts with the number of that statement, from 1: `statement 3: no such column: b`.
 A script with one statement gives the error text of `execute`, with no such start.
 A byte number in an error text is the place in the whole script.
-The engine has no string literal and no comment, so each `;` of the text is between two statements.
+The engine has no comment, and each `;` of the text is between two statements, also a `;` inside a string literal.
+So a script with a `;` inside a string literal is an error: `INSERT INTO t VALUES('a;b')` gives `the string literal at byte 21 has no end`. SQLite stores the text `a;b`, and so does `Database::execute` for the same statement.
 
 ### The two limits
 
@@ -353,7 +421,8 @@ A `SELECT` with `FROM` reads one row combination for each combination of one row
 The database counts them from the time when it is new: the count adds up over the statements of each `execute_script` call and over each `execute` call, and nothing sets it back.
 A `SELECT` that takes the count above the limit is an error that names the limit, before it reads the first row: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`.
 That `SELECT` adds nothing to the count.
-A `SELECT` without `FROM`, a `CREATE TABLE` and an `INSERT` read no row combination.
+The `SELECT` of an `INSERT ... SELECT` counts as each other `SELECT` does, for this limit and for the limit on the rows of a result.
+A `SELECT` without `FROM`, an `INSERT ... VALUES`, a `DELETE` and each `CREATE` and `DROP` read no row combination.
 A `SELECT` with a table that has no row reads none too, so it is never this error.
 A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
 
@@ -443,7 +512,7 @@ An item is an expression with an optional alias.
 
 #### Operators and precedence
 
-An expression can use integer literals, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` with a list, `NOT IN` with a list, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
+An expression can use integer literals, real literals of the form `<digits>.<digits>`, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` with a list, `NOT IN` with a list, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
 The precedence of the operators is the table in section 2 of https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
 
 #### Comparisons and logic
@@ -501,9 +570,11 @@ The engine computes each argument of a function, so an error in an argument is a
 
 #### Values and real numbers
 
-A value is an integer, a real number or NULL.
-A real number comes from `CAST(<expr> AS REAL)`, from `AVG` and from arithmetic with a real operand.
-A real literal such as `1.5` is an error.
+A value of an expression is an integer, a real number or NULL. The section "Text values" has the rules for a text.
+A real number comes from a real literal, from a column of a table, from `CAST(<expr> AS REAL)`, from `AVG` and from arithmetic with a real operand.
+A real literal has the form `<digits>.<digits>`, such as `1.5`, and it gives the real number that SQLite gives: `SELECT 1.5 + 2` gives 3.5.
+The forms `1.`, `.5`, `1e5` and `1.5e3` are errors. SQLite accepts them.
+A real literal with more than 15 digits is an error: for some long literals SQLite gives another number than the nearest one, and the engine does not copy that. The count has the digits before the point with no zero in front, and each digit after the point.
 `+`, `-`, `*` and `/` give a real number when one operand is real, and unary `-` keeps a real number real.
 `%` casts both operands to INTEGER, and with a real operand its result is a real number.
 A real number divided by zero gives NULL, and so does `%` when the right operand is 0 after the cast.
@@ -545,7 +616,7 @@ Three limits are from https://www.sqlite.org/limits.html.
 A `SELECT` has 2000 result columns at most.
 A function call has 1000 arguments at most, the default since SQLite 3.48.0.
 The expression tree has a height of 1000 at most.
-An integer literal, `NULL` and `COUNT(*)` have height 1, parentheses add nothing, and each operator, `CAST`, `CASE` and function call has the height of its highest part plus 1.
+An integer literal, a real literal, `NULL` and `COUNT(*)` have height 1, parentheses add nothing, and each operator, `CAST`, `CASE` and function call has the height of its highest part plus 1.
 So a sum of 1000 terms works and a sum of 1001 terms is an error.
 `BETWEEN` and `IN` differ, as measured on SQLite 3.46.1: `x BETWEEN y AND z` has the height of `x` plus 1, `IN` with one element that has no aggregate function counts that element with one level more, each `NOT` form is one level more, and `IN ()` and `NOT IN ()` have height 1.
 An `AND` with the integer literal 0 as an operand has height 1, because SQLite's parser replaces it with the literal 0.

@@ -42,6 +42,8 @@ pub(super) enum Expr<'a> {
 /// An expression that does not start with an operand.
 pub(super) enum Start<'a> {
     Integer(i64),
+    /// A real literal.
+    Real(f64),
     Null,
     /// A column of a table of the `FROM`: its index in the row of all tables.
     /// `with_table` is true for `<table> . <column>`.

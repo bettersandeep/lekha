@@ -732,13 +732,13 @@ mod tests {
                 r#""1.0e+15","1.00000000000003e+15","0.0001"]]}"#
             )
         );
-        // A real divided by zero is NULL in SQLite, and a real literal is not built.
+        // A real divided by zero is NULL in SQLite, and the real literal `1.` is not built.
         assert_eq!(
             query_json("SELECT CAST(1 AS REAL) / 0"),
             r#"{"ok":true,"rows":[[null]]}"#
         );
         assert_eq!(
-            query_json("SELECT 1.5"),
+            query_json("SELECT 1."),
             r#"{"ok":false,"error":"unsupported character at byte 8"}"#
         );
         // The engine returns no value that is not finite. The server has no text for one.

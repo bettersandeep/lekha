@@ -148,12 +148,12 @@ impl Database {
         Self::default()
     }
 
-    /// Runs one SQL statement and returns its result rows.
-    /// Returns an error for each statement that it does not support.
-    /// The supported statements are `CREATE TABLE`, `INSERT` and `SELECT`.
-    /// `CREATE TABLE` and `INSERT` give an empty list of rows.
-    /// A `;` is an error. `execute_script` runs more than one statement.
-    /// `README.md` lists the supported forms and expressions.
+    /// Runs one SQL statement and returns its result rows. A `SELECT` gives rows, and each
+    /// other statement gives an empty list. The supported statements are `CREATE TABLE`,
+    /// `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX`
+    /// and `SELECT`. Each other statement is an error.
+    /// A `;` outside a string literal is an error. `execute_script` runs more than one
+    /// statement. `README.md` lists the supported forms and expressions.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
         select::execute_one(&mut self.tables, &mut self.limits, sql)
     }
@@ -351,6 +351,30 @@ mod tests {
         assert_eq!(
             script(&mut db, "SELECT 1 FROM u;"),
             "error: no such table: u"
+        );
+    }
+
+    // A `;` inside a string literal ends a statement too, so the statement before it ends
+    // inside the literal. SQLite 3.46.1 stores the text `a;b` for the first statement.
+    #[test]
+    fn semicolon_inside_a_string_literal_ends_a_statement() {
+        let mut db = Database::new();
+        assert_eq!(script(&mut db, "CREATE TABLE q(a TEXT)"), "[]");
+        assert_eq!(
+            script(&mut db, "INSERT INTO q VALUES('a;b'); SELECT a FROM q"),
+            "error: statement 1: the string literal at byte 21 has no end"
+        );
+        assert_eq!(
+            script(&mut db, "INSERT INTO q VALUES('a;b')"),
+            "error: statement 1: the string literal at byte 21 has no end"
+        );
+        assert_eq!(script(&mut db, "SELECT a FROM q"), "[]");
+        // `execute` takes the same text as one statement, and a text with no `;` works
+        // in a script.
+        assert!(db.execute("INSERT INTO q VALUES('a;b')").is_ok());
+        assert_eq!(
+            script(&mut db, "INSERT INTO q VALUES('it''s'); SELECT a FROM q"),
+            "[[Text(\"a;b\")], [Text(\"it's\")]]"
         );
     }
 

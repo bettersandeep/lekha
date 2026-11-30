@@ -102,7 +102,7 @@ fn other_forms_of_create_table_are_errors() {
         "CREATE TABLE w3(a INTEGER) STRICT",
         "CREATE TABLE w4(a INT)",
         "CREATE TABLE w5(a)",
-        "CREATE TABLE w6(a INTEGER PRIMARY KEY)",
+        "CREATE TABLE w6(a INTEGER PRIMARY KEY AUTOINCREMENT)",
         "CREATE TABLE w7(a INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS w8(a INTEGER)",
         "CREATE TEMP TABLE w9(a INTEGER)",
@@ -190,17 +190,17 @@ fn insert_with_an_error_adds_no_row() {
         "INSERT INTO t VALUES(7,8),(1, SUM(2) + 1)",
         "INSERT INTO t VALUES(7,8),(1, AVG(2))",
         // SQLite adds a row for each one from here.
-        // A real value, and an integer overflow that is a real number there. SQLite
-        // 3.46.1 stores `CAST(1 AS REAL)` as the integer 1 and `CAST(7 AS REAL) / 2` as
-        // the real number 3.5 in a column of the type INTEGER.
-        "INSERT INTO t VALUES(CAST(1 AS REAL), 2)",
-        "INSERT INTO t VALUES(7,8),(1, CAST(7 AS REAL) / 2)",
+        // A text value in a column of the type INTEGER, and an integer overflow that is a
+        // real number there. SQLite 3.46.1 stores `'a'` as a text in such a column.
+        "INSERT INTO t VALUES('a', 2)",
+        "INSERT INTO t VALUES(7,8),(1, 'b')",
         "INSERT INTO t VALUES(7,8),(9223372036854775807 + 1, 2)",
-        // The other forms of INSERT.
-        "INSERT INTO t(a, b) VALUES(1, 2)",
+        // The other forms of INSERT. SQLite gives an error too for the three with a
+        // column that the table does not have, or with a wrong number of values.
+        "INSERT INTO t(a, nosuch) VALUES(1, 2)",
         "INSERT INTO t DEFAULT VALUES",
-        "INSERT INTO t SELECT 1, 2",
-        "INSERT INTO t SELECT * FROM u",
+        "INSERT INTO t SELECT 1",
+        "INSERT INTO t SELECT * FROM v",
         "INSERT OR REPLACE INTO t VALUES(1, 2)",
         "INSERT OR IGNORE INTO t VALUES(1, 2)",
         "REPLACE INTO t VALUES(1, 2)",
@@ -217,8 +217,8 @@ fn insert_with_an_error_adds_no_row() {
         "error: the aggregate function Count is not supported in a statement with a table"
     );
     assert_eq!(
-        run(&mut tables, "INSERT INTO t VALUES(CAST(1 AS REAL), 2)"),
-        "error: a real value in an INSERT is not supported"
+        run(&mut tables, "INSERT INTO t VALUES('a', 2)"),
+        "error: text in a column of the type INTEGER or FLOAT is not supported"
     );
 }
 
@@ -892,7 +892,7 @@ fn statement_with_two_errors_gives_the_same_one() {
     let aggregate =
         "error: the aggregate function MAX is not supported in a statement with a table";
     let no_column = "error: no such column: nosuch";
-    let real = "error: a real value in an INSERT is not supported";
+    let text = "error: text in a column of the type INTEGER or FLOAT is not supported";
     let mut tables = tables();
     for (sql, want) in [
         (
@@ -940,7 +940,8 @@ fn statement_with_two_errors_gives_the_same_one() {
         ("SELECT MAX(+) FROM t".to_string(), aggregate),
         ("SELECT MAX(nosuch) FROM t".to_string(), aggregate),
         ("SELECT nosuch + MAX(a) FROM t".to_string(), no_column),
-        // In an INSERT, a real value is an error before each error that is after it.
+        // In an INSERT, an error of the syntax or of the names is before an error of
+        // arithmetic, and that is before a text value in a column of the type INTEGER.
         (
             format!("INSERT INTO t VALUES({overflow}, 1 2)"),
             "error: unsupported syntax at Integer(2)",
@@ -954,22 +955,20 @@ fn statement_with_two_errors_gives_the_same_one() {
             "error: table t has 2 columns but 1 values were supplied",
         ),
         (
-            format!("INSERT INTO t VALUES({overflow}, CAST(1 AS REAL))"),
-            real,
+            format!("INSERT INTO t VALUES({overflow}, 'a')"),
+            "error: integer overflow",
         ),
         (
             format!("INSERT INTO t VALUES({overflow}, 2)"),
             "error: integer overflow",
         ),
-        ("INSERT INTO t VALUES(CAST(1 AS REAL), +)".to_string(), real),
+        ("INSERT INTO t VALUES('a', 1)".to_string(), text),
         (
-            "INSERT INTO t VALUES(CAST(1 AS REAL), MAX(1))".to_string(),
-            real,
+            "INSERT INTO t VALUES('a', +)".to_string(),
+            "error: unsupported syntax at RightParen",
         ),
-        (
-            "INSERT INTO t VALUES(MAX(1), CAST(1 AS REAL))".to_string(),
-            aggregate,
-        ),
+        ("INSERT INTO t VALUES('a', MAX(1))".to_string(), aggregate),
+        ("INSERT INTO t VALUES(MAX(1), 'a')".to_string(), aggregate),
         (
             "INSERT INTO t VALUES(1, 2, 3), (+)".to_string(),
             "error: table t has 2 columns but 3 values were supplied",
@@ -1005,7 +1004,7 @@ fn parser_reads_the_values_of_an_insert_and_computes_none() {
         (vec![2, 2], String::new())
     );
     // The parser reads past a real value to the error of the syntax, and it gives that
-    // error. `insert` then gives the error of the real value, which is before it.
+    // error. `insert` gives it too: a real value is no error since ticket #114.
     assert_eq!(
         parsed("(CAST(1 AS REAL), 1 2)"),
         (vec![2], "unsupported syntax at Integer(2)".to_string())
@@ -1025,13 +1024,21 @@ fn parser_reads_the_values_of_an_insert_and_computes_none() {
     );
     assert_eq!(parsed("(1, 2) junk").0, vec![2]);
     let mut tables = tables();
-    let real = "error: a real value in an INSERT is not supported";
-    for sql in [
-        "INSERT INTO t VALUES(CAST(1 AS REAL), 1 2)",
-        "INSERT INTO t VALUES(1, 2), (CAST(1 AS REAL)), (3, 4)",
-        "INSERT INTO t VALUES(1, 2), (CAST(1 AS REAL), 3) junk",
+    for (sql, want) in [
+        (
+            "INSERT INTO t VALUES(CAST(1 AS REAL), 1 2)",
+            "error: unsupported syntax at Integer(2)",
+        ),
+        (
+            "INSERT INTO t VALUES(1, 2), (CAST(1 AS REAL)), (3, 4)",
+            "error: table t has 2 columns but 1 values were supplied",
+        ),
+        (
+            "INSERT INTO t VALUES(1, 2), (CAST(1 AS REAL), 3) junk",
+            "error: unsupported syntax at Word(\"junk\")",
+        ),
     ] {
-        assert_eq!(run(&mut tables, sql), real, "{sql}");
+        assert_eq!(run(&mut tables, sql), want, "{sql}");
     }
     // A real value after the error of the parser is not computed.
     assert_eq!(

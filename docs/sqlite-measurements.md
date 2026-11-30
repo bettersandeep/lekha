@@ -412,9 +412,11 @@ row 3, and the text `;` gives no rows and no error, so the error for a text with
 statement differs from SQLite. The interface of that measurement runs one statement
 for each call, so it does not show what SQLite does with `SELECT 1;; SELECT 2`.
 
-The text is cut at each `;`. This engine has no string literal and no comment, and a
-statement with one of them is an error. So a script with a `;` inside one of them is
-an error too, with another text.
+The text is cut at each `;`, also at a `;` inside a string literal. The statement then
+ends inside the literal, so such a script is an error: "the string literal at byte <n>
+has no end". Measured on SQLite 3.46.1: `INSERT INTO q VALUES('a;b')` stores the text
+`a;b` (section `string_text`). This engine has no comment, and a statement with one is an
+error. So a script with a `;` inside a comment is an error too.
 
 - One `;` after the last statement is allowed. A text with no statement is an error.
 - An empty statement between two `;` is an error.
@@ -474,13 +476,43 @@ In `src/select/value.rs`.
 
 A value that is not NULL: an integer or a real number.
 
-A real number comes only from `CAST ( ... AS REAL )`, from `AVG` and from arithmetic with a
-real operand. There is no real literal, and integer overflow is an error and not a real
-number (the decision of ticket #2).
+A real number comes from a real literal (section `real_literal`), from a column of a table
+(section `store`), from `CAST ( ... AS REAL )`, from `AVG` and from arithmetic with a real
+operand. Integer overflow is an error and not a real number (the decision of ticket #2).
 Each real number is finite: `finite` is the one place that makes a real result of
 arithmetic, and it gives an error for an infinity and for a NaN.
 SQLite 3.46.1 keeps an infinity: the product of 17 times
 `CAST ( 9223372036854775807 AS REAL )` has the type `real` there.
+
+## Cell
+
+In `src/select/value.rs`. The section is also the one of `text_in_expression`.
+
+One value of a row of a table, and one value of a result row: NULL, an integer, a real
+number or a text.
+
+An expression computes with `Num`, which has no text. So a text value is a result only as
+a whole item of a `SELECT` (section `select_from`), and a string literal is a value only as
+a whole value of the `VALUES` of an `INSERT` (section `insert`). In each other place the
+engine gives the error "text in an expression is not supported". SQLite gives a value.
+Measured on SQLite 3.46.1:
+- `SELECT 'a' || 'b'` gives `ab`, and `SELECT 'a'` gives `a`.
+- On the table `s` of the section `store`, for the row with `i = 1` and the text `a` in `t`:
+  `SELECT t + 1, t = 'a', t IS NULL, COALESCE(t, 1), CASE WHEN t THEN 1 ELSE 2 END FROM s
+  WHERE i = 1` gives `1, 1, 0, a, 2`. Each of the five items is the error here.
+- `SELECT i FROM s WHERE t` gives the rows for which the text is a number that is not 0.
+  It is the error here when a row has a text in `t`.
+- On a table `e(a INTEGER, t TEXT)` with the rows `(1, 'x')` and `(2, NULL)`:
+  `SELECT a IN (1, t), a IN (), t IN (), NULL IN (t) FROM e` gives `1, 0, 0, NULL` for the
+  first row, and `SELECT a IN (t, 1), t NOT IN () FROM e` gives `1, 1`.
+  Each of the six is the error here for that row, and so is `2 IN (1, t)`.
+  `Compute::in_list` removes an error of arithmetic when an element is equal, and an empty
+  list removes one of its left operand (section `Parser::in_list`). They do not remove the
+  error of a text: `Deferred::text` keeps it, so a text value is an error in each operator.
+- `SELECT (t), + t, t AS z FROM e` gives the text `x` three times for the first row. The
+  engine gives the text for `(t)` and `t AS z`, and the error for `+ t`.
+- `SELECT t + 1, t IS NULL FROM s WHERE i IS NULL` gives `NULL, 1` there and here: a NULL
+  in a column of the type TEXT is no text value.
 
 ## Num::truth
 
@@ -588,7 +620,8 @@ Each behaviour that a section of an item of `src/select/tables.rs` gives as "mea
 tables: `t(a, b)` with the rows `(1, 2)` and `(3, NULL)`, `u(a, c)` with the rows `(1, 10)`
 and `(5, 50)`, and `v(d)` with the row `(8)`.
 
-The sections of that file are `resolve`, `star`, `Key`, `Parser::column`, `Parser::table_list`, `Parser::items`, `find`, `create`, `insert` and `select_from`.
+The sections of that file are `resolve`, `star`, `Key`, `Parser::column`, `Parser::table_list`, `Parser::items`, `find`, `create`, `insert`, `store`, `add_rows` and `select_from`.
+The sections `drop`, `delete` and `kept` are for `src/select/remove.rs`, and the sections `mod index`, `Index`, `NewKeys::check` and `create_index` are for `src/select/index.rs`. Each of them names its own tables.
 
 ## resolve
 
@@ -674,6 +707,13 @@ and `(2, 5)`:
 
 So a real number that is exactly an integer has the key of that integer.
 
+A text has a key of its own since ticket #114. Only a unique index makes it (section
+`Index`). A `DISTINCT` gives the error of the section `Cell` for a row with a text value,
+before it makes a key. Measured on the table `s` of the section `store`:
+`SELECT DISTINCT t FROM s` gives one row for each text and one row for NULL there, and the
+error here. `SELECT DISTINCT t FROM s WHERE i IS NULL` gives NULL there and here,
+and `SELECT DISTINCT f - i FROM s` gives `0.0, NULL` there and here.
+
 ## Parser::column
 
 In `src/select/tables.rs`. The section `mod tables` has the tables of the measurements.
@@ -729,15 +769,128 @@ In `src/select/tables.rs`. The section `mod tables` has the tables of the measur
 The table with this name. Table names are case-insensitive: measured,
 `CREATE TABLE T(z INTEGER)` after `CREATE TABLE t(a INTEGER)` gives "table T already exists".
 
+## drop
+
+In `src/select/remove.rs` (ticket #114, part "DROP and DELETE").
+
+Runs `DROP TABLE [IF EXISTS] <name>` and `DROP INDEX [IF EXISTS] <name>`.
+
+The syntax is from https://www.sqlite.org/lang_droptable.html and
+https://www.sqlite.org/lang_dropindex.html.
+Measured on SQLite 3.46.1, on a table `t(pk INTEGER PRIMARY KEY, a INTEGER, c TEXT)` with
+the index `it` on `a`, the unique index `ut` on `a`, and the rows `(1, 10, 'x')`,
+`(2, 20, 'y')` and `(3, NULL, 'z')`:
+- `DROP TABLE nosuch` gives "no such table: nosuch", and `DROP TABLE IF EXISTS nosuch` gives
+  no error.
+- `DROP INDEX nosuch` gives "no such index: nosuch", and `DROP INDEX IF EXISTS nosuch` gives
+  no error.
+- The name of an index is no table, and the name of a table is no index: `DROP TABLE it`
+  gives "no such table: it", `DROP INDEX t` gives "no such index: t", and `DROP TABLE IF
+  EXISTS iw` and `DROP INDEX IF EXISTS w` for an index `iw` and a table `w` give no error and
+  remove nothing.
+- `INSERT INTO t VALUES(4, 10, 'w')` gives "UNIQUE constraint failed: t.a". After
+  `DROP INDEX ut` the same statement adds the row, so the unique check is gone.
+- The names are case-insensitive: `DROP index if exists IT` removes the index `it`, and
+  `DROP TABLE T` removes the table `t`. `DROP INDEX UT` after `DROP INDEX ut` gives
+  "no such index: UT".
+- After `DROP TABLE t`, `SELECT * FROM t` gives "no such table: t", `DROP INDEX ut` gives
+  "no such index: ut", and `CREATE TABLE t(z INTEGER)`, `CREATE INDEX it ON t(z)` and
+  `CREATE UNIQUE INDEX ut ON t(z)` work. So the table goes with its rows and its indexes.
+- `DROP TABLE IF EXISTS d` two times for a table `d`, and `DROP INDEX IF EXISTS ie` two
+  times for an index `ie`, give no error.
+- `DROP TABLE`, `DROP TABLE a b`, `DROP TABLE IF EXISTS`, `DROP INDEX IF nosuch`,
+  `DROP TABLE IF NOT EXISTS t`, `DROP`, `DROP TABLE w junk`, `DROP TABLE w, w`,
+  `DROP INDEX ie junk` and `DROP INDEX ie, ie` are syntax errors.
+
+SQLite gives a result and the engine an error for these:
+- `DROP TABLE main.t` removes the table, and `DROP INDEX main.iw` removes the index. For a
+  table that is not there, `DROP TABLE main.t` gives "no such table: main.t".
+- `DROP VIEW v` gives "no such view: v" and `DROP TRIGGER g` gives "no such trigger: g".
+  The engine has no view and no trigger, and each `DROP VIEW` and `DROP TRIGGER` is an
+  error here, also with `IF EXISTS`. The test file `index/view/10000/slt_good_0.test`
+  expects no error for `DROP VIEW IF EXISTS view_1_tab0_1`.
+- `DROP TABLE sqlite_master` gives "table sqlite_master may not be dropped". Here it is
+  "no such table: sqlite_master".
+- `UPDATE t SET a = 1` for a table that is not there gives "no such table: t". Each
+  `UPDATE` is an error here.
+
+## delete
+
+In `src/select/remove.rs` (ticket #114, part "DROP and DELETE").
+
+Runs `DELETE FROM <table> [WHERE <expr>]`.
+
+The syntax is from https://www.sqlite.org/lang_delete.html. With no `WHERE`, each row
+goes. With a `WHERE`, a row goes when the expression is true: not 0 and not NULL.
+Measured on SQLite 3.46.1, on a table `t(pk INTEGER PRIMARY KEY, a INTEGER, c TEXT)` with
+the unique index `ut` on `a` and the rows `(1, 10, 'x')`, `(2, 20, 'y')`, `(3, NULL, 'z')`
+and `(4, 0, 'w')`. The statements run in this order:
+- `DELETE FROM t WHERE a = 10` leaves the rows with the primary keys 2, 3 and 4.
+- `INSERT INTO t VALUES(1, 10, 'x')` then adds a row: the primary key value 1 and the
+  unique index value 10 of the row that is gone are free.
+- `DELETE FROM t WHERE a` removes the rows with 20 and 10 in `a`, and leaves `(3, NULL, 'z')`
+  and `(4, 0, 'w')`. `DELETE FROM t WHERE NOT a` then removes the row with 0.
+- After `INSERT INTO t VALUES(1, 20, 'q'), (7, 0, 'r')`, `DELETE FROM t WHERE t.a IS NULL`
+  leaves these two rows, and `delete from T where PK > 1 and A < 5` leaves `(1, 20, 'q')`.
+- `DELETE FROM t WHERE 0` and `DELETE FROM t WHERE NULL` remove no row.
+- After `INSERT INTO t VALUES(2, 1, 'b'), (3, 2, 'c')`, `DELETE FROM t WHERE a > 1.5` leaves
+  `(2, 1, 'b')`. Then `SELECT pk FROM t WHERE a > 1.5` gives no row and
+  `SELECT pk FROM t WHERE NOT (a > 1.5)` gives 2: the two queries of the test file
+  `index/delete/1/slt_good_0.test` after each `DELETE`.
+- `DELETE FROM t` removes each row, and a second `DELETE FROM t` gives no error.
+- `DELETE FROM t`, `DROP TABLE t` and `DROP INDEX ut` give no rows.
+
+SQLite gives no error and the engine an error for these other forms:
+`DELETE FROM t AS x WHERE x.a = 1`, `DELETE FROM main.t WHERE 0`,
+`DELETE FROM t INDEXED BY it WHERE a = 1`, `DELETE FROM t NOT INDEXED WHERE a = 1`,
+`DELETE FROM t WHERE a = 1 LIMIT 1` and `DELETE FROM t WHERE a = 1 RETURNING a`.
+SQLite gives an error too for `DELETE FROM t x`, `DELETE t`, `DELETE FROM t WHERE`,
+`DELETE FROM t, t` and `DELETE FROM t WHERE 1 junk` (syntax errors), and for
+`DELETE FROM t WHERE a = 1 ORDER BY a` ("ORDER BY without LIMIT on DELETE").
+
+The engine does not count the rows that a `DELETE` reads for the limit on the row
+combinations. That limit is for the `SELECT`s of a database (`README.md`, "The two limits").
+
+## kept
+
+In `src/select/remove.rs` (ticket #114, part "DROP and DELETE").
+
+The table of a `DELETE`, and for each of its rows whether the row stays.
+
+The `WHERE` follows the rules of the `WHERE` of a `SELECT` on that one table (section
+`select_from`). Measured on SQLite 3.46.1, on the table `t` of the section `delete` with
+the rows `(1, 1, 'a')` and `(2, NULL, NULL)`:
+- `DELETE FROM t WHERE nosuch = 1` gives "no such column: nosuch", and
+  `DELETE FROM t WHERE x.a = 1` gives "no such column: x.a". `t.a` is the column `a`.
+- `DELETE FROM nosuch` and `DELETE FROM nosuch WHERE a = 1` give "no such table: nosuch".
+  `DELETE FROM nosuch WHERE +` gives "incomplete input" there: SQLite reads the whole
+  statement first. Here it is "no such table: nosuch".
+- `DELETE FROM t WHERE COUNT(*) > 0` gives "misuse of aggregate function COUNT()". Here it
+  is the error of an aggregate function in a statement with a table (section `Parser::call`).
+- SQLite gives no error and removes no row for `DELETE FROM t WHERE c IS NULL AND pk = 9`,
+  `DELETE FROM t WHERE c AND pk = 9`, `DELETE FROM t WHERE c = 'zz'` and
+  `DELETE FROM t WHERE 'a'`. Each one is the error of a text in an expression here
+  (section `Cell`), because the first row has a text in `c`, or the `WHERE` has a string
+  literal.
+- SQLite gives no error for `DELETE FROM t WHERE pk = 9 AND 9223372036854775807 + pk < 0`.
+  It is "integer overflow" here (section `Deferred::computed`).
+- `DELETE FROM t WHERE pk = 2 AND c IS NULL` removes the second row there. Here it is the
+  error of a text, because the `WHERE` is computed for the first row too.
+
+When the `WHERE` is an error for one row, the statement removes no row: this is the
+decision of ticket #114. It is not measured, because SQLite gives no such error.
+
 ## create
 
-In `src/select/tables.rs`.
+In `src/select/tables.rs`. The section is also the one of `Parser::column_type`.
 
-Runs `CREATE TABLE <name> ( <column> INTEGER {, <column> INTEGER} )`.
+Runs `CREATE TABLE <name> ( <column> <type> [PRIMARY KEY] {, <column> <type> [PRIMARY KEY]} )`.
+A type is `INTEGER`, `FLOAT`, `TEXT` or `VARCHAR ( <n> )`, and `PRIMARY KEY` is for one
+column of the type `INTEGER` at most (ticket #114, part "Typed tables").
 
 Each other form of https://www.sqlite.org/lang_createtable.html is an error here, also
-where SQLite makes a table: another type or no type, a constraint, `IF NOT EXISTS`, `TEMP`,
-`AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`. A name that is a keyword of
+where SQLite makes a table: another type or no type, each other constraint, `IF NOT EXISTS`,
+`TEMP`, `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`. A name that is a keyword of
 SQLite is an error for the table and for a column.
 Measured on SQLite 3.46.1:
 - `CREATE TABLE t(a INTEGER)` for a table that exists gives "table t already exists".
@@ -747,17 +900,177 @@ Measured on SQLite 3.46.1:
   the name `sqlite_a` work.
 - `CREATE TABLE e()` and `CREATE TABLE k(a INTEGER,)` are syntax errors.
 
+Measured on SQLite 3.46.1 for ticket #114:
+- `CREATE TABLE c6(a VARCHAR(10), b varchar ( 3 ), c float, d text)` and
+  `CREATE TABLE c11(a INTEGER primary key, b TEXT)` work: the type names and `PRIMARY KEY`
+  are case-insensitive.
+- `CREATE TABLE VARCHAR(FLOAT INTEGER, TEXT TEXT, INTEGER FLOAT)` works, and after
+  `INSERT INTO VARCHAR VALUES(1, 'a', 2)`, `SELECT FLOAT, TEXT, INTEGER FROM VARCHAR` gives
+  `1, a, 2.0`. So a type name is no keyword, and it can be the name of a table or a column.
+- `CREATE TABLE c1(a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY)` gives
+  `table "c1" has more than one primary key`. The engine gives this text.
+- `CREATE TABLE c15(a VARCHAR(x))`, `CREATE TABLE c16(a VARCHAR())` and
+  `CREATE TABLE c1(a INTEGER PRIMARY)` are syntax errors.
+- `CREATE TABLE c6(a VARCHAR(3) PRIMARY KEY, b INTEGER, PRIMARY KEY(a, b))` gives
+  `table "c6" has more than one primary key`.
+- `CREATE TABLE i3(z INTEGER)` for an index `i3` gives "there is already an index named i3".
+  The engine gives this text.
+
+SQLite makes a table and the engine gives an error for each of these:
+`CREATE TABLE c2(a TEXT PRIMARY KEY)`, `CREATE TABLE c9(a FLOAT PRIMARY KEY)`,
+`CREATE TABLE c3(a INTEGER, PRIMARY KEY(a))`,
+`CREATE TABLE c7(a INTEGER, b INTEGER, PRIMARY KEY(a, b))`,
+`CREATE TABLE c4(a INTEGER PRIMARY KEY AUTOINCREMENT)`,
+`CREATE TABLE c10(a INTEGER PRIMARY KEY DESC)`,
+`CREATE TABLE c5(a INTEGER PRIMARY KEY NOT NULL)`, `CREATE TABLE c5(a VARCHAR)`,
+`CREATE TABLE c7(a VARCHAR(10,2))`, `CREATE TABLE c14(a VARCHAR(0), b VARCHAR(-1))` (the
+engine takes `VARCHAR(0)` and not `VARCHAR(-1)`), `CREATE TABLE c8(a INTEGER UNIQUE)`,
+`CREATE TABLE c12(a INTEGER NOT NULL, b INTEGER DEFAULT 1, c INTEGER CHECK (c > 0))`,
+`CREATE TABLE c13(a INT, b REAL, c BLOB)`, `CREATE TABLE c4(a DOUBLE, b CHAR(3))`,
+`CREATE TABLE c2(a INTEGER KEY)` and `CREATE TABLE c3(a PRIMARY KEY)`.
+A primary key of another type than `INTEGER` is the error "PRIMARY KEY on a column that is
+not INTEGER is not supported" here: the rules of SQLite for the values of such a column
+are not built.
+
+## mod index
+
+In `src/select/index.rs`: the module comment (ticket #114, part "Indexes and INSERT forms").
+
+The syntax is from https://www.sqlite.org/lang_createindex.html.
+The engine keeps the name, the table and the columns of an index. It does not use an index
+to find rows, so an index changes the result of no `SELECT`. It does not keep `ASC` and
+`DESC`: with no `ORDER BY` in the engine, the order of an index changes no result.
+Each behaviour that the sections `Index`, `NewKeys::check` and `create_index` give as
+"measured" is the answer of SQLite 3.46.1.
+
+## Index
+
+In `src/select/index.rs`. The section is also the one of `Index::entry`.
+
+One index of a table, and for a unique index the key of each row.
+
+Measured, for the rows of a unique index:
+- A NULL in a column of the index: a row with a NULL is equal to no row. On a table
+  `r(a INTEGER, f FLOAT)` with `CREATE UNIQUE INDEX ur ON r(a)`, `INSERT INTO r VALUES(NULL, 5)`
+  and `INSERT INTO r VALUES(NULL, 6)` add two rows. On a table `m(a INTEGER, b INTEGER)`
+  with `CREATE UNIQUE INDEX um ON m(a, b)`, `INSERT INTO m VALUES(1, NULL), (1, NULL), (1, 2)`
+  adds three rows, and `INSERT INTO m VALUES(1, 2)` then gives
+  "UNIQUE constraint failed: m.a, m.b".
+- The integer 1 and the real number 1.0 in the same column are one value: on `r`,
+  `INSERT INTO r VALUES(1, 1)` and then `INSERT INTO r VALUES(1.0, 2)` gives
+  "UNIQUE constraint failed: r.a". `INSERT INTO r VALUES(1.5, 3)` adds a row, and
+  `INSERT INTO r VALUES(1.5, 4)` gives the error.
+- With `CREATE UNIQUE INDEX uf ON r(f)` and the row `(NULL, 5)`: `INSERT INTO r VALUES(7, 5)`
+  and `INSERT INTO r VALUES(8, 5.0)` give "UNIQUE constraint failed: r.f".
+  `INSERT INTO r VALUES(9, 9007199254740993)` adds a row, and
+  `INSERT INTO r VALUES(10, 9007199254740992)` gives the error: the column of the type
+  FLOAT stores the nearest real number for the two (section `store`).
+- The lowest integer, -2 to the power 63, as `L`: a column of the type INTEGER stores
+  `CAST(L AS REAL)` as a real number (section `store`), and it is one value with the integer.
+  On `w(a INTEGER)` with a unique index on `a`: after `INSERT INTO w VALUES(CAST(L AS REAL))`,
+  `INSERT INTO w VALUES(L)` and `INSERT INTO w VALUES(CAST(L AS REAL))` give
+  "UNIQUE constraint failed: w.a". With the integer first, the real number is the error
+  too, and `L + 1` adds a row. The engine follows this: `key` gives one key for the two.
+- A text: on a table `x(c TEXT)` with `CREATE UNIQUE INDEX ux ON x(c)`,
+  `INSERT INTO x VALUES('a'), ('A'), ('a '), ('')` adds four rows, `INSERT INTO x VALUES('a')`
+  and `INSERT INTO x VALUES('')` give "UNIQUE constraint failed: x.c", and
+  `INSERT INTO x VALUES(NULL), (NULL)` adds two rows. So a text is equal to a text with the
+  same bytes only. The engine follows this: the key of a text is the text.
+
+So the key of a row is `Key` (section `Key`) for each column of the index, and a row with a
+NULL in one of them has no key.
+
+## NewKeys::check
+
+In `src/select/index.rs`.
+
+Checks one new row against each unique index of the table.
+
+Measured:
+- The text of the error names each column of the index with the name of the table, in the
+  order of the index: "UNIQUE constraint failed: t.a, t.b".
+- When one row of a statement is an error, the statement adds no row. On a table
+  `t(a INTEGER, b INTEGER, c TEXT)` with a unique index on `(a, b)` and the row `(5, 5, 'x')`:
+  `INSERT INTO t VALUES(5, 5, 'w'), (5, 5, 'v')` and
+  `INSERT INTO t VALUES(6, 6, 'w'), (1, 2, 'v')` (the table has a row with 1 and 2) give
+  the error, and `SELECT * FROM t` gives the rows of before.
+- A row is checked against the rows of its own statement that are before it: on a table
+  `k(pk INTEGER PRIMARY KEY, a INTEGER, b INTEGER)` with unique indexes on `a` and on `b`,
+  `INSERT INTO k VALUES(5, 5, 5), (6, 5, 6)` gives "UNIQUE constraint failed: k.a".
+- The primary key is checked first: with the row `(1, 1, 1)`, `INSERT INTO k VALUES(1, 1, 1)`
+  gives "UNIQUE constraint failed: k.pk".
+- Then the newest unique index is checked first. The index on `b` is newer than the one on
+  `a`: `INSERT INTO k VALUES(2, 1, 1)` gives "UNIQUE constraint failed: k.b".
+  On a table `k(a INTEGER, b INTEGER, c INTEGER)` with `CREATE UNIQUE INDEX k1 ON k(a)`,
+  `CREATE INDEX n1 ON k(b)`, `CREATE UNIQUE INDEX k2 ON k(b)` and
+  `CREATE UNIQUE INDEX k3 ON k(c)`, in this order, and the row `(1, 1, 1)`:
+  `(1, 1, 1)` gives "k.c", `(1, 1, 2)` gives "k.b" and `(1, 2, 2)` gives "k.a".
+  `INSERT INTO k VALUES(2, 2, 2), (2, 1, 1)`, `... (2, 2, 2), (2, 2, 1)` and
+  `... (2, 2, 2), (3, 2, 2)` give "k.c", and `... (2, 2, 2), (2, 3, 3)` gives "k.a".
+- An `INSERT` with a `SELECT` has the same check: on a table `uq(a INTEGER, b INTEGER)` with
+  a unique index on `a` and the row `(1, 1)`, `INSERT INTO uq SELECT a, b FROM uq` gives
+  "UNIQUE constraint failed: uq.a".
+
+## create_index
+
+In `src/select/index.rs`. The section is also the one of `find` in that file.
+
+Runs `CREATE [UNIQUE] INDEX <index> ON <table> ( <column> [ASC | DESC] {, <column> [ASC | DESC]} )`.
+
+Measured, on a table `t(a INTEGER, b INTEGER, c TEXT)` with the rows `(1, 2, 'x')`,
+`(1, 3, 'y')`, `(NULL, 4, 'x')` and `(NULL, 4, 'X')`:
+- `CREATE INDEX i1 ON t(a)`, `CREATE INDEX i3 on t (a ASC, b DESC)`,
+  `create index i4 on T ( B desc , A )` and `CREATE INDEX i5 ON t(a, a)` give no rows and
+  no error. The keywords and the names are case-insensitive.
+- A table that does not exist: `CREATE INDEX i2 ON nosuch(a)` and
+  `CREATE UNIQUE INDEX u9 ON nosuch(a)` give "no such table: main.nosuch".
+- A column that does not exist: `CREATE INDEX i2 ON t(nosuch)` and
+  `CREATE INDEX i2 ON t(a, nosuch)` give "no such column: nosuch".
+- An index name that an index has: `CREATE INDEX i1 ON t(b)` gives "index i1 already
+  exists", and `CREATE INDEX I1 ON t(b)` gives "index I1 already exists".
+- An index name that a table has: `CREATE INDEX t ON t(b)` gives "there is already a table
+  named t".
+- The order of the errors: `CREATE INDEX i1 ON nosuch(a)` gives the error of the table, and
+  `CREATE INDEX i1 ON t(nosuch)` gives "index i1 already exists".
+- `CREATE INDEX sqlite_i ON t(a)` gives "object name reserved for internal use: sqlite_i".
+- A unique index on a table with two rows that are equal in each column of the index:
+  `CREATE UNIQUE INDEX u1 ON t(a)` gives "UNIQUE constraint failed: t.a",
+  `CREATE UNIQUE INDEX u2 ON t(b)` gives "UNIQUE constraint failed: t.b" and
+  `CREATE UNIQUE INDEX u3 ON t(c)` gives "UNIQUE constraint failed: t.c".
+  `CREATE UNIQUE INDEX u1 ON t(a, b)` and `CREATE UNIQUE INDEX u4 ON t(b, c)` work: the two
+  rows with NULL in `a` are equal to no row, and `x` is not equal to `X`.
+  On a table `d(a INTEGER, b INTEGER)` with the rows `(1, 2)`, `(1, 2)`, `(NULL, 3)` and
+  `(NULL, 3)`: `CREATE UNIQUE INDEX ud ON d(a, b)` gives "UNIQUE constraint failed: d.a, d.b",
+  `CREATE UNIQUE INDEX ud ON d(b, a)` gives "UNIQUE constraint failed: d.b, d.a", and
+  `CREATE INDEX nd ON d(a)` works.
+- A unique index on the primary key column, and an index with it, work:
+  `CREATE UNIQUE INDEX uk3 ON k(pk)` and `CREATE INDEX nk ON k(pk, a)`.
+- After a statement that is an error, its index name is free.
+
+SQLite makes an index and the engine gives an error for each of these other forms:
+`CREATE INDEX IF NOT EXISTS i6 ON t(a)`, `CREATE INDEX i7 ON t(a + 1)`,
+`CREATE INDEX i8 ON t(a COLLATE NOCASE)`, `CREATE INDEX i9 ON t(a) WHERE a > 0`,
+`CREATE INDEX main.i10 ON t(a)`, `CREATE INDEX i21 ON t('a')` and `CREATE INDEX i22 ON t(1)`.
+SQLite gives an error too for `CREATE INDEX i11 ON main.t(a)`, `CREATE INDEX i12 ON t()`,
+`CREATE INDEX i13 ON t`, `CREATE INDEX i14 ON t(a) junk`, `CREATE INDEX ON t(a)`,
+`CREATE UNIQUE i16 ON t(a)`, `CREATE INDEX i16 ON t(a,)`,
+`CREATE UNIQUE INDEX i17 ON t(a) junk`, `CREATE UNIQUE UNIQUE INDEX i18 ON t(a)`,
+`CREATE INDEX i19 ON t(a ASC DESC)` and `CREATE INDEX i20 ON t(a DESC ASC)` (syntax errors),
+and for `CREATE INDEX i15 ON t(t.a)` ("the "." operator prohibited in index expressions").
+
 ## insert
 
 In `src/select/tables.rs`. The section `mod tables` has the tables of the measurements.
 
-Runs `INSERT INTO <name> VALUES ( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}`.
+Runs `INSERT INTO <name> [( <column> {, <column>} )] (VALUES <lists> | <select>)`.
+`<lists>` is `( <value> {, <value>} ) {, ( <value> {, <value>} )}`, a value is an expression
+or a string literal, and `<select>` is each `SELECT` that the engine runs.
 
 Each other form of https://www.sqlite.org/lang_insert.html is an error here, also where
-SQLite adds a row: a column list after the table name, `DEFAULT VALUES`, a `SELECT`,
-`INSERT OR REPLACE`, `REPLACE INTO`, a schema name, an alias and `RETURNING`.
-A value is an integer or NULL. A real value is an error: SQLite stores it in a column of
-the type INTEGER as an integer when that loses nothing, and that rule is not built.
+SQLite adds a row: `DEFAULT VALUES`, `INSERT OR REPLACE`, `REPLACE INTO`, a schema name, an
+alias and `RETURNING`.
+The section `store` has the rule for a value and the type of its column, and the section
+`add_rows` has the rules for the primary key and for a statement with a row that is an error.
 Measured on SQLite 3.46.1, for `t(a, b)`:
 - `INSERT INTO t VALUES(1)` gives "table t has 2 columns but 1 values were supplied", and
   so do three values.
@@ -769,6 +1082,181 @@ Measured on SQLite 3.46.1, for `t(a, b)`:
   `INSERT INTO t VALUES()` is a syntax error.
 
 The section `Parser::call` has the measured rule for an aggregate function in a value.
+
+A string literal as a value (ticket #114, part "Typed tables"). Measured on a table
+`s(i INTEGER, f FLOAT, t TEXT, v VARCHAR(3))`: `INSERT INTO s VALUES(('p'), + 'q', 'r' || 's', 't')`
+adds the row `('p', 'q', 'rs', 't')`. Here a string literal is a value only when it is the
+whole value, so `'t'` is one, and `('p')`, `+ 'q'` and `'r' || 's'` are the error of the
+section `Cell`.
+
+The order of the errors of one statement is a decision of this engine: an error of the
+syntax or of the names, then a value that the engine did not compute (an integer overflow),
+then the rules of `store` and `add_rows`, row by row.
+
+`INSERT INTO <table> SELECT ...` (ticket #114, part "Indexes and INSERT forms"). Measured on
+SQLite 3.46.1, on `t(a INTEGER, b INTEGER)` with the rows `(1, 2)` and `(3, 4)`, and
+`u(x INTEGER, y INTEGER, z INTEGER)` with the row `(7, 8, 9)`:
+- `INSERT INTO t SELECT x, y FROM u` adds the row `(7, 8)`.
+- A `SELECT` with a wrong number of columns: `INSERT INTO t SELECT * FROM u` gives "table t
+  has 2 columns but 3 values were supplied", and `INSERT INTO t SELECT x FROM u` and
+  `INSERT INTO t SELECT 1` give "table t has 2 columns but 1 values were supplied".
+  It is an error for a `SELECT` with no row too: `INSERT INTO t SELECT * FROM u WHERE 0`
+  gives the error with 3.
+- The order of the errors of the `SELECT`: an error of the names, then the number of
+  columns, then an error of a value. `INSERT INTO t SELECT nosuch FROM u` and
+  `INSERT INTO t SELECT x FROM u WHERE nosuch` give "no such column: nosuch".
+  With `E` as `abs(-9223372036854775807 - 1)`, which is "integer overflow" in SQLite:
+  `INSERT INTO t SELECT E FROM u`, `INSERT INTO t SELECT E` and
+  `INSERT INTO t SELECT x FROM u WHERE E` give "table t has 2 columns but 1 values were
+  supplied", `INSERT INTO t(a) SELECT E, x FROM u` gives "2 values for 1 columns", and
+  `INSERT INTO t SELECT x, E FROM u` gives "integer overflow". The engine follows this:
+  it checks the number of columns before it computes a value, reads a row or counts a limit.
+- A `SELECT` that reads the table of the `INSERT`: `INSERT INTO t SELECT * FROM t` adds one
+  row for each row that the table has before the statement. `SELECT * FROM t` then gives
+  `(1, 2)`, `(3, 4)`, `(7, 8)`, `(1, 2)`, `(3, 4)`, `(7, 8)`.
+- `INSERT INTO t SELECT 5, 6`, `INSERT INTO t SELECT a + 100, b FROM t WHERE a = 1` and
+  `INSERT INTO t SELECT DISTINCT a, a FROM t` add rows, and `INSERT INTO t SELECT 1, 2 junk`
+  adds a row: `junk` is an alias.
+- `INSERT INTO t SELECT * FROM nosuch` and `INSERT INTO nosuch SELECT * FROM t` give
+  "no such table: nosuch", and `INSERT INTO t (SELECT 1, 2)` is a syntax error.
+- The values follow the rules of the types: on `q(i INTEGER, f FLOAT, s TEXT)` with the row
+  `(1, 1.5, 'a')`, `INSERT INTO q SELECT f, i, s FROM q` adds `(1.5, 1.0, 'a')` with the
+  types `real` and `real`.
+- The primary key: on `p(pk INTEGER PRIMARY KEY, a INTEGER)` with the rows `(1, 1)` and
+  `(2, 2)`, `INSERT INTO p SELECT * FROM p` gives "UNIQUE constraint failed: p.pk",
+  `INSERT INTO p SELECT pk + 2, a FROM p` adds two rows, and
+  `INSERT INTO p SELECT pk + 3, a FROM p` then gives the error and adds no row.
+- SQLite adds a row and the engine gives an error for `INSERT INTO q SELECT s, f, s FROM q`
+  and `INSERT INTO q(s) SELECT i FROM q` (the rules of `store`), and for
+  `INSERT INTO t SELECT 1, 2 RETURNING a`.
+
+The `SELECT` of an `INSERT` counts for the two limits of the database, as each `SELECT` does.
+That is a decision of this engine.
+
+`INSERT INTO <table> ( <column> {, <column>} )` (the same part). Measured, on the same `t`
+and `u`:
+- `INSERT INTO t(b, a) VALUES(10, 20)` adds `(20, 10)`. A column that the list does not name
+  gets NULL: `INSERT INTO t(b) VALUES(30)` adds `(NULL, 30)`, and
+  `INSERT INTO t(a) VALUES(40), (41)` adds `(40, NULL)` and `(41, NULL)`.
+  `INSERT INTO t(A, B) VALUES(50, 51)` adds `(50, 51)`: the names are case-insensitive.
+- A column that does not exist: `INSERT INTO t(nosuch) VALUES(1)`,
+  `INSERT INTO t(a, nosuch) VALUES(1, 2)` and `INSERT INTO t(a, nosuch) VALUES(1)` give
+  "table t has no column named nosuch".
+- A column two times is no error, and the first value is the value of the column:
+  `INSERT INTO t(a, a) VALUES(1, 2)` adds `(1, NULL)`. On a table `k(a, b, c)`,
+  `INSERT INTO k(a, a, b, c) VALUES(7, 8, 9, 10)` adds `(7, 9, 10)` and
+  `INSERT INTO k(a, b, c, a) VALUES(11, 12, 13, 14)` adds `(11, 12, 13)`. The engine
+  follows this.
+- A wrong number of values: `INSERT INTO t(a, b) VALUES(1)` gives "1 values for 2 columns",
+  `INSERT INTO t(a) VALUES(1, 2)` gives "2 values for 1 columns" and
+  `INSERT INTO t(a, b) VALUES(1, 2, 3)` gives "3 values for 2 columns".
+  `INSERT INTO t(a, b) VALUES(1, 2), (3)` and `INSERT INTO t(a) VALUES(1, 2), (3)` give
+  "all VALUES must have the same number of terms".
+- With a `SELECT`: `INSERT INTO t(b, a) SELECT x, y FROM u` adds `(8, 7)`,
+  `INSERT INTO t(b) SELECT x FROM u` adds `(NULL, 7)`, `INSERT INTO t(b) SELECT x, y FROM u`
+  and `INSERT INTO t(a) SELECT x, y FROM u` give "2 values for 1 columns", and
+  `INSERT INTO t(b, a) SELECT x FROM u` gives "1 values for 2 columns".
+- `INSERT INTO t() VALUES()`, `INSERT INTO t(a,) VALUES(1)` and
+  `INSERT INTO t(t.a) VALUES(1)` are syntax errors.
+- A list that does not name the `INTEGER PRIMARY KEY` column: on `p` with the rows of the
+  primary keys 1 to 4, `INSERT INTO p(a) VALUES(9)` adds the row `(5, 9)`: SQLite gives a
+  new number. That is an error here. `INSERT INTO p(a, pk) VALUES(10, 20)` adds `(20, 10)`.
+- SQLite adds a row and the engine gives an error for `INSERT INTO t DEFAULT VALUES`,
+  `INSERT OR REPLACE INTO t VALUES(1, 2)`, `REPLACE INTO t VALUES(1, 2)`,
+  `INSERT INTO main.t VALUES(1, 2)`, `INSERT INTO t VALUES(1, 2) RETURNING a` and
+  `INSERT INTO t(rowid, a) VALUES(100, 1)`.
+
+One text of an error differs from SQLite for a form of before this ticket:
+`INSERT INTO t VALUES(1, 2), (3)` and `INSERT INTO t VALUES(1), (2, 3)` give "all VALUES
+must have the same number of terms" there, and "table t has 2 columns but 1 values were
+supplied" here.
+
+## store
+
+In `src/select/tables.rs` (ticket #114, part "Typed tables"). The section is also the one
+of `Type`.
+
+The value that a column of one type stores for a value.
+
+Measured on SQLite 3.46.1 with `typeof`, on a table
+`s(i INTEGER, f FLOAT, t TEXT, v VARCHAR(3))`. Each cell is the type that
+`SELECT typeof(<column>)` gives, and the value when it changes:
+
+| Value | `INTEGER` | `FLOAT` | `TEXT` | `VARCHAR(3)` |
+|---|---|---|---|---|
+| the integer `1` | integer | real `1.0` | text `1` | text `1` |
+| the real number `2.0` | integer `2` | real | text `2.0` | text `2.0` |
+| the real number `2.5` | real | real | text `2.5` | text `2.5` |
+| the text `'x'` | text | text | text | text |
+| the text `'abcdef'` | text | text | text | text `abcdef` |
+| NULL | null | null | null | null |
+
+The measured statements are `INSERT INTO s VALUES(1, 1, 1, 1)`, `(2.0, 2.0, 2.0, 2.0)`,
+`(2.5, 2.5, 2.5, 2.5)`, `('x', 'x', 'x', 'x')`, `('abcdef', 'abcdef', 'abcdef', 'abcdef')`
+and `(NULL, NULL, NULL, NULL)`, and then
+`SELECT i, typeof(i), f, typeof(f), t, typeof(t), v, typeof(v) FROM s`.
+So `VARCHAR(3)` stores a text that is longer than 3: the `<n>` has no effect.
+A text that is a number is a number in a column of the type `INTEGER` or `FLOAT`: with
+`INSERT INTO s VALUES('12', '1.5', 1.0, 2.5)`, `i` is the integer 12 and `f` is the real
+number 1.5.
+
+The engine stores what SQLite stores for an integer or a real number in a column of the
+type `INTEGER` or `FLOAT`, for a text in a column of the type `TEXT` or `VARCHAR`, and for
+NULL. A text in a column of the type `INTEGER` or `FLOAT`, and a number in a column of the
+type `TEXT` or `VARCHAR`, are errors here.
+
+A real number in a column of the type `INTEGER` is an integer when it has no fraction and
+is between the two limits of an integer. Measured on `b(i INTEGER, f FLOAT)`, with
+`typeof(i)`:
+- `CAST(9223372036854775807 AS REAL)` (2 to the power 63) stays `real`, and so does
+  `CAST(-9223372036854775807 - 1 AS REAL)`.
+- `CAST(9223372036854774784 AS REAL)` is the integer 9223372036854774784, and
+  `CAST(-9223372036854774784 AS REAL)` is the integer -9223372036854774784.
+- `0 * - CAST(1 AS REAL)`, the negative zero, is the integer 0.
+- `CAST(9007199254740993 AS REAL)` is the integer 9007199254740992.
+- `- CAST(7 AS REAL) / 2` stays the real number -3.5.
+
+An integer in a column of the type `FLOAT` is the nearest real number. Measured on `b`:
+- 9007199254740993 in `f`: `f = 9007199254740992` gives 1, `f = 9007199254740993` gives 0,
+  and `CAST(f AS INTEGER)` gives 9007199254740992.
+- 9223372036854775807 in `f`: `f = 9223372036854775807` gives 0. So the stored number
+  compares by its exact value, as each real number does (section `order`).
+- -9007199254740993 in `f`: `f = -9007199254740992` gives 1.
+
+In a `SELECT`, a column with a real value is a real number. Measured on `s`:
+`SELECT f + 1, typeof(f + 1), f / 2, i + f, typeof(f * 2) FROM s WHERE i = 1` gives
+`2.0, real, 0.5, 2.0, real`, `SELECT i, i * 2, - i FROM s WHERE f = 2.5` gives
+`2.5, 5.0, -2.5`, `SELECT i FROM s WHERE f > 1.5` gives `2` and `2.5`, and
+`SELECT CAST(f AS INTEGER), COALESCE(f, 9) FROM s` gives `(1, 1.0)`, `(2, 2.0)`, `(2, 2.5)`
+and `(NULL, 9)`.
+
+The `INTEGER PRIMARY KEY` column. Measured on `p(pk INTEGER PRIMARY KEY, a INTEGER)`:
+- `INSERT INTO p VALUES(NULL, 50)` adds a row with a new number, 2 after the row 1.
+- `INSERT INTO p VALUES(5.0, 60)` adds the row with the integer 5.
+- `INSERT INTO p VALUES(6.5, 70)` and `INSERT INTO p VALUES('x', 80)` give "datatype
+  mismatch".
+
+A NULL, a real number and a text are errors here for that column (ticket #114).
+
+## add_rows
+
+In `src/select/tables.rs` (ticket #114, part "Typed tables"). The section is also the one
+of `unique_failed`.
+
+Adds rows to a table: all of them, or none when one row is an error.
+
+Measured on SQLite 3.46.1, on `p(pk INTEGER PRIMARY KEY, a INTEGER)` with the row `(1, 10)`:
+- A row with a primary key value that another row has: `INSERT INTO p VALUES(1, 20)` gives
+  "UNIQUE constraint failed: p.pk".
+- Two such rows in one statement: `INSERT INTO p VALUES(2, 20), (2, 30)` gives the same
+  text, and so does `INSERT INTO p VALUES(3, 30), (1, 40)`. `SELECT * FROM p` then gives the
+  row `(1, 10)` only, so a statement with a row that is an error adds no row.
+- The text has the names of the `CREATE TABLE`: on `P2(Pk INTEGER PRIMARY KEY)`,
+  `INSERT INTO p2 VALUES(4), (4)` gives "UNIQUE constraint failed: P2.Pk".
+
+The check is one lookup in the set of the primary key values of the table. It does not read
+the rows: the test `primary_key_check_on_a_table_of_10000_rows` adds 10,000 rows.
+The check of the unique indexes is after it: section `NewKeys::check`.
 
 ## select_from
 
@@ -802,6 +1290,23 @@ row gives no row and no error of arithmetic. Measured on a table `emp(a)` with n
 An aggregate function is an error. SQLite gives one row for `SELECT COUNT(*) FROM t`, and
 `Parser::call` has the reason for the error.
 
+A column with a text value (ticket #114, part "Typed tables"). `select_cells` does the work
+of `select_from` and gives the rows as cells, also to the `SELECT` of an `INSERT`.
+An item that is only a column, `x` or `t.x`, and a `*` give the value of the column as it
+is, so they give a text. Parentheses are not in the tree, so `(x)` is such an item too.
+Measured on the table `s` of the section `store`, with the rows `(1, 1.0, 'a', 'b')`,
+`(2, 2.0, 'abc', 'abcdef')`, `(2.5, 2.5, '', 'it''s')` and four NULLs:
+- `SELECT t, s.t, v FROM s` gives `(a, a, b)`, `(abc, abc, abcdef)`, the empty text two
+  times with `it's`, and three NULLs.
+- `SELECT s.*, (t), t AS z FROM s WHERE i = 1` gives `1, 1.0, a, b, a, a`.
+- `SELECT x.v FROM s AS x WHERE x.f = 2.5` gives `it's`, and
+  `SELECT a.t, b.t FROM s a, s b WHERE a.i = 2 AND b.i = 1` gives `abc, a`.
+
+In each other place a text value is the error of the section `Cell`: in an operator, in a
+function, in a `CASE`, in the `WHERE` and in a row of a `DISTINCT` (section `Key`). SQLite
+gives a value there. The error is for a row that has a text in the column: a row with NULL
+there, and a table with no row, give no such error.
+
 `limits` has the two limits of the database. They are limits of this engine and not of
 SQLite. The number of row combinations is the product of the row counts of the tables of
 the `FROM`, also when a `WHERE` keeps few of them: the engine reads each one. The
@@ -822,12 +1327,114 @@ SQLite 3.46.1 gives a syntax error for `1 < > 2`, `1 < = 2` and `1 = = 1`.
 
 A comment in the function body, above the lines for `.`:
 
-A `.` that touches a number is a part of a real literal, such as `1.5`, `1.`
-and `.5`. There is no real literal, so that is an error and not three tokens.
+A `.` that touches a number is a part of a real literal, such as `1.` and
+`.5`. Only the form `<digits>.<digits>` is a real literal, and the arm for a
+digit reads it. So this is an error and not three tokens.
 SQLite 3.46.1 gives the column for `SELECT t . a FROM t`, so white space can
 be on the two sides of the `.` of a name.
 The text of the error is the one from before the `.` was a token: a test of
 `server/src/lib.rs` and a test of `site/wasm/src/lib.rs` compare it.
+
+The measurements for the arm for a digit, which reads a real literal (ticket #114):
+
+SQLite 3.46.1: `SELECT 1.5 + 2, typeof(1.5), typeof(1.0), 1.0, 0.5, 00.50, 007.250`
+gives `3.5, real, real, 1.0, 0.5, 0.5, 7.25`.
+`SELECT typeof(1.), typeof(.5), typeof(1e5), typeof(1.5e3)` gives `real` four times, and
+`SELECT 1., .5, 1e5, 1.5e3` gives `1.0, 0.5, 100000.0, 1500.0`. Each of these four forms
+is an error here.
+`SELECT 1.5.2` gives a syntax error there, and `SELECT 1.5x` and `SELECT 1.a` give
+"unrecognized token". They are errors here too.
+
+## real_literal
+
+In `src/lexer.rs`. The section is also the one of the constant `MAX_REAL_DIGITS`.
+
+The value of a real literal of the form `<digits>.<digits>`.
+
+The engine gives the nearest real number of the text of the literal: `str::parse` of Rust.
+SQLite does not, for a literal with many digits. Measured on SQLite 3.46.1:
+- `SELECT 1.000000000000000111022302462515654042363166809082031251 > 1.0` gives 0. The text
+  is above the half between 1.0 and the next real number, so the nearest real number is that
+  next one, and the answer of the nearest number is 1.
+- `SELECT 1.0000000000000001110223024625157 > 1.0, 1.00000000000000011102231 > 1.0,
+  1.000000000000000111023 > 1.0` gives `0, 0, 0`. Each of the three texts is above the half too.
+- `SELECT 9007199254740993.00000000000000000001 = 9007199254740992` gives 1, and the same
+  with `= 9007199254740994` gives 0. The nearest real number of the text is 9007199254740994.
+- `SELECT 9007199254740993.0 = 9007199254740992, 9007199254740993.0 = 9007199254740994`
+  gives `1, 0`: a literal of 17 digits that is exactly a half goes to the even number.
+- `SELECT 12345678901234567.5 = 12345678901234568, 12345678901234567.5 = 12345678901234566`
+  gives `1, 0`.
+- `SELECT 123456789012345678901234567890.0 = 123456789012345678901234567890.5,
+  typeof(123456789012345678901234567890.0)` gives `1, real`.
+- `SELECT 9223372036854775807.0 = 9223372036854775807,
+  9223372036854775808.0 > 9223372036854775807, typeof(9223372036854775808.0)` gives
+  `0, 1, real`.
+
+So a long literal gives another number there than here. The engine takes a literal with 15
+digits at most, and a longer one is an error: "Where the engine cannot give the same number,
+it gives an error" (ticket #114). The count has the digits before the point with no zero in
+front, and each digit after the point.
+The limit of 15 is a decision of this engine. No document of SQLite is its source: it is
+the largest count for which each measured literal below gives the same number.
+
+For a literal of 15 digits or fewer, the two give the same number in each measured case.
+Each line is `SELECT CAST(<literal> * <power of 2> AS INTEGER)` on SQLite 3.46.1. The
+product with a power of 2 is exact, so the integer shows each bit of the number. The test
+`real_literal_gives_the_number_of_sqlite` computes the same product from the token.
+
+| Literal | Power of 2 | SQLite gives |
+|---|---|---|
+| `562.42` | 43 | 4947098637550223 |
+| `1087.50` | 42 | 4782875580825600 |
+| `0.1` | 56 | 7205759403792794 |
+| `2.27` | 51 | 5111585577065513 |
+| `49.74` | 47 | 7000282670794015 |
+| `0.3` | 54 | 5404319552844595 |
+| `123456789.012345` | 26 | 8285044863706155 |
+| `0.000123456789012` | 65 | 4554751582132643 |
+| `999999999999.999` | 13 | 8191999999999992 |
+| `0.999999999999999` | 53 | 9007199254740983 |
+| `5.90` | 50 | 6642809450371482 |
+| `3.14159265358979` | 51 | 7074237752028433 |
+| `0.07` | 56 | 5044031582654956 |
+| `99999.99999` | 36 | 6871947672912805 |
+| `1.00000000000001` | 52 | 4503599627370541 |
+| `0.000000000000001` | 100 | 1267650600228229 |
+| `8.5` | 49 | 4785074604081152 |
+| `67.60` | 46 | 4756927106410086 |
+| `0.01` | 59 | 5764607523034235 |
+| `72057594037927.9` | 7 | 9223372036854772 |
+| `4.35` | 50 | 4897664594765414 |
+| `0.615` | 53 | 5539427541665710 |
+| `1.005` | 52 | 4526117625507348 |
+
+A power above 62 is two factors in the measured query: `* 4294967296 * 8589934592` for 65,
+and `* 1125899906842624 * 1125899906842624` for 100.
+Measured and not tested, because the literals have 16 and 17 digits and are errors here:
+`900719925474099.2` with the power 3 gives 7205759403792794, `0.1234567890123456` with the
+power 56 gives 8895999183877721, and `0.12345678901234567` gives 8895999183877726.
+
+Not measured: the height of a real literal in SQLite's expression tree. `rules` takes it
+as a leaf, as an integer literal is. It does not take `0.0` as the literal 0 of an `AND`
+(section `Shape`), so `H AND 0.0` is an error here. That is an error and never a value.
+
+## string_text
+
+In `src/lexer.rs`. The section is also the one of the arm for `'` in `lex_from`.
+
+The text of a string literal from the text between its two outer `'`: each `''` is one `'`.
+
+Measured on SQLite 3.46.1:
+- `SELECT 'a', 'it''s', '', typeof('a'), 'a;b'` gives `a`, `it's`, the empty text, `text`
+  and `a;b`.
+- `SELECT 'abc` gives "unrecognized token". It is the error "the string literal at byte
+  <n> has no end" here.
+- `SELECT "name"` gives the text `name` there: a name in double quotes that is no column is
+  a string. It is an error here.
+- `CREATE TABLE q(a INTEGER)`, `INSERT INTO q VALUES('a;b')` and `SELECT a FROM q` give
+  `a;b`. `Database::execute` does the same for a column of the type TEXT.
+  `Database::execute_script` cuts the text at the `;`, so the same statement is an error in
+  a script (section `execute_script`).
 
 ## real_text
 

@@ -10,18 +10,38 @@
 //! `WHERE` for each row combination, with the module `compute`.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use super::{Compute, Id, Limits, MAX_COLUMNS, Num, Parser, Start, is_keyword};
-use crate::lexer::Token;
+use super::index::{self, Index, NewKeys};
+use super::value::{Cell, text_in_expression};
+use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Num, Parser, Start, is_keyword};
+use crate::lexer::{Token, string_text};
 use crate::{Error, Value};
+
+/// The type of a column. `VARCHAR(<n>)` is `Text`: SQLite does not use the `<n>`.
+/// Measurements: `docs/sqlite-measurements.md`, section `store`.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Type {
+    Integer,
+    Float,
+    Text,
+}
 
 /// One table of a database.
 pub struct Table {
-    name: String,
-    /// The names of the columns. Each column has the type INTEGER.
-    columns: Vec<String>,
-    /// The rows in the order of their inserts. `None` is the SQL NULL.
-    rows: Vec<Vec<Option<i64>>>,
+    pub(super) name: String,
+    /// The names of the columns.
+    pub(super) columns: Vec<String>,
+    /// The type of each column.
+    pub(super) types: Vec<Type>,
+    /// The index of the `INTEGER PRIMARY KEY` column, when the table has one.
+    pub(super) primary_key: Option<usize>,
+    /// The value of the primary key of each row, so a new row is checked with one lookup.
+    pub(super) keys: HashSet<i64>,
+    /// The rows in the order of their inserts.
+    pub(super) rows: Vec<Vec<Cell>>,
+    /// The indexes of the table, in the order of their `CREATE INDEX`.
+    pub(super) indexes: Vec<Index>,
 }
 
 /// One table of a `FROM`.
@@ -32,6 +52,17 @@ pub(super) struct Source<'a> {
     columns: &'a [String],
     /// The index of the first column of this table in the row of all tables.
     first: usize,
+}
+
+impl<'a> Source<'a> {
+    /// A table as the one table of a statement, with its own name: the table of a `DELETE`.
+    pub(super) fn of(table: &'a Table) -> Self {
+        Source {
+            name: &table.name,
+            columns: &table.columns,
+            first: 0,
+        }
+    }
 }
 
 /// One item of the result columns of a `SELECT` with `FROM`.
@@ -115,34 +146,44 @@ fn star(sources: &[Source<'_>], table: Option<&str>) -> Result<Vec<usize>, Error
 /// Section 2.5 of https://www.sqlite.org/lang_select.html: "For the purposes of detecting
 /// duplicate rows, two NULL values are considered to be equal."
 /// The values compare by their exact numbers, as `=` does, so a real number that is exactly
-/// an integer has the key of that integer.
+/// an integer has the key of that integer. Only a unique index makes the key of a text.
 /// Measurements: `docs/sqlite-measurements.md`, section `Key`.
 #[derive(PartialEq, Eq, Hash)]
-enum Key {
+pub(super) enum Key {
     Null,
     Integer(i64),
     /// The bits of a real number that is not exactly an integer.
     Real(u64),
+    Text(Arc<str>),
 }
 
-fn key(value: Option<Num>) -> Key {
+pub(super) fn key(value: &Cell) -> Key {
     /// 2 to the power 63. A whole real number below it and not below its negative is exactly
     /// one integer, so the cast is exact.
     const LIMIT: f64 = 9_223_372_036_854_775_808.0;
     match value {
-        None => Key::Null,
-        Some(Num::Int(integer)) => Key::Integer(integer),
-        Some(Num::Real(real)) if real.fract() == 0.0 && (-LIMIT..LIMIT).contains(&real) => {
-            Key::Integer(real as i64)
+        Cell::Null => Key::Null,
+        Cell::Int(integer) => Key::Integer(*integer),
+        Cell::Real(real) if real.fract() == 0.0 && (-LIMIT..LIMIT).contains(real) => {
+            Key::Integer(*real as i64)
         }
-        Some(Num::Real(real)) => Key::Real(real.to_bits()),
+        Cell::Real(real) => Key::Real(real.to_bits()),
+        Cell::Text(text) => Key::Text(Arc::clone(text)),
     }
+}
+
+/// One value of a list of the `VALUES` of an `INSERT`.
+pub(super) enum Entry<'a> {
+    /// An expression: its place in the tree of the parser.
+    Expr(Id),
+    /// A string literal that is the whole value: the text between its two outer `'`.
+    Text(&'a str),
 }
 
 impl<'a> Parser<'a> {
     /// A name that is not a keyword of SQLite: the name of a table, of a column or an alias.
     /// SQLite accepts some keywords as a name. No keyword is a name here.
-    fn name(&mut self) -> Result<&'a str, Error> {
+    pub(super) fn name(&mut self) -> Result<&'a str, Error> {
         match self.peek() {
             Some(Token::Word(word)) if !is_keyword(word) => {
                 self.pos += 1;
@@ -246,7 +287,13 @@ impl<'a> Parser<'a> {
                 width += columns.len();
                 items.push(Item::Columns(columns));
             } else {
-                items.push(Item::Expr(self.checked(true)?));
+                // An item that is only a column is a copy of its value, so it can be a text.
+                // Parentheses are not in the tree, so `(x)` is such an item too.
+                let id = self.checked(true)?;
+                items.push(match self.tree.get(id) {
+                    Expr::Start(Start::Column { index, .. }) => Item::Columns(vec![*index]),
+                    _ => Item::Expr(id),
+                });
                 width += 1;
                 // The alias has no effect on the result.
                 let has_as = self.keyword("AS");
@@ -273,13 +320,31 @@ impl<'a> Parser<'a> {
     /// `( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}`, to the end of the statement.
     /// The parser is after `VALUES`. Adds one list to `lists` for each `(`, with the trees
     /// of its values, and computes no value. `columns` is the number of values of a list.
-    /// At an error, `lists` has each value that the parser read before it, so the caller
-    /// knows the values that are before the error in the statement.
+    /// At an error, `lists` has each value that the parser read before it.
+    /// A string literal is a value only when it is the whole value. In an expression it is
+    /// the error of `Parser::unary`.
     fn value_lists(
         &mut self,
         table: &str,
         columns: usize,
-        lists: &mut Vec<Vec<Id>>,
+        lists: &mut Vec<Vec<Entry<'a>>>,
+    ) -> Result<(), Error> {
+        self.counted_lists(lists, &mut |values| {
+            if values == columns {
+                return Ok(());
+            }
+            Err(Error(format!(
+                "table {table} has {columns} columns but {values} values were supplied"
+            )))
+        })
+    }
+
+    /// The work of `value_lists`. `counted` gets the number of values of each list at its
+    /// `)`, and its error stops the parser there.
+    fn counted_lists(
+        &mut self,
+        lists: &mut Vec<Vec<Entry<'a>>>,
+        counted: &mut dyn FnMut(usize) -> Result<(), Error>,
     ) -> Result<(), Error> {
         loop {
             if self.peek() != Some(Token::LeftParen) {
@@ -289,9 +354,18 @@ impl<'a> Parser<'a> {
             lists.push(Vec::new());
             let mut values = 0;
             loop {
-                let id = self.checked(true)?;
+                let after = self.tokens.get(self.pos + 1);
+                let entry = match self.peek() {
+                    Some(Token::Text(raw))
+                        if matches!(after, Some(Token::Comma | Token::RightParen)) =>
+                    {
+                        self.pos += 1;
+                        Entry::Text(raw)
+                    }
+                    _ => Entry::Expr(self.checked(true)?),
+                };
                 if let Some(list) = lists.last_mut() {
-                    list.push(id);
+                    list.push(entry);
                 }
                 values += 1;
                 match self.peek() {
@@ -301,11 +375,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.pos += 1;
-            if values != columns {
-                return Err(Error(format!(
-                    "table {table} has {columns} columns but {values} values were supplied"
-                )));
-            }
+            counted(values)?;
             if self.peek() != Some(Token::Comma) {
                 break;
             }
@@ -326,11 +396,151 @@ fn find<'a>(tables: &'a [Table], name: &str) -> Option<&'a Table> {
         .find(|table| table.name.eq_ignore_ascii_case(name))
 }
 
-/// Runs `CREATE TABLE <name> ( <column> INTEGER {, <column> INTEGER} )`.
+impl<'a> Parser<'a> {
+    /// The rows of the lists of a `VALUES`, one value for each entry.
+    /// A value has no column in it, so it is computed with no row. The error is the first
+    /// value of the statement that the engine did not compute: `Deferred::computed` has it.
+    pub(super) fn computed(&self, lists: &[Vec<Entry<'a>>]) -> Result<Vec<Vec<Cell>>, Error> {
+        let mut rows = Vec::with_capacity(lists.len());
+        for list in lists {
+            let mut row = Vec::with_capacity(list.len());
+            for entry in list {
+                row.push(match entry {
+                    Entry::Text(raw) => Cell::Text(Arc::from(string_text(raw))),
+                    Entry::Expr(id) => {
+                        let mut compute = Compute::new(&self.tree);
+                        let value = compute.value(*id);
+                        if let Some(error) = compute.deferred.first() {
+                            return Err(error);
+                        }
+                        Cell::of(value)
+                    }
+                });
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// The type of a column: `INTEGER`, `FLOAT`, `TEXT` or `VARCHAR ( <n> )`.
+    /// Each other type name and no type name are errors here. SQLite accepts them.
+    /// Measurements: `docs/sqlite-measurements.md`, section `create`.
+    fn column_type(&mut self) -> Result<Type, Error> {
+        if self.keyword("INTEGER") {
+            Ok(Type::Integer)
+        } else if self.keyword("FLOAT") {
+            Ok(Type::Float)
+        } else if self.keyword("TEXT") {
+            Ok(Type::Text)
+        } else if self.keyword("VARCHAR") {
+            // `( <n> )` with `<n>` an integer literal. The parser stops at the first token
+            // that is another one.
+            for expected in 0..3 {
+                let right = matches!(
+                    (expected, self.peek()),
+                    (0, Some(Token::LeftParen))
+                        | (1, Some(Token::Integer(_)))
+                        | (2, Some(Token::RightParen))
+                );
+                if !right {
+                    return Err(self.unexpected());
+                }
+                self.pos += 1;
+            }
+            Ok(Type::Text)
+        } else {
+            Err(self.unexpected())
+        }
+    }
+}
+
+/// The error of SQLite for a row that has the values of another row in `columns`: the
+/// primary key column, or the columns of a unique index.
+/// Measurements: `docs/sqlite-measurements.md`, section `add_rows`.
+pub(super) fn unique_failed(table: &Table, columns: &[usize]) -> Error {
+    let names: Vec<String> = columns
+        .iter()
+        .map(|column| format!("{}.{}", table.name, table.columns[*column]))
+        .collect();
+    Error(format!("UNIQUE constraint failed: {}", names.join(", ")))
+}
+
+/// The value that a column of the type `ty` stores for `value`, as SQLite stores it.
+/// `primary` is true for the `INTEGER PRIMARY KEY` column. A text in an `INTEGER` or `FLOAT`
+/// column, a number in a `TEXT` column, and a NULL or a real number in the primary key
+/// column are errors here. SQLite stores a value for each of them but one.
+/// Measurements: `docs/sqlite-measurements.md`, section `store`.
+fn store(ty: Type, primary: bool, value: Cell) -> Result<Cell, Error> {
+    /// 2 to the power 63. A whole real number between its negative and it is one integer.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    let unsupported = |what: &str| Err(Error(format!("{what} is not supported")));
+    match (ty, value) {
+        (_, Cell::Null) if primary => unsupported("NULL in an INTEGER PRIMARY KEY column"),
+        (_, Cell::Real(_)) if primary => {
+            unsupported("a real number in an INTEGER PRIMARY KEY column")
+        }
+        (_, Cell::Null) => Ok(Cell::Null),
+        (Type::Integer, Cell::Int(integer)) => Ok(Cell::Int(integer)),
+        (Type::Integer, Cell::Real(real))
+            if real.fract() == 0.0 && real > -LIMIT && real < LIMIT =>
+        {
+            Ok(Cell::Int(real as i64))
+        }
+        (Type::Integer | Type::Float, Cell::Real(real)) => Ok(Cell::Real(real)),
+        (Type::Float, Cell::Int(integer)) => Ok(Cell::Real(integer as f64)),
+        (Type::Text, Cell::Text(text)) => Ok(Cell::Text(text)),
+        (Type::Integer | Type::Float, Cell::Text(_)) => {
+            unsupported("text in a column of the type INTEGER or FLOAT")
+        }
+        (Type::Text, Cell::Int(_) | Cell::Real(_)) => {
+            unsupported("a number in a column of the type TEXT or VARCHAR")
+        }
+    }
+}
+
+/// Adds `rows` to the table. Each row has one value for each column, in their order.
+/// When one row is an error, the table gets no row. A row with the primary key value of
+/// another row is the error of SQLite, and that check is before `NewKeys::check` for the
+/// unique indexes. It is one lookup in `Table::keys`: it does not read the rows.
+/// Measurements: `docs/sqlite-measurements.md`, section `add_rows`.
+pub(super) fn add_rows(table: &mut Table, rows: Vec<Vec<Cell>>) -> Result<(), Error> {
+    let mut stored = Vec::with_capacity(rows.len());
+    // The primary key values and the index keys of the rows of this statement.
+    let mut keys = HashSet::new();
+    let mut index_keys = NewKeys::of(table);
+    for row in rows {
+        let row = row
+            .into_iter()
+            .enumerate()
+            .map(|(column, value)| {
+                store(
+                    table.types[column],
+                    table.primary_key == Some(column),
+                    value,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(column) = table.primary_key
+            && let Cell::Int(key) = row[column]
+            && (table.keys.contains(&key) || !keys.insert(key))
+        {
+            return Err(unique_failed(table, &[column]));
+        }
+        index_keys.check(table, &row)?;
+        stored.push(row);
+    }
+    // Each row of the statement is right, so the statement adds all of them.
+    index_keys.commit(table);
+    table.keys.extend(keys);
+    table.rows.append(&mut stored);
+    Ok(())
+}
+
+/// Runs `CREATE TABLE <name> ( <column> <type> [PRIMARY KEY] {, <column> <type>} )`.
+/// `Parser::column_type` has the types. `PRIMARY KEY` is for one `INTEGER` column at most.
 /// Each other form of https://www.sqlite.org/lang_createtable.html is an error here, also
-/// where SQLite makes a table. A name that is a keyword of SQLite is an error for the table
-/// and for a column. A table name that exists, a column name two times and a table name
-/// that starts with `sqlite_` are errors, as in SQLite.
+/// where SQLite makes a table. A table name that exists, a column name two times and a
+/// table name that starts with `sqlite_` are errors, as in SQLite.
 /// Measurements: `docs/sqlite-measurements.md`, section `create`.
 pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
@@ -351,15 +561,35 @@ pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<
     }
     parser.pos += 1;
     let mut columns: Vec<String> = Vec::new();
+    let mut types = Vec::new();
+    let mut primary_key = None;
     loop {
         let column = parser.name()?;
-        if !parser.keyword("INTEGER") {
+        let ty = parser.column_type()?;
+        let primary = parser.keyword("PRIMARY");
+        if primary && !parser.keyword("KEY") {
             return Err(parser.unexpected());
         }
         if columns.iter().any(|c| c.eq_ignore_ascii_case(column)) {
             return Err(Error(format!("duplicate column name: {column}")));
         }
+        if primary {
+            // SQLite makes a table for a primary key of another type. Its rules for the
+            // values of such a column are not built.
+            if ty != Type::Integer {
+                return Err(Error(
+                    "PRIMARY KEY on a column that is not INTEGER is not supported".to_string(),
+                ));
+            }
+            if primary_key.is_some() {
+                return Err(Error(format!(
+                    "table \"{name}\" has more than one primary key"
+                )));
+            }
+            primary_key = Some(columns.len());
+        }
         columns.push(column.to_string());
+        types.push(ty);
         match parser.peek() {
             Some(Token::Comma) => parser.pos += 1,
             Some(Token::RightParen) => break,
@@ -373,75 +603,152 @@ pub(super) fn create(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<
     if find(tables, name).is_some() {
         return Err(Error(format!("table {name} already exists")));
     }
+    if index::find(tables, name).is_some() {
+        return Err(Error(format!("there is already an index named {name}")));
+    }
     tables.push(Table {
         name: name.to_string(),
         columns,
+        types,
+        primary_key,
+        keys: HashSet::new(),
         rows: Vec::new(),
+        indexes: Vec::new(),
     });
     Ok(())
 }
 
-/// Runs `INSERT INTO <name> VALUES ( <expr> {, <expr>} ) {, ( <expr> {, <expr>} )}`.
-/// Each other form of https://www.sqlite.org/lang_insert.html is an error here, also where
-/// SQLite adds a row. A value is an integer or NULL, and a real value is an error.
-/// Each list has one value for each column. When one row is an error, no row is added.
-/// An aggregate function in a value is an error: `Rules::aggregate` has the rule.
+/// The columns of the list of an `INSERT`, as indexes of the columns of the table.
+/// The parser is at the `(`. A name that is no column of the table is the error of SQLite.
 /// Measurements: `docs/sqlite-measurements.md`, section `insert`.
-pub(super) fn insert(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(), Error> {
+fn insert_columns(parser: &mut Parser<'_>, table: &Table) -> Result<Vec<usize>, Error> {
+    parser.pos += 1;
+    let mut targets = Vec::new();
+    loop {
+        let column = parser.name()?;
+        let found = table
+            .columns
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(column));
+        let Some(found) = found else {
+            return Err(Error(format!(
+                "table {} has no column named {column}",
+                table.name
+            )));
+        };
+        targets.push(found);
+        match parser.peek() {
+            Some(Token::Comma) => parser.pos += 1,
+            Some(Token::RightParen) => break,
+            _ => return Err(parser.unexpected()),
+        }
+    }
+    parser.pos += 1;
+    Ok(targets)
+}
+
+/// Runs `INSERT INTO <name> [( <column> {, <column>} )] (VALUES <lists> | <select>)`.
+/// A value of a list is an expression or a string literal, and `<select>` is each `SELECT`
+/// that the engine runs. Each other form of https://www.sqlite.org/lang_insert.html is an
+/// error here. A column that the list does not name gets NULL. `store` has the rule for a
+/// value and the type of its column, and `add_rows` adds all rows or none.
+/// Measurements: `docs/sqlite-measurements.md`, section `insert`.
+pub(super) fn insert(
+    tables: &mut [Table],
+    limits: &mut Limits,
+    tokens: Vec<Token<'_>>,
+) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
     if !(parser.keyword("INSERT") && parser.keyword("INTO")) {
         return Err(parser.unexpected());
     }
     let name = parser.name()?;
-    let table = tables
-        .iter_mut()
-        .find(|table| table.name.eq_ignore_ascii_case(name));
-    let Some(table) = table else {
+    let at = tables
+        .iter()
+        .position(|table| table.name.eq_ignore_ascii_case(name));
+    let Some(at) = at else {
         return Err(Error(format!("no such table: {name}")));
     };
-    if !parser.keyword("VALUES") {
-        return Err(parser.unexpected());
-    }
-    // The statement is parsed to its end or to its first error, and then the values are
-    // computed: the trees of the values, and the error that stopped the parser.
-    let mut lists = Vec::new();
-    let stopped = parser
-        .value_lists(&table.name, table.columns.len(), &mut lists)
-        .err();
-    // The first error of arithmetic of the statement. `Deferred::computed` has the rule.
-    let mut deferred = None;
-    // A value has no column in it, so it is computed with no row. `lists` has only the
-    // values before the error of the parser, so a real value is an error before that
-    // error, as it is before each other error that is after it in the statement.
-    let mut rows = Vec::new();
-    for list in &lists {
-        let mut row = Vec::new();
-        for id in list {
-            let mut compute = Compute::new(&parser.tree);
-            let value = compute.value(*id);
-            deferred = deferred.or(compute.deferred.first());
-            row.push(match value {
-                None => None,
-                Some(Num::Int(integer)) => Some(integer),
-                Some(Num::Real(_)) => {
-                    return Err(Error(
-                        "a real value in an INSERT is not supported".to_string(),
-                    ));
-                }
-            });
+    let table = &tables[at];
+    let targets = if parser.peek() == Some(Token::LeftParen) {
+        let targets = insert_columns(&mut parser, table)?;
+        // SQLite gives a new number to a primary key that the list does not name.
+        if let Some(primary) = table.primary_key
+            && !targets.contains(&primary)
+        {
+            return Err(Error(
+                "an INSERT with a column list that does not name the INTEGER PRIMARY KEY \
+                 column is not supported"
+                    .to_string(),
+            ));
         }
-        rows.push(row);
-    }
-    if let Some(error) = stopped {
-        return Err(error);
-    }
-    // A value that the engine did not compute.
-    if let Some(error) = deferred {
-        return Err(error);
-    }
-    // Each row of the statement is right, so the statement adds all of them.
-    table.rows.append(&mut rows);
-    Ok(())
+        Some(targets)
+    } else {
+        None
+    };
+    // The number of values that each row must have, and the error of SQLite for a row
+    // with `values` values.
+    let width = targets.as_ref().map_or(table.columns.len(), Vec::len);
+    let wrong_width = |values: usize| match targets {
+        Some(_) => Error(format!("{values} values for {width} columns")),
+        None => Error(format!(
+            "table {} has {width} columns but {values} values were supplied",
+            table.name
+        )),
+    };
+    // The statement is parsed to its end, and then the values are computed. An error of the
+    // syntax or of the names is the error of the statement before each error of a value.
+    let rows = if parser.keyword("VALUES") {
+        let mut lists = Vec::new();
+        if targets.is_none() {
+            parser.value_lists(&table.name, width, &mut lists)?;
+        } else {
+            let mut counts = Vec::new();
+            parser.counted_lists(&mut lists, &mut |values| {
+                counts.push(values);
+                Ok(())
+            })?;
+            if counts.iter().any(|count| Some(count) != counts.first()) {
+                let error = "all VALUES must have the same number of terms";
+                return Err(Error(error.to_string()));
+            }
+            if let Some(values) = counts.first().filter(|values| **values != width) {
+                return Err(wrong_width(*values));
+            }
+        }
+        parser.computed(&lists)?
+    } else if parser.at("SELECT") {
+        // The rows of the `SELECT` are read before the table gets a row, so a `SELECT`
+        // that reads the table of the `INSERT` reads the rows of before the statement.
+        // A wrong number of result columns is the error before the `SELECT` reads a row.
+        let select = parser.tokens[parser.pos..].to_vec();
+        super::query(tables, limits, select, &|values| {
+            if values == width {
+                Ok(())
+            } else {
+                Err(wrong_width(values))
+            }
+        })?
+    } else {
+        return Err(parser.unexpected());
+    };
+    // Each value goes to the column with its name. When the list names a column two times,
+    // SQLite takes the first value for it.
+    let rows = match &targets {
+        None => rows,
+        Some(targets) => rows
+            .into_iter()
+            .map(|row| {
+                (0..table.columns.len())
+                    .map(|column| match targets.iter().position(|t| *t == column) {
+                        Some(from) => row[from].clone(),
+                        None => Cell::Null,
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    add_rows(&mut tables[at], rows)
 }
 
 /// Runs `SELECT [ALL | DISTINCT] <items> FROM <tables> [WHERE <expr>]`.
@@ -456,6 +763,26 @@ pub(super) fn select_from<'a>(
     tokens: Vec<Token<'a>>,
     from_at: usize,
 ) -> Result<Vec<Vec<Value>>, Error> {
+    let rows = select_cells(tables, limits, tokens, from_at, &|_| Ok(()))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row.into_iter().map(Cell::value).collect())
+        .collect())
+}
+
+/// The work of `select_from`: the rows as cells. `columns` gets the number of result columns
+/// after the errors of the syntax and of the names, and before the `SELECT` reads a row.
+/// A column with a text value gives its text when the item is only that column or a `*`.
+/// In each other place a text value is the error of `text_in_expression`, also in a row of
+/// a `DISTINCT`. SQLite gives a value there.
+/// Measurements: `docs/sqlite-measurements.md`, sections `select_from` and `insert`.
+pub(super) fn select_cells<'a>(
+    tables: &'a [Table],
+    limits: &mut Limits,
+    tokens: Vec<Token<'a>>,
+    from_at: usize,
+    columns: &dyn Fn(usize) -> Result<(), Error>,
+) -> Result<Vec<Vec<Cell>>, Error> {
     let end = tokens.len();
     let mut parser = Parser::new(tokens);
     if !parser.keyword("SELECT") {
@@ -491,6 +818,14 @@ pub(super) fn select_from<'a>(
 
     // A table with no row makes the product 0, also when the product of the other tables
     // does not fit the type. That SELECT reads no row combination, so no limit stops it.
+    let width: usize = items
+        .iter()
+        .map(|item| match item {
+            Item::Columns(columns) => columns.len(),
+            Item::Expr(_) => 1,
+        })
+        .sum();
+    columns(width)?;
     let mut result = Vec::new();
     if picked.iter().any(|table| table.rows.is_empty()) {
         return Ok(result);
@@ -518,24 +853,20 @@ pub(super) fn select_from<'a>(
             for item in &items {
                 match item {
                     Item::Columns(columns) => {
-                        row.extend(
-                            columns
-                                .iter()
-                                .map(|index| compute.row[*index].map(Num::Int)),
-                        );
+                        row.extend(columns.iter().map(|index| compute.row[*index].clone()));
                     }
-                    Item::Expr(id) => row.push(compute.needed(*id)?),
+                    Item::Expr(id) => row.push(Cell::of(compute.needed(*id)?)),
                 }
             }
-            if !distinct || seen.insert(row.iter().copied().map(key).collect::<Vec<_>>()) {
+            // SQLite compares the text of two rows of a `DISTINCT`. That is not built.
+            if distinct && row.iter().any(|cell| matches!(cell, Cell::Text(_))) {
+                return Err(text_in_expression());
+            }
+            if !distinct || seen.insert(row.iter().map(key).collect::<Vec<_>>()) {
                 // The statement stops at the first row above the limit, so the result and
                 // the set of `DISTINCT` do not grow with the number of row combinations.
                 limits.result_rows(result.len() + 1)?;
-                result.push(
-                    row.into_iter()
-                        .map(|value| value.map_or(Value::Null, Num::value))
-                        .collect(),
-                );
+                result.push(row);
             }
         }
         // The next combination of rows, or the end after the last one.
@@ -555,4 +886,8 @@ pub(super) fn select_from<'a>(
 }
 
 #[cfg(test)]
+mod insert_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod typed_tests;

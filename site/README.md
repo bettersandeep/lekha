@@ -154,6 +154,8 @@ One run has two limits. The server of `server/` has the same two numbers, so "Ru
 - 100,000 row combinations for all `SELECT`s of the script together. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables: 3 tables of 10 rows each are 1,000. A `SELECT` that takes the count above the limit is an error before it reads a row.
 - 1,000 rows for the result of a `SELECT`. A result with more rows is an error, also for a `SELECT` that is not the last statement.
 
+The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other `SELECT` does.
+
 The list "Examples that work" has two scripts with a table: the first one makes a table, adds three rows and reads them with `WHERE`, and the last one reads two tables with `CROSS JOIN`.
 On load, the box holds the first example, and the page runs it.
 The list "Examples that are not built yet" has `ORDER BY` on a table.
@@ -166,7 +168,7 @@ It exports three functions by hand: `alloc`, `dealloc` and `run`.
 The `unsafe` code for the shared memory is only in `wasm/src/lib.rs`.
 `run` takes a SQL script of 2,000 bytes at most and returns JSON: `{"ok":true,"rows":[["3",null]]}` or `{"ok":false,"error":"..."}`.
 It calls `Database::execute_script` on a new database, with the two limits above.
-Each value is a string, so a large integer keeps each digit, and NULL is `null`.
+Each value is a string, so a large integer keeps each digit, a text value of a table is that text, and NULL is `null`.
 A panic of the engine is a trap in WebAssembly.
 `site.js` catches the trap, shows an error, and makes a new instance for the next run.
 Each run has a number, and the page shows an answer only when it is the answer of the newest run.

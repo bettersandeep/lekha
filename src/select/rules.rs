@@ -99,6 +99,10 @@ impl Rules<'_, '_> {
                 zero: *integer == 0,
                 constant: true,
             }),
+            // A real literal is a leaf, as an integer literal is. Its height is not measured.
+            // The real literal `0.0` is not taken as the literal 0 of an `AND`, so such an
+            // `AND` has the height of an operator: that gives an error and never a value.
+            Start::Real(_) => Ok(Shape::leaf(true)),
             Start::Null => Ok(Shape::leaf(true)),
             Start::Column { with_table, .. } => {
                 if *with_table {

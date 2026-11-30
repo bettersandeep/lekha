@@ -306,9 +306,9 @@ mod tests {
             answer(b"SELECT AVG(7), CAST(7 AS REAL) / 2, CAST(1 AS REAL) / 3"),
             r#"{"ok":true,"rows":[["7.0","3.5","0.333333333333333"]]}"#
         );
-        // A real literal is not built, and a result that is not finite is an error.
+        // The real literal `1.` is not built, and a result that is not finite is an error.
         assert_eq!(
-            answer(b"SELECT 1.5"),
+            answer(b"SELECT 1."),
             r#"{"ok":false,"error":"unsupported character at byte 8"}"#
         );
         let seventeen = ["CAST(9223372036854775807 AS REAL)"; 17].join(" * ");

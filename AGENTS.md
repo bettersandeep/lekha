@@ -56,17 +56,17 @@ docker run --rm --network none -v "$PWD":/src:ro rust:1.96.1 sh -c 'cp -r /src /
 
 ### 3. The test data is not yours to change
 
-- Scope: `tests/slt/**/*.test`, `tests/slt/SHA256SUMS`, `tests/slt.rs`, `ci/`, `.github/`, `yantra/`, `.claude/skills/unseen-check/`.
+- Scope: `tests/slt/**/*.test`, `tests/slt/SHA256SUMS`, `tests/slt.rs`, `ci/`, `ci/compare/`, `tests/compare/` but not its baseline, `.github/`, `yantra/`, `.claude/skills/unseen-check/`.
 - Rule: a ticket for the engine does not edit a test file, the checksum file or the harness. If the harness is wrong, that is a separate ticket.
 - Reason: the score is the one number that this project trusts. A change that raises the score by a change to the thing that measures it is worse than no change.
-- Check: `ci/guard.sh` compares the list of test files with the list in `tests/slt/SHA256SUMS`, path by path, and each file with its checksum. In a pull request it also fails when one change touches the code (`src/`, `Cargo.toml`, `Cargo.lock`, `server/`, `site/`) and the things that measure it (`tests/slt/` but not the baseline, `tests/slt.rs`, `.github/`, `ci/`, `yantra/`, `.claude/skills/unseen-check/`). A pull request that changes only the measuring side is not stopped by a check. A person reads those.
+- Check: `ci/guard.sh` compares the list of test files with the list in `tests/slt/SHA256SUMS`, path by path, and each file with its checksum. In a pull request it also fails when one change touches the code (`src/`, `Cargo.toml`, `Cargo.lock`, `server/`, `site/`) and the things that measure it (`tests/slt/` but not the baseline, `tests/slt.rs`, `tests/compare/` but not the baseline, `.github/`, `ci/` with `ci/compare/`, `yantra/`, `.claude/skills/unseen-check/`). A pull request that changes only the measuring side is not stopped by a check. A person reads those.
 
 ### 4. The baseline is the measured number
 
-- Scope: `tests/slt/baseline.txt`.
-- Rule: write the exact number that the test prints. The number goes up or stays the same. A pull request that lowers it says why in its description.
+- Scope: `tests/slt/baseline.txt`, `tests/compare/baseline.txt`.
+- Rule: write the exact number that the test prints, and the exact `agree` and `wrong` numbers that `ci/compare/compare.py` prints. The number goes up or stays the same. A pull request that lowers it says why in its description.
 - Reason: the number in the repo is always the true score, so nobody has to run the tests to know it.
-- Check: the test fails when the measured count is not equal to the baseline. "It does not go down" has no automatic check yet.
+- Check: the test fails when the measured count is not equal to the baseline. `compare.py --check` fails when a measured `agree` or `wrong` number is not equal to `tests/compare/baseline.txt`. "It does not go down" has no automatic check yet.
 
 ### 5. Take SQLite's behaviour from a source, not from memory
 

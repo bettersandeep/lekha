@@ -1241,7 +1241,7 @@ def preconditions():
         # The checks use --pull never. A missing image must stop the run before a write to GitHub.
         for image in (RUST_IMAGE, GUARD_IMAGE, PYTHON_IMAGE, COMPARE_IMAGE):
             if sh(["docker", "image", "inspect", image])[0] != 0:
-                problems.append("the Docker image `%s` is not on this machine. See \"Images\" in yantra/README.md" % image)
+                problems.append("the Docker image `%s` is not on this machine. Build it with the commands of \"Images\" in yantra/README.md" % image)
     return problems
 
 

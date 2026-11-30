@@ -22,6 +22,10 @@ pub(super) struct Compute<'t, 'a> {
     pub(super) deferred: Deferred,
     /// The operators above the left operands that are in work, for each `value` that runs.
     chain: Vec<&'t After<'a>>,
+    /// `None` in a statement without `FROM`: an aggregate function sees one value there.
+    /// In a `SELECT` with `FROM` it has the value of each aggregate function that the module
+    /// `aggregate` computed, and an aggregate function with no value here is an error.
+    pub(super) aggregates: Option<Vec<(Id, Option<Num>)>>,
 }
 
 impl<'t, 'a> Compute<'t, 'a> {
@@ -31,7 +35,22 @@ impl<'t, 'a> Compute<'t, 'a> {
             row: Vec::new(),
             deferred: Deferred::default(),
             chain: Vec::new(),
+            aggregates: None,
         }
+    }
+
+    /// The value of the aggregate function at `at`, when the statement has a `FROM`.
+    fn aggregated(&mut self, at: Id) -> Option<Option<Num>> {
+        let found = self
+            .aggregates
+            .as_ref()?
+            .iter()
+            .find(|(id, _)| *id == at)
+            .map(|(_, value)| *value);
+        Some(found.unwrap_or_else(|| {
+            let error = "an aggregate function is not supported here";
+            self.deferred.computed(Err(Error(error.to_string())))
+        }))
     }
 
     /// The value of the expression `id` for the row, when a result needs it.
@@ -55,13 +74,16 @@ impl<'t, 'a> Compute<'t, 'a> {
         let base = self.chain.len();
         let tree = self.tree;
         let mut expr = tree.get(id);
+        // The place of `expr` in the tree.
+        let mut at = id;
         let mut value = loop {
             match expr {
                 Expr::After { left, rest } => {
                     self.chain.push(rest);
+                    at = *left;
                     expr = tree.get(*left);
                 }
-                Expr::Start(first) => break self.start(first),
+                Expr::Start(first) => break self.start(at, first),
             }
         };
         while self.chain.len() > base {
@@ -73,8 +95,8 @@ impl<'t, 'a> Compute<'t, 'a> {
         value
     }
 
-    /// The value of an expression that does not start with an operand.
-    fn start(&mut self, start: &Start<'_>) -> Option<Num> {
+    /// The value of an expression that does not start with an operand. `at` is its place.
+    fn start(&mut self, at: Id, start: &Start<'_>) -> Option<Num> {
         match start {
             Start::Integer(integer) => Some(Num::Int(*integer)),
             Start::Real(real) => Some(Num::Real(*real)),
@@ -104,12 +126,22 @@ impl<'t, 'a> Compute<'t, 'a> {
             },
             Start::Not(operand) => not(self.value(*operand)),
             // The number of rows. Without FROM, an aggregate function sees one row.
-            Start::CountStar { .. } => Some(Num::Int(1)),
+            // With FROM, the module `aggregate` has the value.
+            Start::CountStar { .. } => match self.aggregated(at) {
+                Some(value) => value,
+                None => Some(Num::Int(1)),
+            },
             Start::Call {
                 name,
                 function,
                 args,
+                ..
             } => {
+                if function.is_aggregate()
+                    && let Some(value) = self.aggregated(at)
+                {
+                    return value;
+                }
                 let args: Vec<_> = args.iter().map(|arg| self.value(*arg)).collect();
                 self.deferred.computed(call(name, *function, &args))
             }

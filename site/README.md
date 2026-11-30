@@ -158,7 +158,7 @@ The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other 
 
 The list "Examples that work" has two scripts with a table: the first one makes a table, adds three rows and reads them with `WHERE`, and the last one reads two tables with `CROSS JOIN`.
 On load, the box holds the first example, and the page runs it.
-The list "Examples that are not built yet" has `ORDER BY` on a table.
+The list "Examples that are not built yet" has an `UPDATE` of a table.
 A test of `wasm/` runs each example of the two lists.
 
 The engine crate forbids `unsafe` and has no dependency.

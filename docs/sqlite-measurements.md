@@ -2206,10 +2206,10 @@ statements with `ORDER BY Z`, with `Z AS z, max(f)` and with `Z AS z FROM e2` re
 and stay the error. The test
 `group_key_of_an_integer_and_a_real_number_that_no_expression_reads_gives_rows` holds them.
 The code is in the commit of the branch `limit-part-2-the-205` whose parent is commit
-43acde8: its hash is made when the runner commits it, after this text.
+1a0a862: its hash is made when the runner commits it, after this text.
 
 The measurements of ticket #205 before this paragraph have the date and no time: the files of
-that run were not kept, and the code of their rules is commit 43acde8.
+that run were not kept, and the code of their rules is commit 1a0a862.
 
 The engine keeps one entry for each group, with one row combination: the test
 `groups_are_made_in_one_pass` makes 10 groups of 100,000 row combinations.
@@ -2339,7 +2339,7 @@ primary key, an index and two tables the error stays, as for two rows with the m
   statements of this section and not from generated tables.
   The review of the pull request found that the first code of `Bare::step` for a value that
   the function saw before came before the measurement that showed the rule. The code of
-  commit 43acde8 has the rule of these measurements. Measured again with `yt sqlite` on
+  commit 1a0a862 has the rule of these measurements. Measured again with `yt sqlite` on
   30 Nov 2026, file `.yt/f4.sql`, start 17:48:52 UTC: `d`, `d2`, `d3` and `d5` give the rows
   above, each one.
 
@@ -3190,7 +3190,7 @@ tables do not change while a statement runs, so `Plan::key_orders` makes the ord
 in the first run with a `LIMIT` and keeps it in the plan, and each other run reads it. The
 test `plan_makes_the_order_of_the_key_one_time_for_each_run_of_a_subquery` holds the rows
 above and that the second call gives the same list. The code is in the commit of the branch
-`limit-part-2-the-205` whose parent is commit 43acde8.
+`limit-part-2-the-205` whose parent is commit 1a0a862.
 
 ### GROUP BY with no ORDER BY
 
@@ -3505,7 +3505,7 @@ The review of the pull request of ticket #205 found that the rule above is not t
 SQLite when a term of the `GROUP BY` is the `INTEGER PRIMARY KEY` of a table: on
 `p(id INTEGER PRIMARY KEY, v INTEGER)` with `(1, 7)`, `(2, 8)`, `(3, 9)`,
 `SELECT id, count(*) FROM p GROUP BY id ORDER BY count(*) DESC LIMIT 1` gives `(1, 1)` in
-SQLite, and the code of commit 43acde8 gave `(3, 1)`. `EXPLAIN QUERY PLAN` of it is
+SQLite, and the code of commit 1a0a862 gave `(3, 1)`. `EXPLAIN QUERY PLAN` of it is
 `SCAN p` and `USE TEMP B-TREE FOR ORDER BY`, with no temporary B-tree for the `GROUP BY`:
 SQLite reads the table in the order of the key and makes no sort for the groups.
 
@@ -3546,7 +3546,7 @@ of that key, and with more terms the terms are ascending, the rule above.
 On `p` and the tables `q` and `g` of the section `same_order`, file `.yt/t3.sql` (17:49:18):
 - `SELECT id, count(*) FROM q GROUP BY id ORDER BY count(*) DESC LIMIT 2 OFFSET 1` gives
   `(0, 1)`, `(2, 1)`, and `SELECT v, id FROM q GROUP BY v, id LIMIT 3` gives `(NULL, -3)`,
-  `(3, 0)`, `(2, 2)`. The code of commit 43acde8 gave `(NULL, -3)`, `(1, 5)`, `(1, 9)` for the
+  `(3, 0)`, `(2, 2)`. The code of commit 1a0a862 gave `(NULL, -3)`, `(1, 5)`, `(1, 9)` for the
   second one, the order of the terms: a wrong value with no `ORDER BY` too.
 - `SELECT id, v FROM q GROUP BY id, v ORDER BY count(*) DESC, max(v) DESC LIMIT 3` gives
   `(0, 3)`, `(2, 2)`, `(7, 2)`, `SELECT id FROM q WHERE v > 0 GROUP BY id ORDER BY sum(v) DESC
@@ -3565,7 +3565,7 @@ Here: `Grouping::key_order` finds the term, and `Grouping::directions` gives
 to other terms of two or more tables with a `DESC` is `None`, the error of a cut that is not
 sure. The test `limit_on_groups_of_a_primary_key_reads_the_groups_in_the_order_of_the_key`
 holds the rows above. The code is in the commit of the branch `limit-part-2-the-205` whose
-parent is commit 43acde8.
+parent is commit 1a0a862.
 
 ## Top
 

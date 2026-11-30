@@ -1,6 +1,6 @@
 # How complete is lekha, against SQLite's whole test suite
 
-Measured on 30 Nov 2026, on the engine at commit `7cd21e1`.
+Measured on 30 Nov 2026, on the engine at commit `9a79383`.
 
 SQLite's sqllogictest suite has 622 test files in 14 parts, 1.1 GB in total.
 This file is the measure for 618 of them, with the harness that makes the score.

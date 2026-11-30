@@ -10,7 +10,7 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 |---|---|
 | Score on the test files in the repo | **290,617 of 307,849** records of 47 SQLite test files give the same answer as SQLite. `cargo test` prints it |
 | Score on SQLite's whole test suite | **5,799,855 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.31%. 413 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
-| Test files that the agents never saw | **40,048 of 40,048** records of four files, with 0 wrong values, on `main` at `7cd21e1`. The check of `.claude/skills/unseen-check/` runs two of the files. A person runs the other two by hand with the same harness |
+| Test files that the agents never saw | **40,048 of 40,048** records of four files, with 0 wrong values, on `main` at `9a79383`. The check of `.claude/skills/unseen-check/` runs two of the files. A person runs the other two by hand with the same harness |
 | Generated SQL compared with real SQLite | **2,736 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,149 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |
 | Code | Rust, with no dependencies |

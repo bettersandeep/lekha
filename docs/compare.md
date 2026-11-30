@@ -136,10 +136,13 @@ The rows of a multiset are sorted first, so the number counts the sorted rows.
 
 ## Write the baseline
 
-Build lekha, then write the `compare:` lines of the gate set as the baseline:
+Build lekha for Linux in the Rust container, then write the `compare:` lines of the gate set as the baseline.
+A build on a Mac does not run in the Python container.
 
 ```
-docker run --rm --network none -v "$PWD":/src:ro python:3.13-slim python3 /src/ci/compare/compare.py --lekha /src/target/release/lekha | sed -n 's/^compare: \([a-z]*\) agree \([0-9]*\) wrong \([0-9]*\) .*/\1 \2 \3/p' > tests/compare/baseline.txt
+mkdir -p target/release
+docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release":/out yantra-rust:1.96.1 sh -c 'cp -r /src /tmp/w && cd /tmp/w && cargo build --release --locked --offline && cp target/release/lekha /out/lekha'
+docker run --rm --network none -v "$PWD":/src:ro python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50 python3 /src/ci/compare/compare.py --lekha /src/target/release/lekha | sed -n 's/^compare: \([a-z]*\) agree \([0-9]*\) wrong \([0-9]*\) .*/\1 \2 \3/p' > tests/compare/baseline.txt
 ```
 
 An engine pull request that raises `agree` writes the new number with the same command.

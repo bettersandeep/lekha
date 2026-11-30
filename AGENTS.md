@@ -32,17 +32,21 @@ To see the first 20 failing test records with the SQL, the expected result and t
 SLT_FAILURES=20 cargo test --test slt -- --nocapture
 ```
 
-To run the harness on SQLite's whole sqllogictest suite, with the 618 files of `tests/slt/FULLSUITE.SHA256` in a folder outside the repo:
+To run the harness on SQLite's whole sqllogictest suite, with the 618 files of `tests/slt/FULLSUITE.SHA256` in a folder outside the repo.
+`yantra/README.md`, section "The whole suite", has the commands that make that folder:
 
 ```
 SLT_DIR=<folder> SLT_BASELINE=tests/slt/fullsuite.txt cargo test --release --test slt -- --exact slt --nocapture
 ```
 
-To run without a local Rust install (no network, read-only source):
+To run without a local Rust install (no network, read-only source), build the image one time and use it:
 
 ```
-docker run --rm --network none -v "$PWD":/src:ro rust:1.96.1 sh -c 'cp -r /src /tmp/w && cd /tmp/w && cargo test --offline -- --nocapture'
+docker build -t yantra-rust:1.96.1 -f yantra/rust.Dockerfile yantra
+docker run --rm --network none -v "$PWD":/src:ro yantra-rust:1.96.1 sh -c 'cp -r /src /tmp/w && cd /tmp/w && cargo test --locked --offline -- --nocapture'
 ```
+
+The plain image `rust:1.96.1` does not work for this: it has no rustfmt and no clippy, which `rust-toolchain.toml` asks for, and it cannot download them with no network.
 
 ## Rules
 

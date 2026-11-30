@@ -8,10 +8,9 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 
 | | |
 |---|---|
-| Score on expressions and tables | **20,024 of 20,024** records of two SQLite test files give the same answer as SQLite |
-| Score on aggregates and `GROUP BY`, in work | 19,940 of 20,024 records of two more SQLite test files |
+| Score on the test files in the repo | **290,617 of 307,849** records of 47 SQLite test files give the same answer as SQLite. `cargo test` prints it |
 | Score on SQLite's whole test suite | **5,799,855 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.31%. 413 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
-| Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
+| Test files that the agents never saw | **40,048 of 40,048** records of four files, with 0 wrong values, on `main` at `7cd21e1`. The check of `.claude/skills/unseen-check/` runs two of the files. A person runs the other two by hand with the same harness |
 | Generated SQL compared with real SQLite | **2,736 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,149 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |
 | Code | Rust, with no dependencies |
@@ -42,16 +41,37 @@ From the source, with Rust 1.96.1:
 
 ```
 git clone https://github.com/bettersandeep/lekha && cd lekha
-cargo test --locked
+cargo test --locked -- --nocapture
 ```
 
-The test prints the score of each test file, for example `slt: random/expr/slt_good_0.test 10012/10012`.
+The test prints the score of each test file, for example `slt: random/expr/slt_good_0.test 10012/10012`, and the line `slt total:`.
+It takes about 2 minutes.
 
-As a library:
+From the source, with Docker and no Rust on the machine:
+
+```
+docker build -t yantra-rust:1.96.1 -f yantra/rust.Dockerfile yantra
+docker run --rm --network none -v "$PWD":/src:ro yantra-rust:1.96.1 sh -c 'cp -r /src /tmp/w && cd /tmp/w && cargo test --locked --offline -- --nocapture'
+```
+
+The command line reads one statement from each line:
+
+```
+printf 'CREATE TABLE t(a INTEGER)\nINSERT INTO t VALUES(1),(2),(3)\nSELECT a FROM t WHERE a > 1\n' | cargo run --release --locked -- run
+```
+
+It prints `ok 0`, `ok 0`, `ok 2`, `int 2`, `int 3` and `end`.
+The section [The command line](#the-command-line) has the whole form.
+
+As a library, with the line `lekha = { git = "https://github.com/bettersandeep/lekha" }` below `[dependencies]` in `Cargo.toml`:
 
 ```rust
-let mut db = lekha::Database::new();
-let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1),(2); SELECT a FROM t WHERE a > 1")?;
+fn main() -> Result<(), lekha::Error> {
+    let mut db = lekha::Database::new();
+    let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1),(2); SELECT a FROM t WHERE a > 1")?;
+    println!("{rows:?}");
+    Ok(())
+}
 ```
 
 ## What it can do
@@ -119,6 +139,7 @@ How one piece of work moves:
 
 - `AGENTS.md`: the rules for the agents and the quality gate. Each rule names the check behind it.
 - `yantra/`: the runner. `yantra/README.md` has the flow, the labels and the limits of the agent.
+  Its section "Before the first ticket" lists what a new person needs to run the factory: the tools, the accounts, the images and the settings.
 - [`docs/runs.md`](docs/runs.md): each run of the runner, with its end state, the reason of each stop, and the pull request.
 - `ci/guard.sh`: a pull request cannot change the engine and the things that measure it in one change.
 - `.claude/skills/unseen-check/`: the check on SQLite test files that the agents never see.
@@ -168,7 +189,7 @@ Each post has the evidence of its day.
 | `yantra/` | The runner of the factory, and the brief that each agent gets |
 | `ci/guard.sh` | The check that a change cannot edit the engine and its measure together |
 | `AGENTS.md` | The rules for the agents and the quality gate |
-| `docs/` | The diagram of the factory, and `sqlite-measurements.md`: the queries that the rules of the engine are measured with |
+| `docs/` | The diagram of the factory. `sqlite-measurements.md`: the queries that the rules of the engine are measured with. `completeness.md`: the score on SQLite's whole test suite, by part. `compare.md`: the comparison of generated SQL with real SQLite. `runs.md`: each run of the runner |
 
 lekha is under the MIT licence, in `LICENSE`.
 

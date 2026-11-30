@@ -39,9 +39,7 @@ impl Shape {
     /// highest operand.
     fn above(below: usize, constant: bool) -> Result<Shape, Error> {
         if below >= MAX_EXPR_HEIGHT {
-            return Err(Error(format!(
-                "Expression tree is too large (maximum depth {MAX_EXPR_HEIGHT})"
-            )));
+            return Err(too_high());
         }
         Ok(Shape {
             height: below + 1,
@@ -51,16 +49,23 @@ impl Shape {
     }
 }
 
-/// Checks the rules of the expression `id`, and gives its first error in the order of the
-/// tokens. `no_aggregates` is true when an aggregate function is an error: in the `VALUES`
+/// Checks the rules of the expression `id`, and gives its height or its first error in the
+/// order of the tokens. `no_aggregates` is true when an aggregate function is an error: in the `VALUES`
 /// of an `INSERT`, and in the `WHERE` of a `SELECT` and of a `DELETE`. `Rules::aggregate`
 /// has the reason.
-pub(super) fn check(tree: &Tree<'_>, id: Id, no_aggregates: bool) -> Result<(), Error> {
+pub(super) fn check(tree: &Tree<'_>, id: Id, no_aggregates: bool) -> Result<usize, Error> {
     let rules = Rules {
         tree,
         no_aggregates,
     };
-    rules.shape(id, false).map(|_| ())
+    rules.shape(id, false).map(|shape| shape.height)
+}
+
+/// The error of SQLite for an expression tree that is higher than `MAX_EXPR_HEIGHT`.
+pub(super) fn too_high() -> Error {
+    Error(format!(
+        "Expression tree is too large (maximum depth {MAX_EXPR_HEIGHT})"
+    ))
 }
 
 struct Rules<'t, 'a> {
@@ -105,13 +110,16 @@ impl Rules<'_, '_> {
             // `AND` has the height of an operator: that gives an error and never a value.
             Start::Real(_) => Ok(Shape::leaf(true)),
             Start::Null => Ok(Shape::leaf(true)),
-            Start::Column { with_table, .. } => {
+            Start::Column { with_table, .. } | Start::Outer { with_table, .. } => {
                 if *with_table {
                     Shape::above(1, false)
                 } else {
                     Ok(Shape::leaf(false))
                 }
             }
+            // One level above the highest expression of the subquery.
+            // Measurements: `docs/sqlite-measurements.md`, section `Parser::subselect`.
+            Start::Subquery { height, .. } => Shape::above(*height, false),
             Start::Plus(operand) | Start::Minus(operand) | Start::Not(operand) => {
                 let operand = self.shape(*operand, in_aggregate)?;
                 Shape::above(operand.height, operand.constant)
@@ -233,6 +241,9 @@ impl Rules<'_, '_> {
                 }
                 Shape::above(left.height.max(below), left.constant && constant)
             }
+            // The height of the highest of the left operand and the subquery, plus 1.
+            // Measurements: `docs/sqlite-measurements.md`, section `Parser::subselect`.
+            After::InSelect { height, .. } => Shape::above(left.height.max(*height), false),
             // An empty list makes the literal 0 for `IN` and the literal 1 for `NOT IN`.
             After::EmptyIn { not } => Ok(Shape {
                 height: 1,
@@ -272,7 +283,7 @@ impl Rules<'_, '_> {
 /// `max(X,Y,...)` in https://www.sqlite.org/lang_corefunc.html. They are not built.
 fn arguments(name: &str, function: Function, count: usize) -> Result<(), Error> {
     match (function, count) {
-        (Function::Coalesce, 2..) | (Function::Nullif, 2) => Ok(()),
+        (Function::Coalesce, 2..) | (Function::Nullif, 2) | (Function::Abs, 1) => Ok(()),
         (Function::Count | Function::Min | Function::Max | Function::Sum | Function::Avg, 1) => {
             Ok(())
         }

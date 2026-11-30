@@ -40,12 +40,14 @@
 <li><button type="button">SELECT COUNT(*), COUNT(NULL), MAX(42)</button></li>
 <li><button type="button">SELECT CAST(2 + 3 * 4 AS INTEGER) AS answer</button></li>
 <li><button type="button">SELECT AVG(7), CAST(7 AS REAL) / 2, CAST(1 AS REAL) / 3</button></li>
+<li><button type="button">SELECT abs(-5)</button></li>
+<li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); SELECT a FROM t ORDER BY 1</button></li>
 <li><button type="button">CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); SELECT a, b FROM t CROSS JOIN u</button></li>
 </ul>
 <h3>Examples that are not built yet</h3>
 <p class="hint">The engine gives an error for each input that it does not support. It never gives a guess.</p>
 <ul class="examples">
-<li><button type="button">SELECT abs(-5)</button></li>
+<li><button type="button">SELECT 1 &lt;&lt; 2</button></li>
 <li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); UPDATE t SET a = 2; SELECT a FROM t</button></li>
 </ul>
 </section>

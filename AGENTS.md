@@ -94,7 +94,7 @@ The yantra runner enforces this gate on each ticket, in this order.
 A person merges.
 The runner never merges.
 
-1. Local review: before each commit, Qodo reviews the work that is not committed yet (`qodo review`). A finding at the threshold goes back to the agent 1 time in a run, and that uses a fix round of step 9. The runner commits only when no such finding is open, or when the agent disputes each open one (see "A disputed finding" below). If the review cannot run, there is no commit. Qodo reviews a snapshot of the work in a copy that the agent cannot write to, and the runner makes the commit from that same snapshot.
+1. Local review: before each commit, Qodo reviews the work that is not committed yet (`qodo review`). A finding at the threshold goes back to the agent 1 time in a run, and that uses a fix round of step 9. The runner commits when no such finding is open. When one is open and the agent disputes it, or no fix round is left for it, the work goes to a person on a pull request (see "A disputed finding" below). If the review cannot run, there is no commit. Qodo reviews a snapshot of the work in a copy that the agent cannot write to, and the runner makes the commit from that same snapshot.
 2. Scope: each changed path of the commit is inside the `Scope:` line of the ticket.
 3. Guard: `ci/guard.sh` from the base branch passes.
 4. Build, lint and tests: `cargo fmt --check`, `cargo clippy` with warnings as errors, and `cargo test` pass.
@@ -122,6 +122,7 @@ That is a dispute. The decision on it is the decision of a person, and the work 
 - The runner waits for step 8, the Qodo review of the pull request, and puts its result in the comment. It starts no fix round after a dispute.
 - The end state is `needs-human`, never `ready-for-human`. The disputed findings are still open.
 - When a check of steps 2 to 7 fails or cannot run, or the report has no reason for one of the open findings, the run ends `needs-human` with no commit and no push. The work stays in the clone of the run directory.
+- A finding of the local review that is still open after its fix round goes the same way, with no dispute: the checks, the commit, the pull request, the wait for step 8, and the end state `needs-human`. The body of the pull request and the comment list each open finding, and say that no fix round was left for them.
 - Only a fix round for the local review can be a dispute. A round with no change after a failed check, or after the review of the pull request, ends `needs-human` as before.
 
 The end states:

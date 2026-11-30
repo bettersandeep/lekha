@@ -170,10 +170,10 @@ impl Database {
 
     /// Sets the highest number of row combinations that the `SELECT`s of this database
     /// read. A new database has no limit. A `SELECT` reads one for each combination of one
-    /// row of each table of its `FROM`. The count adds up over each call, and nothing sets it
-    /// back. A `SELECT` that takes it above the limit is an error before it reads a row.
-    /// This is a limit of the engine for a caller that runs the SQL of a stranger. SQLite has
-    /// no such limit. `README.md`, section "The two limits", has each rule.
+    /// row of each table of its `FROM`, and so does each run of a subquery. The count adds up
+    /// over each call, and nothing sets it back. A run that takes it above the limit is an
+    /// error before it reads a row. This is a limit of the engine for a caller that runs the
+    /// SQL of a stranger. SQLite has none. `README.md`, section "The two limits", has each rule.
     pub fn set_row_combination_limit(&mut self, limit: u64) {
         self.limits.combination_limit = Some(limit);
     }

@@ -241,9 +241,10 @@ mod tests {
         for sql in examples(works) {
             assert!(answer(sql.as_bytes()).starts_with(r#"{"ok":true"#), "{sql}");
         }
-        // The two examples with a table. The rows are the answer of SQLite 3.46.1.
+        // The two examples with a table: the first one and the last one.
+        // The rows are the answer of SQLite 3.46.1.
         assert_eq!(
-            examples(works)[10..],
+            [&examples(works)[0], &examples(works)[11]],
             [
                 "CREATE TABLE t(a INTEGER, b INTEGER); \
                  INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
@@ -254,20 +255,25 @@ mod tests {
             ]
         );
         assert_eq!(
-            answer(examples(works)[10].as_bytes()),
+            answer(examples(works)[0].as_bytes()),
             r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
         );
         assert_eq!(
             answer(examples(works)[11].as_bytes()),
             r#"{"ok":true,"rows":[["1","10"],["1","20"],["2","10"],["2","20"]]}"#
         );
-        // SQLite 3.46.1 gives 5 for the first one and 3 for the second one.
+        // On load, the box holds the first example that works.
+        assert_eq!(
+            between(page, "autocomplete=\"off\">", "</textarea>"),
+            between(works, "<li><button type=\"button\">", "</button>")[..1]
+        );
+        // SQLite 3.46.1 gives 5 for the first one, and the rows 1 and 2 for the second one.
         assert_eq!(
             examples(not_built),
             [
                 "SELECT abs(-5)",
-                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1), (2), (3); \
-                 SELECT COUNT(*) FROM t"
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); \
+                 SELECT a FROM t ORDER BY a"
             ]
         );
         for sql in examples(not_built) {

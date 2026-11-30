@@ -1,7 +1,14 @@
 # site
 
 The demo site of lekha.
-It has three parts: the score map, the history of the score and the playground page.
+It has three parts: the playground page, the score map and the history of the score.
+That is their order in `index.html`, after the header: the section "Try it", the score map, and "How the score grew".
+The order in the file is the order for a screen reader and for the keyboard.
+The header says what lekha is, and one paragraph after the lead says how the factory named yantra builds it.
+
+- At a width of 1100 pixels or more, the page has two columns: "Try it" on the left, the score map and the history on the right.
+- Below 1100 pixels the page is one column in the order of the file. There the score map is 240 pixels high at most, and its width follows its height, so the whole map is visible.
+
 The workflow `.github/workflows/pages.yml` builds the site and publishes it with GitHub Pages on each push to `main`.
 
 ## Files
@@ -15,8 +22,9 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
 - `test_make_journey.py`: the test of `make_journey.py`.
 - `test_build.py`: the test of `build.sh`.
   It uses no `git` program.
-- `test_site_text.py`: a test of texts in `site.js`.
-  It reads the file as text and does not run it.
+- `test_site_text.py`: a test of texts in `site.js`, `index.html` and `site.css`.
+  It reads the files as text and does not run them.
+  One test checks that "Try it" is before the score map in `index.html`.
 - `challenges.json`: the days of the hackathon.
   A person edits it.
 - `test_run_order.html`: the test of the order of the runs on the page.
@@ -146,8 +154,9 @@ One run has two limits. The server of `server/` has the same two numbers, so "Ru
 - 100,000 row combinations for all `SELECT`s of the script together. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables: 3 tables of 10 rows each are 1,000. A `SELECT` that takes the count above the limit is an error before it reads a row.
 - 1,000 rows for the result of a `SELECT`. A result with more rows is an error, also for a `SELECT` that is not the last statement.
 
-The list "Examples that work" has two scripts with a table: one makes a table, adds three rows and reads them with `WHERE`, and one reads two tables with `CROSS JOIN`.
-The list "Examples that are not built yet" has `COUNT(*)` on a table.
+The list "Examples that work" has two scripts with a table: the first one makes a table, adds three rows and reads them with `WHERE`, and the last one reads two tables with `CROSS JOIN`.
+On load, the box holds the first example, and the page runs it.
+The list "Examples that are not built yet" has `ORDER BY` on a table.
 A test of `wasm/` runs each example of the two lists.
 
 The engine crate forbids `unsafe` and has no dependency.

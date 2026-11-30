@@ -203,7 +203,7 @@ COMPARE_SCRIPT = 'python3 /compare/compare.py --lekha /lekha/lekha --check /src/
 # The one `compare:` line that is not a group. compare.py --check prints it when it passes.
 COMPARE_PASSED = "compare: the numbers are equal to the baseline"
 # The check after the comparison: the harness of the clone on SQLite's whole sqllogictest suite, in the Rust container.
-# Where the code comes from at run time (rule 6 of AGENTS.md): the 622 test files are in SUITE_FOLDER of the state
+# Where the code comes from at run time (rule 6 of AGENTS.md): the 618 test files are in SUITE_FOLDER of the state
 # directory, outside each clone, and the runner checks them against tests/slt/FULLSUITE.SHA256 of origin/main before
 # each use. The rule "not lower" takes tests/slt/fullsuite.txt of origin/main. The clone gives the harness and the
 # engine, and tests/slt/fullsuite.txt for the rule "equal".
@@ -239,7 +239,7 @@ clone=@CLONE@
 # The folder for the lekha binary, and the copy of ci/compare/ of origin/main.
 lekha_dir=@LEKHA_DIR@
 compare_dir=@COMPARE_DIR@
-# The 622 files of the whole sqllogictest suite, in the state directory. The runner checked them before the agent started.
+# The 618 files of tests/slt/FULLSUITE.SHA256, from the whole sqllogictest suite, in the state directory. The runner checked them before the agent started.
 suite_dir=@SUITE_DIR@
 # The PATH of the runner, with full paths only. No command comes from the working directory.
 PATH=@PATH@
@@ -1359,7 +1359,7 @@ class Run:
         self.guard = os.path.join(self.dir, "guard.sh")  # ci/guard.sh of origin/main
         self.compare_dir = os.path.join(self.dir, "compare")  # ci/compare/ of origin/main
         self.lekha_dir = os.path.join(self.dir, "lekha-bin")  # target/release/lekha of the candidate, and nothing else
-        self.suite_dir = os.path.join(STATE, SUITE_FOLDER)  # the 622 files of the whole suite, for each run
+        self.suite_dir = os.path.join(STATE, SUITE_FOLDER)  # the 618 files of the whole suite, for each run
         os.makedirs(self.input)
         os.makedirs(os.path.join(self.dir, "bin"))
         os.makedirs(self.compare_dir)

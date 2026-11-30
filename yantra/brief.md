@@ -64,7 +64,7 @@ The paths of this run and the ticket are below this brief.
 - `yt compare <n>`: builds lekha, runs the generated SQL of `ci/compare/` on lekha and on the real SQLite, and checks the numbers against `tests/compare/baseline.txt`.
   For each group, it shows the first `<n>` statements of the classes `wrong` and `crash`, then of `lekha-error`.
   `<n>` must be a number.
-- `yt fullsuite`: runs the sqllogictest harness on SQLite's whole sqllogictest suite, 622 files, in the Rust container with no network.
+- `yt fullsuite`: runs the sqllogictest harness on 618 of the 622 files of SQLite's whole sqllogictest suite, in the Rust container with no network.
   The runner keeps the files outside the clone and mounts them read-only.
   It prints the line `slt: <file> <passed>/<applicable>` of each file and the line `slt total: <passed>/<applicable>`.
   It fails when a count is not equal to the line of that file in `tests/slt/fullsuite.txt`.

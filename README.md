@@ -211,9 +211,12 @@ One query of `select5.test` of the whole suite reads 10 to the power 64 row comb
 `select4.test` and `select5.test` are not in it: in the debug build of `cargo test` the two files run for more than 50 minutes.
 They run in the whole suite, with a release build.
 The whole suite is 1.1 GB, too large for the repo.
-`tests/slt/FULLSUITE.SHA256` lists the sha256 and the path of each of the 622 files.
+`tests/slt/FULLSUITE.SHA256` lists the sha256 and the path of 618 of the 622 files.
+Four files of the suite are not in the list: `random/expr/slt_good_1.test`, `random/expr/slt_good_2.test`, `random/select/slt_good_1.test` and `random/select/slt_good_2.test`.
+They are the files that no agent sees: the check of `.claude/skills/unseen-check/` and the main session keep them for that.
+A container that runs the code of an agent never gets them, so the runner refuses a suite folder that has them.
 With `SLT_DIR=<folder>` the harness runs the files of that folder, and compares with the file that `SLT_BASELINE` names.
-`tests/slt/fullsuite.txt` holds the exact `<passed>` number of each of the 622 files.
+`tests/slt/fullsuite.txt` holds the exact `<passed>` number of each of the 618 files.
 `docs/completeness.md` has the result and the command.
 
 Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.

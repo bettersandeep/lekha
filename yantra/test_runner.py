@@ -2524,7 +2524,7 @@ class FullSuiteTest(unittest.TestCase):
         self.assertEqual(runner.parse_fullsuite(SUITE_OUT), {"a.test": 3, "dir/b.test": 0})  # unparsed is 0
         self.assertEqual(runner.parse_counts("a.test 3\ndir/b.test 0\n"), {"a.test": 3, "dir/b.test": 0})
         with open(os.path.join(HERE, "..", "tests", "slt", "fullsuite.txt"), encoding="utf-8") as f:
-            self.assertEqual(len(runner.parse_counts(f.read())), 622)  # the real file of the repo
+            self.assertEqual(len(runner.parse_counts(f.read())), 618)  # the real file of the repo
         for text in ("", "slt total: 3/4\n", "slt: a.test 5/4\n", "slt: a.test 1/2\nslt: a.test 1/2\n", "slt: a.test x/2\n", "slt-unparsed: a.test\n"):
             with self.assertRaises(ValueError, msg=text):
                 runner.parse_fullsuite(text)
@@ -2573,9 +2573,9 @@ class FullSuiteTest(unittest.TestCase):
         for text in ("", "abc  a.test\n", manifest + manifest.splitlines()[0] + "\n"):
             with self.assertRaises(ValueError, msg=text):
                 runner.check_suite(text, tmp.name)
-        # The real file of the repo lists the 622 files.
+        # The real file of the repo lists the 618 files.
         with open(os.path.join(HERE, "..", "tests", "slt", "FULLSUITE.SHA256"), encoding="utf-8") as f:
-            self.assertEqual(len(f.read().splitlines()), 622)
+            self.assertEqual(len(f.read().splitlines()), 618)
 
 
 class CompareTest(unittest.TestCase):

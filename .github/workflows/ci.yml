@@ -21,6 +21,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked -- --nocapture
+      # The comparison with SQLite 3.46.1, the SQLite of the image python:3.13-slim.
+      # The image is pinned by its digest: a new image under the same tag can have another SQLite,
+      # and compare.py then stops with exit code 3. docs/compare.md names the digest.
+      # A fast signal only: this file and ci/compare/ come from the pull request.
+      # The gate that counts is the check of the runner, which takes ci/compare/ from origin/main.
+      - run: cargo build --release --locked
+      - run: docker run --rm --network none -v "$PWD":/src:ro python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50 python3 -m unittest discover -s /src/ci/compare -p 'test_*.py'
+      - run: docker run --rm --network none -v "$PWD":/src:ro python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50 python3 /src/ci/compare/compare.py --lekha /src/target/release/lekha --check /src/tests/compare/baseline.txt --show 20
       # The tests of the demo site. site/wasm is a separate crate, so the commands above do not see it.
       - run: python3 -m unittest discover -s site -p 'test_*.py'
       - run: cargo fmt --check --manifest-path site/wasm/Cargo.toml

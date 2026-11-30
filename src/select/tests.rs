@@ -1,4 +1,4 @@
-use super::value::{finite, order};
+use super::value::{Num, finite, order};
 use super::*;
 
 // Two findings of the review of ticket #79. This test reads no table, so it fails and
@@ -229,9 +229,14 @@ fn wrong_argument_count_is_an_error() {
 
 #[test]
 fn error_in_an_argument_is_an_error() {
+    // Ticket #199: as in SQLite, no argument after the first one that is not NULL is computed.
+    assert_eq!(
+        run("SELECT COALESCE(1, 9223372036854775807 + 1)"),
+        ints(&[1])
+    );
     for sql in [
-        // SQLite gives 1 for the first three. It does not compute the second argument.
-        "SELECT COALESCE(1, 9223372036854775807 + 1)",
+        // SQLite 3.46.1 gives 1 for the first one, and an error for the second one.
+        // `ifnull` is not a function here.
         "SELECT COALESCE(1, ifnull(1, 2))",
         "SELECT COALESCE(1, 2, COALESCE(3))",
         "SELECT COALESCE(1, x)",
@@ -882,7 +887,6 @@ fn real_values_that_stay_errors() {
         format!("SELECT {}", product(17)),
         format!("SELECT - {}", product(17)),
         format!("SELECT {} + {}", product(16), product(17)),
-        format!("SELECT COALESCE(1, {})", product(17)),
         format!("SELECT CAST({} AS INTEGER)", product(17)),
     ] {
         assert_eq!(
@@ -890,6 +894,11 @@ fn real_values_that_stay_errors() {
             "the result is not a finite number"
         );
     }
+    // Ticket #199: as in SQLite, `COALESCE` does not compute its second argument here.
+    assert_eq!(
+        run(&format!("SELECT COALESCE(1, {})", product(17))),
+        ints(&[1])
+    );
     // A result that is too small for a real number is zero, and that is finite.
     assert_eq!(
         typed(&format!("SELECT 1 / ({}) / {big} / {big}", product(16))),
@@ -1347,15 +1356,15 @@ fn other_operators_are_errors() {
         select("SELECT 1 IS NULL + 1").unwrap_err().to_string(),
         "IS with a right side that is not NULL is not supported"
     );
-    // An error in the right operand is an error, also when the left operand decides.
-    // SQLite gives 0 for the first one. The overflow is a real number there.
-    for sql in [
-        "SELECT 0 AND 9223372036854775807 + 1",
-        "SELECT 1 OR 9223372036854775807 + 1",
-        "SELECT 1 OR ifnull(1, 2)",
-    ] {
-        assert!(select(sql).is_err(), "no error: {sql}");
-    }
+    // Ticket #199: the overflow is a real number in SQLite, and the left operand decides, so
+    // the result does not need the value. SQLite gives 0 and 1.
+    assert_eq!(
+        run("SELECT 0 AND 9223372036854775807 + 1, 1 OR 9223372036854775807 + 1"),
+        ints(&[0, 1])
+    );
+    // A name that is not there is an error. SQLite gives 1 for this one.
+    let sql = "SELECT 1 OR ifnull(1, 2)";
+    assert!(select(sql).is_err(), "no error: {sql}");
 }
 
 // The expected values of the `case_` tests are the answers of SQLite 3.46.1 for the same
@@ -1574,15 +1583,38 @@ fn case_errors() {
 
 #[test]
 fn error_in_a_part_of_a_case_is_an_error() {
+    // Ticket #199: SQLite 3.46.1 does not compute these parts, and neither does the engine.
+    for (sql, want) in [
+        (
+            "SELECT CASE WHEN 1 THEN 2 ELSE 9223372036854775807 + 1 END",
+            2,
+        ),
+        (
+            "SELECT CASE WHEN 1 THEN 2 ELSE abs(-9223372036854775807 - 1) END",
+            2,
+        ),
+        (
+            "SELECT CASE WHEN 1 THEN 2 WHEN abs(-9223372036854775807 - 1) THEN 3 END",
+            2,
+        ),
+        (
+            "SELECT CASE WHEN 0 THEN abs(-9223372036854775807 - 1) ELSE 3 END",
+            3,
+        ),
+        (
+            "SELECT CASE 1 WHEN 1 THEN 2 WHEN abs(-9223372036854775807 - 1) THEN 3 END",
+            2,
+        ),
+        (
+            "SELECT CASE WHEN 1 THEN 2 WHEN 1 THEN 4611686018427387904 * 2 END",
+            2,
+        ),
+    ] {
+        assert_eq!(run(sql), ints(&[want]), "{sql}");
+    }
     for sql in [
         // SQLite 3.46.1 gives a value for each one up to the `iif` lines.
-        // It does not compute the part with the error, or the overflow is a real number.
-        "SELECT CASE WHEN 1 THEN 2 ELSE 9223372036854775807 + 1 END",
-        "SELECT CASE WHEN 1 THEN 2 ELSE abs(-9223372036854775807 - 1) END",
-        "SELECT CASE WHEN 1 THEN 2 WHEN abs(-9223372036854775807 - 1) THEN 3 END",
-        "SELECT CASE WHEN 0 THEN abs(-9223372036854775807 - 1) ELSE 3 END",
-        "SELECT CASE 1 WHEN 1 THEN 2 WHEN abs(-9223372036854775807 - 1) THEN 3 END",
-        "SELECT CASE WHEN 1 THEN 2 WHEN 1 THEN 4611686018427387904 * 2 END",
+        // It does not compute the part with the error. The parser stops at `IS 1` here.
         "SELECT CASE WHEN 0 THEN 1 IS 1 ELSE 3 END",
         // `iif` is a function of SQLite and is not supported here.
         "SELECT iif(1, 2, 3)",
@@ -2434,8 +2466,9 @@ fn unsupported_forms_of_between_and_in_are_errors() {
         // A row value.
         "SELECT (1, 2) IN ((1, 2))",
         "SELECT (1, 2) BETWEEN (0, 0) AND (3, 3)",
-        // The overflow of `abs` is an error that no `IN` removes.
-        "SELECT 1 IN (1, abs(-9223372036854775807 - 1))",
+        // The overflow of `abs` is an error that no `IN` removes. SQLite does not compute the
+        // left operand of an empty list. Since ticket #199 the engine does not compute an
+        // element after the first equal one: `abs_of_the_lowest_integer_is_an_error`.
         "SELECT abs(-9223372036854775807 - 1) IN ()",
         // Postfix operators that are not built.
         "SELECT 1 IN (1) NOT NULL",

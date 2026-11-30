@@ -363,18 +363,19 @@ fn column_with_a_text_value_gives_its_text_only_as_a_whole_item() {
         // A NULL in a column of the type TEXT is no text value.
         ("SELECT t + 1, t IS NULL FROM s WHERE i IS NULL", "NULL,1"),
         ("SELECT DISTINCT t FROM s WHERE i IS NULL", "NULL"),
+        // Ticket #199: as in SQLite, no element after the first equal one is computed.
+        ("SELECT i IN (1, t) FROM s WHERE i = 1", "1"),
+        (
+            "SELECT i IN (1, 9223372036854775807 + 1, t) FROM s WHERE i = 1",
+            "1",
+        ),
         // SQLite gives a value for each one from here.
         // An element of an `IN` that is equal removes an error of arithmetic, and an empty
         // list removes one of its left operand. They do not remove the error of a text.
-        ("SELECT i IN (1, t) FROM s WHERE i = 1", TEXT),
         ("SELECT i IN (t, 1) FROM s WHERE i = 1", TEXT),
         ("SELECT t IN () FROM s WHERE i = 1", TEXT),
         ("SELECT t NOT IN () FROM s WHERE i = 1", TEXT),
         ("SELECT i FROM s WHERE i IN (1, t)", TEXT),
-        (
-            "SELECT i IN (1, 9223372036854775807 + 1, t) FROM s WHERE i = 1",
-            TEXT,
-        ),
         (
             "SELECT i IN (1, 9223372036854775807 + 1), i + 1 IN () FROM s WHERE i = 1",
             "1,0",

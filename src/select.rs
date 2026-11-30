@@ -3,8 +3,8 @@
 //!
 //! The parser reads the tokens of a statement one time and gives a tree: the module `tree`.
 //! It computes no value. The module `rules` checks a tree, and `compute` computes its value.
-//! Each function argument and each part of a `CASE` is computed, so an error in one of them
-//! is an error for the statement. SQLite does not compute each of them.
+//! A `CASE`, `COALESCE` and a list of `IN` compute their parts up to the one that decides, as
+//! SQLite does. The module `compute` has the rules.
 //! A `CAST` is not a function call. Its supported target types are `INTEGER` and `REAL`.
 //! An expression has an integer or a real value: `Num`. A table also holds text: `Cell`.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod select`.
@@ -34,7 +34,7 @@ use compute::Compute;
 use keywords::is_keyword;
 pub use tables::Table;
 use tree::{After, Expr, Function, Id, Start, Tree};
-use value::{Cell, Num};
+use value::Cell;
 
 /// ponytail: a fixed limit on nested parentheses and unary operators.
 /// Deeper input is an error and not a stack overflow.
@@ -177,7 +177,7 @@ impl<'a> Parser<'a> {
     /// The precedence of the operators is the table in section 2 of
     /// https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
     /// The three-valued logic is from https://www.sqlite.org/nulls.html. A value is true when
-    /// it is not 0 and not NULL. The right operand is computed in each case.
+    /// it is not 0 and not NULL. The right operand is computed, but in a condition of a `CASE`.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::expr`.
     fn expr(&mut self) -> Id {
         let mut left = self.and();
@@ -317,7 +317,7 @@ impl<'a> Parser<'a> {
     /// The result is the matrix of section 8 of https://www.sqlite.org/lang_expr.html.
     /// A list in parentheses and a subquery are supported: `Parser::in_select` has the subquery.
     /// An empty list does not need its left operand, and an element that is equal decides:
-    /// `Compute::in_list` removes the errors of arithmetic that the result does not need.
+    /// `Compute::in_list` stops there, and removes the errors that the result does not need.
     /// Measurements and the heights: `docs/sqlite-measurements.md`, section `Parser::in_list`.
     fn in_list(&mut self, x: Id, not: bool) -> Id {
         if self.peek() != Some(Token::LeftParen) {
@@ -513,7 +513,7 @@ impl<'a> Parser<'a> {
     /// The parser is at `CASE`. The rules are from section 7 of
     /// https://www.sqlite.org/lang_expr.html: the THEN of the first WHEN that is true, or that
     /// is equal to the base, and the ELSE or NULL with no match. A NULL never matches.
-    /// Each part is computed, so an error in a part that SQLite does not compute is an error here.
+    /// As in SQLite, only the parts up to the branch that it takes, and that branch, are computed.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::case`.
     fn case(&mut self) -> Id {
         self.pos += 1;

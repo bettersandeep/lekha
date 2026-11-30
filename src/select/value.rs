@@ -84,6 +84,15 @@ impl Cell {
         }
     }
 
+    /// True when the two cells are the same value with the same type. The integer 1 and the
+    /// real number 1.0 are equal in each comparison, and they are not the same value.
+    pub(super) fn identical(&self, other: &Cell) -> bool {
+        match (self, other) {
+            (Cell::Real(left), Cell::Real(right)) => left.to_bits() == right.to_bits(),
+            _ => self == other,
+        }
+    }
+
     /// The result value of a statement.
     pub(super) fn value(self) -> Value {
         match self {

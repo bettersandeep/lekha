@@ -474,9 +474,9 @@ random/expr/slt_good_98.test 10012
 random/expr/slt_good_99.test 10012
 random/groupby/slt_good_0.test 9963
 random/groupby/slt_good_1.test 9916
-random/groupby/slt_good_10.test 9568
-random/groupby/slt_good_11.test 9598
-random/groupby/slt_good_12.test 8299
+random/groupby/slt_good_10.test 9943
+random/groupby/slt_good_11.test 9852
+random/groupby/slt_good_12.test 9832
 random/groupby/slt_good_13.test 3149
 random/groupby/slt_good_2.test 9933
 random/groupby/slt_good_3.test 9904
@@ -484,8 +484,8 @@ random/groupby/slt_good_4.test 9886
 random/groupby/slt_good_5.test 9892
 random/groupby/slt_good_6.test 9996
 random/groupby/slt_good_7.test 9912
-random/groupby/slt_good_8.test 9875
-random/groupby/slt_good_9.test 9661
+random/groupby/slt_good_8.test 9948
+random/groupby/slt_good_9.test 9940
 random/select/slt_good_0.test 10012
 random/select/slt_good_10.test 10011
 random/select/slt_good_100.test 10012

@@ -692,11 +692,25 @@ aggregate functions and no item. SQLite makes its groups in an order of its own 
 at the first group that the `HAVING` keeps. No measurement above shows a `HAVING` that it
 does not compute, so the engine computes each one: an error there is an error, never a guess.
 
-One form is an error here where SQLite gives a value: a `HAVING` with no `GROUP BY`.
+A `HAVING` with no `GROUP BY`:
 `SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) HAVING 0)` gives 0, the same
-with `HAVING 1` gives 1, and the same with `FROM t HAVING 0` gives 0. Here each one is the
-error "unsupported syntax" at the `HAVING`: the module `group` reads a `HAVING` only after a
-`GROUP BY`.
+with `HAVING 1` gives 1, and the same with `FROM t HAVING 0` gives 0. Before ticket #154 each
+one was the error "unsupported syntax" at the `HAVING` here. Since that ticket the engine
+gives `0, 1, 0`: an `EXISTS` computes the `HAVING` and no item, with and without `FROM`.
+
+The terms of an `ORDER BY` and a `LIMIT`, ticket #154. Measured on SQLite 3.46.1 with
+`yt sqlite`, on the table `o` of the section `mod order`:
+- `SELECT EXISTS(SELECT 1 FROM o ORDER BY abs(-9223372036854775807 - 1))` gives 1, and so does
+  `SELECT EXISTS(SELECT a FROM o ORDER BY abs(b - 9223372036854775807 - 2))`. So an `EXISTS`
+  computes no term, and neither does the engine.
+- `SELECT EXISTS(SELECT 1 FROM o LIMIT 0), EXISTS(SELECT 1 FROM o LIMIT 1 OFFSET 7),
+  EXISTS(SELECT 1 FROM o LIMIT 1 OFFSET 6), EXISTS(SELECT 1 LIMIT 0)` gives `0, 0, 1, 0`, and
+  `SELECT EXISTS(SELECT 1 FROM emp LIMIT NULL)` gives "datatype mismatch". So the `LIMIT` is
+  computed, also for a table with no row. The rows of an `EXISTS` have no value, so each cut
+  of them is sure: section `mod limit`.
+
+`Plan::without_from` runs a `SELECT` without `FROM`. It computes no term of an `ORDER BY`,
+as SQLite: the section `mod order` has the measurement.
 
 ## first
 
@@ -790,8 +804,20 @@ ORDER BY 1 DESC)` gives `90, 90, NULL, 9` with the index `xa`.
 `LIMIT`: `SELECT (SELECT a FROM v LIMIT 1), (SELECT a FROM v ORDER BY 1 LIMIT 1),
 (SELECT a FROM v ORDER BY 1 DESC LIMIT 1), (SELECT a FROM v LIMIT 1 OFFSET 2),
 (SELECT a FROM v LIMIT 0), (SELECT a FROM v LIMIT 2)` gives `7, NULL, 9, 9, NULL, 7`, and
-`SELECT (SELECT a FROM t LIMIT 1)` gives 1. The engine has no `LIMIT`, so each one is the
-error "unsupported syntax" at the `LIMIT` here.
+`SELECT (SELECT a FROM t LIMIT 1)` gives 1. Before ticket #154 the engine had no `LIMIT`, and
+each one was the error "unsupported syntax" at the `LIMIT` here. Since that ticket the
+`LIMIT` cuts the rows of the subquery first, with the rules of the section `mod limit`, and
+`first` then takes the first row that is left. So each one gives the value of SQLite here:
+`v` and `t` are tables with no primary key and no index.
+With the index `xa`, `SELECT (SELECT a FROM x LIMIT 1)` gives NULL, the first row of the
+index. The order of the rows of `x` is then not sure, so it is the error of the section
+`mod limit` here.
+
+Since ticket #154 an `ORDER BY` term can be an expression that is no result column, so the
+rows of a sort can be equal in the terms and have other values in the result column.
+`first` asks `sure` in `src/select/order.rs`: the first row is sure when the second row
+differs from it in a term, or when each row that is equal to it in each term has the same
+value with the same type. For a subquery with `ORDER BY 1` that is the rule of above.
 
 ## own_aggregates
 
@@ -813,6 +839,17 @@ An aggregate function in a subquery whose argument names columns of the outer qu
   5 for each row, and `SELECT (SELECT COUNT(*) FROM e) FROM t` gives 0 for each row.
 - `SELECT (SELECT 1 FROM t WHERE COUNT(*) > 0)` gives "misuse of aggregate function COUNT()".
   It is the error of `Rules::aggregate` for a `WHERE` here.
+
+Since ticket #154 an aggregate function can be in the `HAVING` and in a term of the
+`ORDER BY` of a subquery, so `own_aggregates` checks those expressions too. Measured on
+SQLite 3.46.1 with `yt sqlite`, on the same tables:
+- `SELECT (SELECT MAX(u.c) FROM u GROUP BY u.a HAVING MAX(t.a) > 0) FROM t` gives the one row
+  `200`: the `MAX(t.a)` is over the rows of the outer query. It is the same error here.
+- `SELECT (SELECT u.a FROM u GROUP BY u.a ORDER BY MAX(t.a) LIMIT 1) FROM t` gives "no such
+  column: t.a". It is the same error as the first one here.
+- An outer column next to an aggregate function of the subquery, in the `HAVING`:
+  `SELECT a, (SELECT COUNT(*) FROM u GROUP BY u.a HAVING COUNT(*) > t.a) FROM t` gives `(1, 2)`,
+  `(2, NULL)`, `(NULL, NULL)`. So it is here.
 
 ## Parser::comparison
 
@@ -1884,7 +1921,7 @@ row gives no row and no error of arithmetic. Measured on a table `emp(a)` with n
 
 An aggregate function in an item makes the result one row: section `mod aggregate`. In the
 `WHERE` it is an error, as in SQLite. `GROUP BY` and `HAVING` are in the section `mod group`,
-and `ORDER BY` is in the section `mod order`.
+`ORDER BY` is in the section `mod order`, and `LIMIT` is in the section `mod limit`.
 
 A column with a text value (ticket #114, part "Typed tables"). `select_cells` does the work
 of `select_from` and gives the rows as cells, also to the `SELECT` of an `INSERT`.
@@ -1943,14 +1980,68 @@ SQLite makes no promise about the order of the groups. Measured, it gives them i
 of the terms, NULL first: `SELECT b FROM t GROUP BY b` gives `NULL`, `2`, `4`. Here the
 order is the order of the first row combination of each group: `2`, `NULL`, `4`.
 
+Aggregate functions with `GROUP BY`, ticket #154. Measured on SQLite 3.46.1 with `yt sqlite`,
+on `CREATE TABLE g(a INTEGER, b INTEGER, c INTEGER)` with the rows `(1,5,10)`, `(1,5,20)`,
+`(2,7,30)`, `(2,3,40)`, `(2,3,50)`, `(NULL,1,60)`, `(NULL,NULL,70)`, `(4,NULL,80)`,
+`(4,NULL,90)`, and on the tables of the section `mod aggregate`:
+- `SELECT a, COUNT(*), COUNT(b), SUM(b), MIN(b), MAX(b), AVG(b) FROM g GROUP BY a` gives
+  `(NULL, 2, 1, 1, 1, 1, 1.0)`, `(1, 2, 2, 10, 5, 5, 5.0)`,
+  `(2, 3, 3, 13, 3, 7, 4.333333333333333)`, `(4, 2, 0, NULL, NULL, NULL, NULL)`.
+- `SELECT a, COUNT(DISTINCT b), SUM(DISTINCT b), AVG(DISTINCT b), MIN(DISTINCT b),
+  MAX(DISTINCT b) FROM g GROUP BY a` gives `(NULL, 1, 1, 1.0, 1, 1)`, `(1, 1, 5, 5.0, 5, 5)`,
+  `(2, 2, 10, 5.0, 3, 7)`, `(4, 0, NULL, NULL, NULL, NULL)`.
+- `SELECT COUNT(*) FROM g GROUP BY a` gives `2`, `2`, `3`, `2`, and
+  `SELECT a + 1, COUNT(*) * 2 + MAX(c) FROM g GROUP BY a` gives `(NULL, 74)`, `(2, 24)`,
+  `(3, 56)`, `(5, 94)`.
+- In the `HAVING`: `SELECT a FROM g GROUP BY a HAVING COUNT(*) > 2` gives `2`,
+  `SELECT a, SUM(c) FROM g GROUP BY a HAVING SUM(b) > 9 AND MIN(c) < 20` gives `(1, 30)`, and
+  `SELECT a, COUNT(*) FROM t GROUP BY a HAVING SUM(b) IS NULL` gives no row.
+- In a term of the `ORDER BY`: `SELECT a FROM g GROUP BY a ORDER BY SUM(c) DESC` gives `4`,
+  `NULL`, `2`, `1`, and `SELECT a, COUNT(*) FROM g GROUP BY a ORDER BY COUNT(DISTINCT b) DESC,
+  a` gives `(2, 3)`, `(NULL, 2)`, `(1, 2)`, `(4, 2)`.
+- No row: `SELECT a, COUNT(*) FROM emp GROUP BY a` and
+  `SELECT COUNT(*) FROM g WHERE a > 100 GROUP BY a` give no row.
+- Two tables: `SELECT x.a, COUNT(*) FROM t x, t y GROUP BY x.a ORDER BY 1` gives `(1, 3)`,
+  `(3, 6)`, and `SELECT x.a + y.a, COUNT(*), SUM(y.b) FROM t x, t y GROUP BY x.a + y.a ORDER BY
+  1` gives `(2, 1, 2)`, `(4, 4, 8)`, `(6, 4, 8)`.
+- In a subquery, on the tables `t` and `u` of the section `mod subquery`:
+  `SELECT a, (SELECT COUNT(*) FROM u GROUP BY u.a HAVING COUNT(*) > t.a) FROM t` gives
+  `(1, 2)`, `(2, NULL)`, `(NULL, NULL)`, `SELECT a, (SELECT SUM(c) FROM u WHERE u.a = t.a GROUP
+  BY u.a ORDER BY SUM(c) LIMIT 1) FROM t` gives `(1, 300)`, `(2, NULL)`, `(NULL, NULL)`, and
+  `SELECT a FROM t GROUP BY a HAVING (SELECT COUNT(*) FROM u WHERE u.a = t.a) > 0` gives `1`.
+
+A `HAVING` with no `GROUP BY`, ticket #154, on the tables of the section `mod aggregate`:
+- With an aggregate function in an item it works: `SELECT COUNT(*) FROM t HAVING COUNT(*) > 1`
+  gives 3, the same with `> 5` gives no row, `SELECT COUNT(*) FROM emp HAVING COUNT(*) = 0`
+  gives 0, `SELECT COUNT(*) FROM emp HAVING 0` gives no row, `SELECT MAX(a) FROM t HAVING 1`
+  gives 3, and `SELECT COUNT(*) FROM t HAVING SUM(b) = 6 ORDER BY 1` gives 3.
+- With no `FROM`: `SELECT COUNT(*) HAVING 1` gives 1, `SELECT COUNT(*) HAVING 0` gives no row,
+  and `SELECT MAX(5) HAVING MAX(5) > 4` gives 5.
+- With no aggregate function in an item it is "HAVING clause on a non-aggregate query", also
+  with one in the `HAVING`: `SELECT 1 FROM t HAVING COUNT(*) > 1`,
+  `SELECT 7 FROM t HAVING MAX(a) < 0`, `SELECT 1 HAVING COUNT(*) > 0`, and
+  `SELECT EXISTS(SELECT 1 HAVING 0)`. Here each one is the error "unsupported syntax" at the
+  `HAVING`: `Parser::having` gives it before it reads the expression.
+- `SELECT COUNT(*) FROM t HAVING a > 1` gives no row. Here `a` is a bare column with no `MIN`
+  or `MAX`: the error of the section `Bare`.
+
+What an expression of a `SELECT` with groups can name. `Grouping::resolve` has the rule: an
+aggregate function, a column that is a term, and an expression that is the same as a term
+(`Tree::same`, section `terms`). Each other column is a bare column: section `Bare`.
+- `SELECT a + 1 FROM t GROUP BY a + 1` gives `2`, `4`, and
+  `SELECT (a + 1) * 2 FROM t GROUP BY a + 1` gives `4`, `8`. So does
+  `SELECT (A + 1) * 2 FROM t GROUP BY t.a + 1`.
+- `SELECT a FROM t GROUP BY a + 1` gives `1`, `3`, and `SELECT a FROM t GROUP BY - a` gives
+  `3`, `1`. Here `a` is not the term, so both are "a column that is not in the GROUP BY is
+  not supported". The engine does not know that `a` has one value in each group.
+
 Where SQLite gives a value and the engine gives an error:
-- A column that is no term: `SELECT b FROM t GROUP BY a` gives `2`, `NULL`,
-  `SELECT * FROM t GROUP BY a` gives `(1, 2)`, `(3, NULL)`, and
-  `SELECT a FROM t GROUP BY a HAVING b > 1` gives `1`. Here: "a column that is not in the
-  GROUP BY is not supported".
-- An aggregate function: `SELECT a, COUNT(*) FROM t GROUP BY a` gives `(1, 1)`, `(3, 2)`, and
-  `SELECT a FROM t GROUP BY a HAVING COUNT(*) > 1` gives `3`. Here: "an aggregate function
-  in a SELECT with GROUP BY is not supported".
+- A column that is no term, with no single `MIN` or `MAX`: `SELECT b FROM t GROUP BY a` gives
+  `2`, `NULL`, `SELECT * FROM t GROUP BY a` gives `(1, 2)`, `(3, NULL)`,
+  `SELECT a FROM t GROUP BY a HAVING b > 1` gives `1`, `SELECT b, COUNT(*) FROM t GROUP BY a`
+  gives `(2, 1)`, `(NULL, 2)`, `SELECT MAX(b), MIN(b), b FROM t GROUP BY a` gives `(2, 2, 2)`,
+  `(4, 4, 4)`, and `SELECT a FROM t GROUP BY a HAVING COUNT(*) > b` gives no row. Here: "a
+  column that is not in the GROUP BY is not supported".
 - No `FROM`: `SELECT 1 GROUP BY 1` gives 1.
 - A text value in a term: on `CREATE TABLE ot(s TEXT, a INTEGER)` with `('b', 1)`,
   `('a', 2)`, `SELECT s FROM ot GROUP BY s` gives `a`, `b`. Here it is the error of the
@@ -1966,9 +2057,52 @@ A term is a column, with the rules of the section `resolve`:
 - `SELECT a FROM t GROUP BY nosuch` gives "no such column: nosuch", and
   `SELECT a FROM t, t AS u GROUP BY a` gives "ambiguous column name: a".
 
-Each other term is an error here, and SQLite gives `1`, `3` for each one:
-`SELECT a FROM t GROUP BY 1`, `SELECT a AS z FROM t GROUP BY z` and
-`SELECT a FROM t GROUP BY a + 1`.
+Each other term, ticket #154. Before it, each of them was an error here. Measured on SQLite
+3.46.1 with `yt sqlite`, on the same tables. `Parser::group_term` reads one term, and
+`Parser::having` reads the `HAVING`: the section `mod group` has the measurements of a
+`HAVING` with no `GROUP BY`, which is "HAVING clause on a non-aggregate query" in SQLite when
+no item has an aggregate function.
+
+The number of a result column:
+- `SELECT a FROM t GROUP BY 1` gives `1`, `3`, and `SELECT a, b FROM t GROUP BY 2, 1` gives
+  the three rows of `t`. `SELECT *, COUNT(*) FROM t GROUP BY 1, 2` gives `(1, 2, 1)`,
+  `(3, NULL, 1)`, `(3, 4, 1)`.
+- With a sign and in parentheses: `GROUP BY +1`, `GROUP BY (1)` and `GROUP BY - -1` give `1`,
+  `3`. `integer` in `src/select/order.rs` reads such a number: section `terms`.
+- Out of range: `SELECT a FROM t GROUP BY 0`, `GROUP BY 2`, `GROUP BY -1` and
+  `SELECT COUNT(*) FROM t GROUP BY 2147483647` give "1st GROUP BY term out of range - should
+  be between 1 and 1", and `SELECT a, b FROM t GROUP BY 1, 3` gives "2nd GROUP BY term out of
+  range - should be between 1 and 2". The text here has the number of the term: "GROUP BY
+  term 2 out of range - should be between 1 and 2".
+
+A constant makes all rows one group, and no group with no row:
+- `SELECT COUNT(*) FROM t GROUP BY 1 + 1`, `GROUP BY 1.0`, `GROUP BY NULL`, `GROUP BY 5 - 4`,
+  `GROUP BY 2147483648` and `GROUP BY 9223372036854775807` give 3. An integer that does not
+  fit 32 bits is a constant, and not the number of a result column.
+- `SELECT COUNT(*) FROM emp GROUP BY 1 + 1` gives no row.
+
+An alias, and a name that is an alias and a column:
+- `SELECT a AS x FROM t GROUP BY x` and `GROUP BY (X)` give `1`, `3`, and
+  `SELECT a + 1 AS x FROM t GROUP BY x` gives `2`, `4`.
+- Of two result columns with the alias, the first one:
+  `SELECT a x, a + 1 x, COUNT(*) FROM t GROUP BY x` gives `(1, 2, 1)`, `(3, 4, 2)`.
+- A name that is a column of the `FROM` is the column, also when a result column has it as
+  an alias: `SELECT a AS b, COUNT(*) FROM t GROUP BY b` gives `(3, 1)`, `(1, 1)`, `(3, 1)`,
+  three groups of the column `b`, `SELECT b AS a FROM t GROUP BY a` gives `2`, `NULL`, and
+  `SELECT MAX(b) AS a, a FROM t GROUP BY a` gives `(2, 1)`, `(4, 3)`. The first two are the
+  error of a bare column here.
+- An alias in a larger term: `SELECT a AS z FROM t GROUP BY z + 1` gives `1`, `3`. Here it is
+  "no such column: z": the engine looks for an alias only when the term is one name.
+
+An aggregate function in a term is "aggregate functions are not allowed in the GROUP BY
+clause", also by the number or the alias of a result column: `SELECT a FROM t GROUP BY
+COUNT(*)`, `GROUP BY MAX(a)`, `GROUP BY a + COUNT(*)`, `SELECT COUNT(*) FROM t GROUP BY 1`,
+`SELECT a, COUNT(*) FROM t GROUP BY 2` and `SELECT COUNT(*) AS c FROM t GROUP BY c`. The same
+text here. In other places: `SELECT a FROM t WHERE COUNT(*) > 0 GROUP BY a` gives "misuse of
+aggregate: COUNT()", `SELECT SUM(MAX(a)) FROM t GROUP BY a` gives "misuse of aggregate
+function MAX()", and `SELECT a FROM t GROUP BY a ORDER BY MAX(COUNT(*))` and
+`SELECT a FROM t GROUP BY a HAVING MAX(COUNT(*))` give "misuse of aggregate function
+COUNT()". Each one is an error here: section `Parser::call`.
 
 Errors of the syntax in SQLite, and errors here: `SELECT a FROM t GROUP BY`,
 `SELECT a FROM t GROUP a`, `SELECT a FROM t GROUP BY a,`, `SELECT a FROM t GROUP BY a HAVING`,
@@ -1988,13 +2122,104 @@ How NULL, and an integer and a real number with the same value, count for a grou
   `NULL`, `1`, `2.0`, and the same with `b = 2` gives `NULL`, `1.0`, `2.0`.
   So the integer 1 and the real number 1.0 are one group, and its value is the value of the
   first row of the group.
-The rule here is the key of the section `Key`, and the entry of a group has the values of
-its first row combination. A term is a column here, and a column of a table holds no
-integer and real number with the same value (section `store`), so no query of this engine
-has such a group today.
+The rule here is the key of the section `Key`, and the entry of a group has its first row
+combination: each expression of the group is computed on that one, with the values of the
+aggregate functions of the group. A column of a table holds no integer and real number with
+the same value (section `store`), so only a term that is an expression has such a group.
 
-The engine keeps one entry for each group and no row combination: the test
+Ticket #154, on `CREATE TABLE gm(a INTEGER, b INTEGER)` with the rows of `g` above, and on
+the table `n` of the section `mod aggregate`, which has two rows:
+- `SELECT CASE WHEN b = 1 THEN a ELSE CAST(a AS REAL) END FROM gm GROUP BY CASE WHEN b = 1
+  THEN a ELSE CAST(a AS REAL) END` gives `NULL`, `1`, `2.0`, as with the alias `z`.
+- With two tables: `SELECT CASE WHEN x.b = 1 THEN x.a ELSE CAST(x.a AS REAL) END AS z FROM gm
+  x, n GROUP BY z` gives `NULL`, `1`, `2.0`.
+"The first row combination" is the first one that SQLite reads. The engine reads the rows of
+one table with no primary key and no index in the same order: `insert_order` in
+`src/select/tables.rs`, section `first`. For each other `FROM` the order of SQLite is not
+copied, so a group with an integer and a real number of the same value in a term is an error
+there: "a group with an integer and a real number of the same value in a GROUP BY term is
+not supported". The query with two tables above is that error.
+
+The engine keeps one entry for each group, with one row combination: the test
 `groups_are_made_in_one_pass` makes 10 groups of 100,000 row combinations.
+
+## Bare
+
+In `src/select/aggregate.rs`, with `Grouping::resolve` and `Groups::rows` in
+`src/select/group.rs`. Ticket #154. A bare column is a column that is no term of the
+`GROUP BY` and in no aggregate function, in a `SELECT` with groups.
+This run had no network. The ticket gives the rule of the section "Bare columns in an
+aggregate query" of https://www.sqlite.org/lang_select.html: in a query with exactly one
+`min` or one `max`, a bare column takes its value from the row of the minimum or maximum.
+Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the section `mod aggregate`, and
+on `CREATE TABLE m(k INTEGER, v INTEGER, w INTEGER)` with the rows `(1,5,10)`, `(1,3,20)`,
+`(1,3,30)`, `(1,5,40)`, `(2,NULL,50)`, `(2,NULL,60)`, `(3,NULL,70)`, `(3,8,80)`, `(3,8,90)`,
+`(3,1,100)`, `(3,1,110)`.
+
+The row of the one `MIN` or `MAX`:
+- `SELECT MAX(a), b FROM t` gives `(3, NULL)`, and `SELECT MIN(a), b FROM t` gives `(1, 2)`.
+- `SELECT w + 1, MIN(v) + 1 FROM m` gives `(101, 2)`, `SELECT m.*, MAX(v) FROM m` gives
+  `(3, 8, 80, 8)`, and `SELECT *, MIN(v) FROM m WHERE k = 1 GROUP BY k` gives `(1, 3, 20, 3)`.
+- With `GROUP BY`: `SELECT k, MIN(v), w FROM m WHERE k <> 2 GROUP BY k` gives `(1, 3, 20)`,
+  `(3, 1, 100)`, and the same with `MAX(v)` gives `(1, 5, 10)`, `(3, 8, 80)`.
+- The function in the `HAVING`: `SELECT k, w FROM m GROUP BY k HAVING MIN(v) > 0` gives
+  `(1, 20)`, `(3, 100)`.
+- A subquery that names a column of the outer query reads that row too, on the tables of the
+  section `mod subquery`: `SELECT (SELECT COUNT(*) FROM u WHERE u.a = t.a), MAX(b) FROM t`
+  gives `(0, 30)`, the same with `MIN(b)` gives `(2, 10)`, and `SELECT MIN(b), (SELECT c FROM u
+  WHERE u.a = t.a ORDER BY 1 DESC LIMIT 1) FROM t` gives `(10, 200)`.
+- An `ORDER BY` term that is the result column with the function is that column, and no
+  second function: `SELECT MIN(v), w FROM m WHERE k = 1 OR k = 3 ORDER BY MIN(v)` gives
+  `(1, 100)`.
+
+Two rows have the minimum, or the maximum. SQLite takes the first one that it reads:
+- `SELECT MIN(v), w FROM m` gives `(1, 100)`, `SELECT MAX(v), w FROM m` gives `(8, 80)`, and
+  `SELECT w, MIN(v) FROM m` gives `(100, 1)`.
+- On `CREATE TABLE q(k INTEGER, v INTEGER, w INTEGER)` with the rows `(1,5,40)`, `(1,3,30)`,
+  `(1,3,20)`, `(1,5,10)`: `SELECT MIN(v), w FROM q` gives `(3, 30)`, `SELECT MAX(v), w FROM q`
+  gives `(5, 40)`, and with `GROUP BY k` the two give `(1, 3, 30)` and `(1, 5, 40)`.
+- The first one of an integer and a real number with the same value, as in the section
+  `mod aggregate`: on `CREATE TABLE r(x FLOAT, y INTEGER)` with `(1.0, 1)`, `(2.5, 2)`,
+  `SELECT MIN(CASE WHEN y = 1 THEN 1 ELSE CAST(1 AS REAL) END), y FROM r` gives `(1, 1)`.
+The engine does the same when it reads the row combinations in the order of SQLite: one
+table with no primary key and no index, `insert_order` in `src/select/tables.rs`.
+- With `DISTINCT` in the function SQLite takes another row: `SELECT MIN(DISTINCT v), w FROM m`
+  gives `(1, 110)`, `SELECT MAX(DISTINCT v), w FROM m` gives `(8, 90)`, and
+  `SELECT MAX(DISTINCT a), b FROM t` gives `(3, 4)`. No document has that rule, so two such
+  rows with other values in the bare columns are an error here with `DISTINCT`.
+  `SELECT MIN(DISTINCT a), b FROM t` has one row with the minimum, and gives `(1, 2)`.
+- With two tables: `SELECT MIN(t.a), u.b FROM t, t AS u` gives `(1, 2)`. The engine does not
+  copy the order in which SQLite reads two tables, so it is an error here: "a column outside
+  the MIN or MAX, with two rows that have the minimum or the maximum, is not supported".
+  `SELECT MIN(t.a), t.b FROM t, t AS u` gives `(1, 2)`: the rows with the minimum have the
+  same value in the bare column, so each of them is right, and it is `(1, 2)` here.
+
+The function has no value:
+- No row: `SELECT MAX(a), a FROM emp` gives `(NULL, NULL)`. So it is here.
+- One row: `SELECT MIN(v), w FROM m WHERE w = 50` gives `(NULL, 50)`, and
+  `SELECT COALESCE(MAX(v), w) FROM m WHERE w = 50` gives 50. So it is here.
+- Two rows or more, each with NULL: `SELECT MIN(v), w FROM m WHERE k = 2` and the same with
+  `MAX(v)` give `(NULL, 60)`, the last row, and `SELECT k, MIN(v), w FROM m GROUP BY k` gives
+  `(2, NULL, 60)` for that group. No row has the minimum, and the document does not say
+  which row SQLite takes. Here: "a column outside a MIN or MAX with no value is not
+  supported". The error is for a group that the `HAVING` keeps, or whose `HAVING` has a bare
+  column: `SELECT k, w FROM m GROUP BY k HAVING MIN(v) > 0` has no such group.
+  `SELECT k, w FROM m GROUP BY k ORDER BY MAX(v)` gives `(2, 60)`, `(1, 10)`, `(3, 80)` there,
+  and it is the error here.
+
+Each other bare column stays an error here, and SQLite gives a value of a row that its
+document does not name:
+- `SELECT a, COUNT(*) FROM t` gives `(1, 3)`, `SELECT SUM(a), b FROM t` gives `(7, 2)`,
+  `SELECT MAX(v), MIN(v), w FROM m` gives `(8, 1, 100)`, `SELECT MAX(v), COUNT(*), w FROM m`
+  gives `(8, 11, 80)`, and `SELECT MAX(v), MAX(v), w FROM m` gives `(8, 8, 80)`.
+- A second function in the `HAVING` or in an `ORDER BY` term: `SELECT MAX(v), w FROM m HAVING
+  MAX(v) > 1` gives `(8, 80)`, and `SELECT MIN(v), w FROM m ORDER BY MIN(v) + 0` gives
+  `(1, 100)`.
+- `SELECT a FROM t GROUP BY a ORDER BY b` gives `3`, `1`, and
+  `SELECT COUNT(*) FROM o ORDER BY a` gives 7, on the table `o` of the section `mod order`.
+The text is "a column that is not in the GROUP BY is not supported" with a `GROUP BY`, and "a
+column outside an aggregate function is not supported in a SELECT with an aggregate
+function" with none.
 
 ## mod aggregate
 
@@ -2032,10 +2257,17 @@ No row, and only NULL values:
 An expression around aggregate functions: `SELECT - COUNT(*) * 2 + MAX(a) FROM t` gives -3.
 
 An item that mixes an aggregate function and a column with no aggregate function. SQLite
-gives a value of one row, and that is an error here:
+gives a value of one row:
 - `SELECT a, COUNT(*) FROM t` gives `1, 3`, `SELECT a + COUNT(*) FROM t` gives 4,
   `SELECT MAX(a), b FROM t` gives `3, NULL`, `SELECT *, COUNT(*) FROM t` gives `1, 2, 3`, and
   `SELECT a, COUNT(*) FROM emp` gives `NULL, 0`.
+Since ticket #154 the one with `MAX` gives `3, NULL` here: the section `Bare` has the rule of
+a column next to one `MIN` or `MAX`. Each other one is an error here.
+
+Since ticket #154 the module `group` gives each row combination to the aggregate functions,
+also with no `GROUP BY`: all rows are then one group, and the group is there with no row.
+Each measurement of this section holds as before, and the sections `mod group` and `Bare`
+have the measurements with `GROUP BY`.
 
 An aggregate function in the `WHERE`, and inside an aggregate function, is an error there:
 - `SELECT a FROM t WHERE MAX(a) > 0` gives "misuse of aggregate function MAX()", and
@@ -2059,13 +2291,15 @@ and `E3` as the same with `k = 3`:
 rows of one table in the order of their inserts, and makes no promise for more tables.
 
 Where SQLite gives a value and the engine gives an error:
-- A column outside an aggregate function: the queries above.
+- A column outside an aggregate function, but for the rule of the section `Bare`: the
+  queries above.
 - `SELECT 9223372036854775807 + 1, MAX(a) FROM t` gives `9.223372036854776e+18, 3`, and
   `SELECT MAX(a) + 9223372036854775807 FROM t` gives `9.223372036854776e+18`. Here both are
   "integer overflow": section `Num`.
 - `SELECT COUNT() FROM t` gives 3, and `SELECT MAX(a, b) FROM t` gives three rows.
-- `SELECT COUNT(*) FROM t HAVING COUNT(*) > 1` gives 3. A `HAVING` with no `GROUP BY` is an
-  error here.
+- `SELECT COUNT(*) FROM t HAVING a > 1` gives no row. Here the column `a` of the `HAVING` is
+  outside an aggregate function, so it is that error. Before ticket #154 each `HAVING` with
+  no `GROUP BY` was an error here: the section `mod group` has the forms that work now.
 - A text value in the argument: section `Cell`.
 - `SELECT total(a) FROM t` gives 7.0. The engine has no `total` and no `group_concat`.
 - Two errors in one statement. On `CREATE TABLE s(x TEXT, n INTEGER)` with the row
@@ -2259,7 +2493,7 @@ the rows `(2, 1)`, `(NULL, 2)`, `(1.5, 3)`, `(1, 4)`, `(3, 5)`, `(NULL, 6)`, `(2
 - `SELECT 1 ORDER BY 1` gives 1, and `SELECT 3, 2 ORDER BY 2 DESC, 1` gives `3, 2`.
 - `SELECT a, b FROM o ORDER BY 1 ASC` gives the rows of `ORDER BY 1`: section `sort`.
 
-Each other form is an error here. SQLite gives a result for these:
+Before ticket #154 each other form was an error here. SQLite gives a result for these:
 - A column name and an alias: `SELECT a FROM o ORDER BY a` and
   `SELECT a AS z FROM o ORDER BY z` give `NULL, NULL, 1, 1.5, 2, 2, 3`.
 - Another expression. `ORDER BY +1` and `ORDER BY (1)` sort by the first column there.
@@ -2269,6 +2503,82 @@ Each other form is an error here. SQLite gives a result for these:
 - `SELECT a FROM o ORDER BY 1 COLLATE BINARY` gives the rows of `ORDER BY 1`, and
   `SELECT a FROM o ORDER BY 1 NULLS LAST` gives `1, 1.5, 2, 2, 3, NULL, NULL`.
 - `SELECT a FROM o ORDER BY 1 LIMIT 1` gives `NULL`.
+
+Ticket #154: a term is `<expr> [ASC | DESC] [NULLS FIRST | NULLS LAST]`. Measured on SQLite
+3.46.1 with `yt sqlite`, on the same tables. The section `terms` has the numbers and the
+expressions that are a result column, and the section `sort` has `NULLS`.
+
+A column and each other expression, also one that is no result column:
+- `SELECT b FROM o ORDER BY a, b` gives `2, 6, 4, 3, 1, 7, 5`, and
+  `SELECT b FROM o ORDER BY a DESC, b DESC` gives `5, 7, 1, 3, 4, 6, 2`.
+- `SELECT a FROM o ORDER BY b` gives `2, NULL, 1.5, 1, 3, NULL, 2`,
+  `SELECT b FROM o ORDER BY a + b, b` gives `2, 6, 1, 3, 4, 5, 7`, and
+  `SELECT b FROM o ORDER BY - b` and `ORDER BY o.b DESC` give `7, 6, 5, 4, 3, 2, 1`.
+- `SELECT b FROM o ORDER BY a IS NULL, a, b` gives `4, 3, 1, 7, 5, 2, 6`,
+  `SELECT a FROM o ORDER BY (SELECT 1), b` gives the rows of `ORDER BY b`, and
+  `SELECT * FROM o ORDER BY b DESC` gives `(2, 7)`, `(NULL, 6)`, `(3, 5)`, `(1, 4)`, `(1.5, 3)`,
+  `(NULL, 2)`, `(2, 1)`.
+- `SELECT b FROM o ORDER BY nosuch` gives "no such column: nosuch".
+
+An alias, and a name that is an alias and a column. `Output::named` in
+`src/select/tables.rs` finds the result column of a name:
+- `SELECT a AS x, b FROM o ORDER BY x, b` gives `(NULL, 2)`, `(NULL, 6)`, `(1, 4)`, `(1.5, 3)`,
+  `(2, 1)`, `(2, 7)`, `(3, 5)`. Names are case-insensitive:
+  `SELECT a AS x, b FROM o WHERE b < 4 ORDER BY X` gives `(NULL, 2)`, `(1.5, 3)`, `(2, 1)`.
+- A name that is an alias and a column of the `FROM` is the alias, also in parentheses:
+  `SELECT b AS a FROM o ORDER BY a` and `ORDER BY (a)` give `1, 2, 3, 4, 5, 6, 7`, and
+  `ORDER BY a DESC` gives `7, 6, 5, 4, 3, 2, 1`.
+- In a larger expression, and with its table, the name is the column:
+  `SELECT b AS a FROM o ORDER BY o.a, b`, `ORDER BY a + 0, b` and `ORDER BY + a, b` give
+  `2, 6, 4, 3, 1, 7, 5`.
+- Of two result columns with the alias, the first one: `SELECT b AS x, - b AS x FROM o ORDER
+  BY x` gives `(1, -1)` to `(7, -7)`, and `SELECT - b AS x, b AS x FROM o ORDER BY x` gives
+  `(-7, 7)` to `(-1, 1)`.
+- A column of a `*` has its name as an alias: `SELECT *, a AS b FROM o ORDER BY b DESC` gives
+  `(2, 7, 2)`, `(NULL, 6, NULL)`, `(3, 5, 3)`, `(1, 4, 1)`, `(1.5, 3, 1.5)`, `(NULL, 2, NULL)`,
+  `(2, 1, 2)`, the order of the column `b`, and `SELECT a AS b, * FROM o ORDER BY b DESC` gives
+  the order of `a`, with `(3, 3, 5)` first.
+- An alias in a larger expression: `SELECT a AS x FROM o ORDER BY x + 1, b` and
+  `SELECT a AS z FROM o ORDER BY z + 1` give the rows in the order of `a`. Here it is "no such
+  column": the engine looks for an alias only when the term is one name.
+
+With `GROUP BY`, with an aggregate function, with `DISTINCT` and in `INSERT ... SELECT`:
+- `SELECT a, COUNT(*) FROM o GROUP BY a ORDER BY a DESC` gives `(3, 1)`, `(2, 2)`, `(1.5, 1)`,
+  `(1, 1)`, `(NULL, 2)`, `ORDER BY 2 DESC, a` gives `(NULL, 2)`, `(2, 2)`, `(1, 1)`, `(1.5, 1)`,
+  `(3, 1)`, and `SELECT a, COUNT(*) AS c FROM o GROUP BY a ORDER BY c DESC, a DESC` gives
+  `(2, 2)`, `(NULL, 2)`, `(3, 1)`, `(1.5, 1)`, `(1, 1)`.
+- `SELECT a FROM o GROUP BY a ORDER BY a + 1 DESC` gives `3, 2, 1.5, 1, NULL`,
+  `SELECT a + 1 FROM o GROUP BY a + 1 ORDER BY a + 1 DESC` gives `4, 3, 2.5, 2, NULL`, and
+  `SELECT a FROM o GROUP BY a ORDER BY SUM(b), a` gives `1.5, 1, 3, NULL, 2`.
+- On the table `t` of the section `mod aggregate`, `SELECT a FROM t GROUP BY a ORDER BY b`
+  gives `3, 1`. Here `b` is a bare column: the error of the section `Bare`.
+- `SELECT COUNT(*), MAX(a) FROM o ORDER BY MAX(a)` gives `(7, 3)`,
+  `SELECT COUNT(*) FROM o ORDER BY MIN(b), 1` gives 7, `SELECT COUNT(*) AS c FROM o ORDER BY c`
+  gives 7, and `SELECT COUNT(*) FROM o ORDER BY 5` gives the error of the section `terms`.
+- An aggregate function in a term of a `SELECT` with `FROM` that has none in an item:
+  `SELECT b FROM o ORDER BY MAX(a)` gives "misuse of aggregate: MAX()", and
+  `SELECT 1 FROM o ORDER BY COUNT(*)` gives "misuse of aggregate: COUNT()". `no_aggregates`
+  in `src/select/order.rs` gives the same text.
+- `SELECT DISTINCT a FROM o ORDER BY a DESC` and `SELECT DISTINCT a AS x FROM o ORDER BY x
+  DESC` give `3, 2, 1.5, 1, NULL`. The section `terms` has a term that is no result column.
+- After `CREATE TABLE c(a INTEGER)` and `INSERT INTO c SELECT b FROM o ORDER BY a DESC, b`,
+  `SELECT a FROM c` gives `5, 1, 7, 3, 4, 2, 6`.
+
+Which terms SQLite computes:
+- With no `FROM`, none: `SELECT 1 ORDER BY abs(-9223372036854775807 - 1)` gives 1, and so do
+  `SELECT 1 AS x ORDER BY x`, `SELECT 1 ORDER BY 2 + 3`, `SELECT 1 ORDER BY COUNT(*)` and
+  `SELECT COUNT(*) ORDER BY MAX(1) DESC`. `SELECT 1 AS x, 2 AS y ORDER BY y DESC, x` gives
+  `(1, 2)`. `SELECT 1 ORDER BY nosuch` gives "no such column: nosuch", and it is the error
+  "unsupported syntax" at the name here.
+- With `FROM`, each term for each row: `SELECT 1 FROM o ORDER BY abs(-9223372036854775807 - 1)`
+  and the same with `WHERE b = 1`, which has one row, give "integer overflow". The same
+  `FROM emp` gives no row.
+The engine does the same.
+
+`COLLATE` in a term stays an error here, and ticket #148 builds it:
+`SELECT a FROM o ORDER BY a COLLATE BINARY` gives the rows of `ORDER BY a`, and
+`SELECT a FROM o ORDER BY a COLLATE NOCASE DESC NULLS FIRST` gives `NULL, NULL, 3, 2, 2, 1.5,
+1`. Here both are "unsupported syntax" at the `COLLATE`.
 Errors of the syntax in SQLite, and errors here: `SELECT a FROM o ORDER BY`,
 `SELECT a FROM o ORDER 1`, `SELECT a FROM o ORDER BY 1,`, `SELECT a FROM o ORDER BY 1 ASC DESC`,
 `SELECT a FROM o ORDER BY 1 WHERE a > 1`, `SELECT a FROM o ORDER BY 1 GROUP BY a` and
@@ -2287,8 +2597,57 @@ when the result has no row:
 - `SELECT a, b FROM o ORDER BY 1, 3` gives
   "2nd ORDER BY term out of range - should be between 1 and 2".
 The text here has the number of the term and not `1st` or `2nd`: "ORDER BY term 2 out of
-range - should be between 1 and 2". The parser reads no `-` in a term, so `ORDER BY -1` is the
-error of a term that is not a number.
+range - should be between 1 and 2". Before ticket #154 the parser read no `-` in a term, and
+`ORDER BY -1` was the error "an ORDER BY term that is not the number of a result column is
+not supported". A negative number has that text still.
+
+Ticket #154. Measured on SQLite 3.46.1 with `yt sqlite`, on the same tables.
+
+Which expression is the number of a result column. `integer` reads it, for an `ORDER BY`
+and for a `GROUP BY`:
+- An integer literal with a sign or in parentheses: `SELECT b FROM o ORDER BY +1 DESC`,
+  `ORDER BY (1) DESC` and `ORDER BY - -1 DESC` give `7, 6, 5, 4, 3, 2, 1`.
+- `SELECT b FROM o ORDER BY -1` and `ORDER BY - 0` give "1st ORDER BY term out of range -
+  should be between 1 and 1", and so does `ORDER BY 2147483647`.
+- Each other constant is no number, and sorts no row: `SELECT b FROM o ORDER BY 1 + 0 DESC`,
+  `ORDER BY 1.0 DESC`, `ORDER BY NULL DESC`, `ORDER BY 2147483648` and
+  `ORDER BY 9223372036854775807` give `1, 2, 3, 4, 5, 6, 7`. So an integer that does not fit
+  32 bits is a constant.
+- The signs, on a table `o` with the three rows `(2, 1)`, `(NULL, 2)`, `(1.5, 3)`:
+  `SELECT b FROM o ORDER BY + + 1 DESC` and `ORDER BY - + - 1 DESC` give `3, 2, 1`, and
+  `ORDER BY -(1)` and `ORDER BY -2147483647` give the error of a number out of range.
+  `ORDER BY -2147483648` gives `1, 2, 3`: the literal 2147483648 does not fit 32 bits, so the
+  term is a constant. `SELECT COUNT(*) FROM o GROUP BY -2147483648` gives 3, and
+  `GROUP BY -2147483647` gives "1st GROUP BY term out of range - should be between 1 and 1".
+  `integer` reads the literal first and the signs after it, so it gives the same.
+
+A term that is equal to the expression of a result column. `Tree::same` in
+`src/select/tree.rs` says when two expressions are the same, and such a term sorts by the
+values of that result column:
+- `SELECT a + 1, b FROM o ORDER BY a + 1 DESC, 2` gives `(4, 5)`, `(3, 1)`, `(3, 7)`,
+  `(2.5, 3)`, `(2, 4)`, `(NULL, 2)`, `(NULL, 6)`, and `SELECT b, - b FROM o ORDER BY -b DESC`
+  gives `(1, -1)` to `(7, -7)`.
+- In a `SELECT DISTINCT`: `SELECT DISTINCT a + 1 FROM o ORDER BY a + 1 DESC` gives
+  `4, 3, 2.5, 2, NULL`, and so do `ORDER BY A + 1 DESC` and `ORDER BY o.a + 1 DESC`. A column
+  is the same with another case and with its table.
+In a `SELECT` with no `DISTINCT` the result is the same when the engine computes the term
+again, so the rule shows only in the next one.
+
+A term that is no result column in a `SELECT DISTINCT`. SQLite sorts by the term of a row
+that it does not name:
+- `SELECT DISTINCT a FROM o ORDER BY b` gives `2, NULL, 1.5, 1, 3`: for the two rows with
+  `a = 2` and for the two with NULL, the `b` of the first one.
+- `SELECT DISTINCT a FROM o ORDER BY a + 1` gives `NULL, 1, 1.5, 2, 3`,
+  `SELECT DISTINCT a FROM o ORDER BY - a` gives `NULL, 3, 2, 1.5, 1`,
+  `SELECT DISTINCT a + 1 FROM o ORDER BY 1 + a DESC` gives `4, 3, 2.5, 2, NULL`,
+  `SELECT DISTINCT a, b FROM o ORDER BY a + b, 2` gives seven rows, and
+  `SELECT DISTINCT a FROM o ORDER BY 1 + 1` gives `2, NULL, 1.5, 1, 3`.
+Here each one is the error "an ORDER BY term that is not a result column is not supported in
+a SELECT DISTINCT": the engine keeps the first row of two equal rows, and no document says
+that SQLite sorts by that one. `1 + a` is not the same expression as `a + 1` for `Tree::same`.
+
+A term that is no result column in a `SELECT` with `GROUP BY` follows the rules of an item:
+the section `mod order` has the queries, and the section `Bare` the columns.
 
 ## sort
 
@@ -2332,3 +2691,216 @@ A text value in the column of a term is an error here. Measured on
 `CREATE TABLE ot(s TEXT, a INTEGER)` with the rows `('b', 1)`, `('a', 2)`:
 `SELECT s, a FROM ot ORDER BY 1` gives `(a, 2)`, `(b, 1)` there. A text value in a column
 that is no term is no error: `SELECT s, a FROM ot ORDER BY 2 DESC` gives `(a, 2)`, `(b, 1)`.
+`SELECT s, a FROM ot ORDER BY s` gives `(a, 2)`, `(b, 1)`, and `SELECT a FROM ot ORDER BY s`
+gives `2, 1`. Both are that error here.
+
+`NULLS FIRST` and `NULLS LAST`, ticket #154. Measured on SQLite 3.46.1 with `yt sqlite`:
+- `SELECT a, b FROM o ORDER BY 1 NULLS LAST, 2` gives `(1, 4)`, `(1.5, 3)`, `(2, 1)`, `(2, 7)`,
+  `(3, 5)`, `(NULL, 2)`, `(NULL, 6)`, and `ORDER BY 1 NULLS FIRST, 2` gives the rows of
+  `ORDER BY 1, 2`, with the two NULL rows first.
+- `SELECT a, b FROM o ORDER BY 1 DESC NULLS FIRST, 2` gives `(NULL, 2)`, `(NULL, 6)`, `(3, 5)`,
+  `(2, 1)`, `(2, 7)`, `(1.5, 3)`, `(1, 4)`, and `ORDER BY 1 DESC NULLS LAST, 2 DESC` gives
+  `(3, 5)`, `(2, 7)`, `(2, 1)`, `(1.5, 3)`, `(1, 4)`, `(NULL, 6)`, `(NULL, 2)`.
+- `SELECT a, b FROM o ORDER BY a ASC NULLS LAST, b DESC NULLS FIRST` gives `(1, 4)`,
+  `(1.5, 3)`, `(2, 7)`, `(2, 1)`, `(3, 5)`, `(NULL, 6)`, `(NULL, 2)`, and so does
+  `select a, b from o order by a nulls last, b desc`.
+- `SELECT a, b FROM o ORDER BY a + 0 DESC NULLS FIRST, b` gives the rows of
+  `ORDER BY 1 DESC NULLS FIRST, 2`.
+So `NULLS FIRST` puts NULL before each number and `NULLS LAST` after each one, in `ASC` and
+in `DESC`, and `DESC` turns only the order of the numbers. Without `NULLS`, NULL is first in
+`ASC` and last in `DESC`: the measurements at the top of this section.
+Errors of the syntax in SQLite, and errors here: `SELECT a FROM o ORDER BY 1 NULLS`,
+`SELECT a FROM o ORDER BY 1 NULLS LAST DESC` and `SELECT a FROM o ORDER BY 1 NULLS FIRST LAST`.
+
+`sure`, ticket #154, says when it is sure which rows are before a place of the sorted rows.
+The sections `first` and `mod limit` have its two callers and their measurements.
+
+## mod limit
+
+In `src/select/limit.rs`: the module comment, with `Limit::cut` and `Cut::apply`. Ticket #154,
+part "LIMIT and OFFSET". Measured on SQLite 3.46.1 with `yt sqlite`, on the tables `o` and
+`emp` of the section `mod order`, and on `CREATE TABLE c(a INTEGER)`.
+This run had no network. The ticket names the section "The LIMIT clause" of
+https://www.sqlite.org/lang_select.html, and each rule below is from a measurement.
+
+The rows of a `LIMIT`:
+- `SELECT b FROM o LIMIT 2` gives `1, 2`, `SELECT b FROM o LIMIT 2 OFFSET 3` and
+  `SELECT b FROM o LIMIT 3, 2` give `4, 5`, and so does `select b from o limit 2 offset 3`.
+- After the sort: `SELECT b FROM o ORDER BY b DESC LIMIT 2` gives `7, 6`, and
+  `ORDER BY b DESC LIMIT 2 OFFSET 1` and `ORDER BY b DESC LIMIT 1, 2` give `6, 5`.
+  `SELECT a FROM o ORDER BY 1 NULLS LAST LIMIT 2 OFFSET 1` gives `1.5, 2`, and
+  `SELECT b FROM o ORDER BY a NULLS LAST, b DESC LIMIT 3` gives `4, 3, 7`.
+- `SELECT b FROM o LIMIT 100` gives the seven rows, `SELECT b FROM o LIMIT 2 OFFSET 100` gives
+  no row, and `SELECT b FROM o LIMIT 2 OFFSET 6` gives `7`.
+- A limit of 0: `SELECT b FROM o LIMIT 0` and `SELECT b FROM o LIMIT 0 OFFSET 0` give no row.
+- A negative limit is no limit: `SELECT b FROM o LIMIT -1` and `LIMIT -5` give the seven rows,
+  and `SELECT b FROM o LIMIT -1 OFFSET 5` and `LIMIT 5, -1` give `6, 7`.
+- A negative offset is 0: `SELECT b FROM o LIMIT 2 OFFSET -1`, `OFFSET -100` and
+  `LIMIT -3, 2` give `1, 2`.
+- The largest numbers: `SELECT b FROM o LIMIT 2147483648` and `LIMIT 9223372036854775807` give
+  the seven rows, and `LIMIT 9223372036854775807 OFFSET 9223372036854775807`,
+  `LIMIT 2 OFFSET 9223372036854775807` and `LIMIT 9223372036854775807, 2` give no row.
+
+The value of the two expressions:
+- An expression: `SELECT b FROM o LIMIT 1 + 1`, `LIMIT (2)`, `LIMIT - -2`,
+  `LIMIT CASE WHEN 1 THEN 2 END` and `LIMIT (SELECT 2)` give `1, 2`, `LIMIT NULL IS NULL` gives
+  `1`, and `LIMIT 1 + 1 OFFSET 2 * 2` gives `5, 6`.
+- A real number that is an integer: `SELECT b FROM o LIMIT 2.0`, `LIMIT CAST(2 AS REAL)` and
+  `LIMIT 4 / 2.0` give `1, 2`, and `LIMIT 2 OFFSET 1.0` gives `2, 3`.
+- Each other real number: `SELECT b FROM o LIMIT 1.5` and `LIMIT 2 OFFSET 1.5` give "datatype
+  mismatch".
+- NULL: `SELECT b FROM o LIMIT NULL`, `LIMIT 2 OFFSET NULL`, `LIMIT NULL OFFSET 1` and
+  `LIMIT 1 / 0` give "datatype mismatch". So do `SELECT a FROM emp LIMIT NULL`,
+  `SELECT b FROM o WHERE 0 LIMIT NULL`, `SELECT 1 LIMIT NULL` and
+  `SELECT (SELECT b FROM o LIMIT NULL)`: the value is computed when the `SELECT` reads no row.
+- `SELECT b FROM o LIMIT 9223372036854775807 + 1` and `LIMIT 1 OFFSET 1 + 9223372036854775807`
+  give "datatype mismatch": the sum is a real number there. Here it is "integer overflow",
+  the rule of the section `Num`. `LIMIT abs(-9223372036854775807 - 1)` gives "integer
+  overflow" there and here.
+- A text value: `SELECT b FROM o LIMIT '2'` and `LIMIT '2.0'` give `1, 2`,
+  `LIMIT 2 OFFSET '1'` gives `2, 3`, and `LIMIT 'x'` gives "datatype mismatch". Here each one
+  is the error of the section `Cell`: a text is no value of an expression.
+
+In each `SELECT`:
+- With no `FROM`: `SELECT 1 LIMIT 1`, `SELECT 1 LIMIT 5 OFFSET 0`, `SELECT 1 LIMIT -1` and
+  `SELECT 1 ORDER BY 1 LIMIT 1` give 1, and `SELECT 1 LIMIT 0`, `SELECT 1 LIMIT 1 OFFSET 1` and
+  `SELECT COUNT(*) LIMIT 0` give no row.
+- With an aggregate function: `SELECT COUNT(*) FROM o LIMIT 1` gives 7,
+  `SELECT COUNT(*) FROM o LIMIT 0` and `LIMIT 1 OFFSET 1` give no row, and
+  `SELECT MAX(a) FROM o ORDER BY 1 LIMIT 1` gives 3.
+- With `GROUP BY`: `SELECT a, COUNT(*) FROM o GROUP BY a ORDER BY a LIMIT 2` gives `(NULL, 2)`,
+  `(1, 1)`, with `LIMIT 2 OFFSET 3` it gives `(2, 2)`, `(3, 1)`,
+  `SELECT a, COUNT(*) FROM o GROUP BY a HAVING COUNT(*) > 1 ORDER BY a DESC NULLS FIRST LIMIT 1`
+  gives `(NULL, 2)`, and `SELECT a, SUM(b) FROM o GROUP BY a HAVING a IS NOT NULL ORDER BY
+  SUM(b) DESC, 1 LIMIT 2 OFFSET 1` gives `(3, 5)`, `(1, 4)`.
+- With `DISTINCT`: `SELECT DISTINCT a FROM o LIMIT 3` gives `2, NULL, 1.5`, and
+  `SELECT DISTINCT a FROM o ORDER BY a DESC LIMIT 3 OFFSET 1` gives `2, 1.5, 1`.
+- In an `INSERT`: after `INSERT INTO c SELECT b FROM o ORDER BY b DESC LIMIT 2 OFFSET 1`,
+  `SELECT a FROM c` gives `6, 5`, and after `INSERT INTO c SELECT b FROM o LIMIT 1` it gives
+  `6, 5, 1`.
+- In a subquery: `SELECT (SELECT b FROM o LIMIT 1 OFFSET 2), (SELECT b FROM o ORDER BY 1 DESC
+  LIMIT 1), (SELECT b FROM o LIMIT 0)` gives `3, 7, NULL`, and
+  `SELECT b FROM o WHERE b IN (SELECT b FROM o ORDER BY b LIMIT 2)` gives `1, 2`. The section
+  `Plan::run` has the `EXISTS`.
+
+A cut between two rows whose order is not sure. SQLite gives the rows of an order that it
+does not promise, and `Cut::apply` gives an error: "a LIMIT or an OFFSET between two rows
+with no sure order is not supported". The rule is the rule of the section `first` for the
+first row of a subquery, at each of the two places of the cut. `sure` in
+`src/select/order.rs` has it: a place is sure when the two rows there differ in a term of the
+`ORDER BY`, or when each row that is equal to them in the terms has the same values with the
+same types. With no `ORDER BY` the order is sure for one table with no primary key and no
+index, with no `GROUP BY`. A place at the start or at the end of the rows is always sure.
+- Rows that are equal in the terms and have the same values: `SELECT a FROM o ORDER BY a LIMIT
+  3` gives `NULL, NULL, 1`, `SELECT a FROM o ORDER BY a LIMIT 1` gives `NULL`, and
+  `SELECT a, b FROM o ORDER BY a LIMIT 4` gives `(NULL, 2)`, `(NULL, 6)`, `(1, 4)`, `(1.5, 3)`.
+  So it is here.
+- Rows that are equal in the terms and have other values: `SELECT a, b FROM o ORDER BY a LIMIT
+  1` gives `(NULL, 2)`, `SELECT a, b FROM o ORDER BY a DESC LIMIT 2` gives `(3, 5)`, `(2, 1)`,
+  `SELECT a, b FROM o ORDER BY a DESC LIMIT 1 OFFSET 1` gives `(2, 1)`,
+  `SELECT a, b FROM o ORDER BY a LIMIT 5` gives five rows with `(2, 1)` last, and
+  `SELECT b FROM o ORDER BY a LIMIT 1` gives `2`. In each one SQLite takes the row of the
+  first insert, and no document promises it. Each one is the error here.
+- The groups of a `GROUP BY` with no `ORDER BY`: `SELECT a FROM o GROUP BY a LIMIT 2` gives
+  `NULL, 1`, the order of the terms. The engine has the groups in another order (section
+  `mod group`), so it is the error here. `SELECT a FROM o GROUP BY a LIMIT 5` gives the five
+  groups and `LIMIT 0` gives no row: these cuts are at the end and at the start, and the
+  engine gives the five groups in its order.
+- Two tables: `SELECT o.b FROM o, o AS p LIMIT 1` gives `1`. It is the error here.
+  `SELECT 5 FROM o, o AS p LIMIT 3` gives `5, 5, 5`: each row has the same value, so it is
+  `5, 5, 5` here.
+- A table with an index: the section `first` has `SELECT (SELECT a FROM x LIMIT 1)`.
+
+A count of 0, measured for the review of ticket #154. SQLite then computes no part of the
+`SELECT`, and `Plan::run` returns no row before it reads one. `L` is
+`abs(-9223372036854775807 - 1)` and `M` is `abs(b - 9223372036854775807 - 2)`: `SELECT L`
+and `SELECT M FROM o LIMIT 1` give "integer overflow", for the row with `b = 1`.
+- Each of these gives no row: `SELECT L LIMIT 0`, `SELECT COUNT(L) LIMIT 0`,
+  `SELECT COUNT(*) HAVING L LIMIT 0`, `SELECT M FROM o LIMIT 0`,
+  `SELECT M FROM o ORDER BY b LIMIT 0`, `SELECT b FROM o ORDER BY M LIMIT 0`,
+  `SELECT b FROM o WHERE M > 0 LIMIT 0`, `SELECT DISTINCT M FROM o LIMIT 0`,
+  `SELECT COUNT(M) FROM o LIMIT 0`, `SELECT a, COUNT(M) FROM o GROUP BY a LIMIT 0` and
+  `SELECT abs(o.b - 9223372036854775807 - 2) FROM o, o AS p LIMIT 0`.
+- `SELECT (SELECT M FROM o LIMIT 0)` gives NULL, and `SELECT EXISTS(SELECT COUNT(L) LIMIT 0)`
+  and `SELECT EXISTS(SELECT 1 FROM o WHERE M LIMIT 0)` give 0. After
+  `INSERT INTO c SELECT M FROM o LIMIT 0`, `c` has no row.
+- The offset is not computed: `SELECT b FROM o LIMIT 0 OFFSET NULL`, `LIMIT 0 OFFSET 1.5`,
+  `LIMIT NULL, 0`, `LIMIT 1.5, 0`, `LIMIT 0.0 OFFSET NULL`, `LIMIT 1 - 1 OFFSET NULL`,
+  `LIMIT 0 OFFSET L` and `SELECT 1 LIMIT 0 OFFSET NULL` give no row. The count is computed:
+  `SELECT b FROM o LIMIT 0, NULL` gives "datatype mismatch". So `Limit::cut` computes the
+  count first.
+- With rows that are equal in the term: `SELECT a, b FROM o ORDER BY a LIMIT 0 OFFSET 1`,
+  `ORDER BY a LIMIT 0` and `ORDER BY a LIMIT 1, 0` give no row.
+- An error that SQLite finds before it runs is still an error: `SELECT nosuch FROM o LIMIT
+  0` gives "no such column", `SELECT abs(1, 2) FROM o LIMIT 0` gives "wrong number of
+  arguments", `SELECT (SELECT 1, 2) FROM o LIMIT 0` gives "sub-select returns 2 columns", and
+  `SELECT a FROM o ORDER BY 5 LIMIT 0` gives "1st ORDER BY term out of range".
+
+The rows that an offset removes, measured for the review of ticket #154:
+- With no sort, SQLite does not compute their items: `SELECT M FROM o LIMIT 2 OFFSET 1` and
+  `LIMIT 1, 2` give `9223372036854775807, 9223372036854775806`, `LIMIT -1 OFFSET 5` gives
+  `9223372036854775803, 9223372036854775802`, and `LIMIT 2 OFFSET 7` gives no row.
+  `SELECT (SELECT M FROM o LIMIT 1 OFFSET 1)` gives `9223372036854775807`, and after
+  `INSERT INTO c SELECT M FROM o LIMIT 1 OFFSET 1`, `c` has that one row.
+- These parts are computed for each row, and each one gives "integer overflow":
+  `SELECT M FROM o ORDER BY b LIMIT 2 OFFSET 1`, `SELECT DISTINCT M FROM o LIMIT 2 OFFSET 1`,
+  `SELECT b FROM o WHERE M > 0 LIMIT 2 OFFSET 1` and `SELECT COUNT(M) FROM o LIMIT 1 OFFSET 1`.
+- With no `FROM`: `SELECT L LIMIT 1 OFFSET 1` and `SELECT L, COUNT(*) LIMIT 1 OFFSET 1` give
+  no row, and `SELECT EXISTS(SELECT L LIMIT 1 OFFSET 1)` gives 0.
+  `SELECT COUNT(L) LIMIT 1 OFFSET 1` and `SELECT COUNT(*) HAVING L LIMIT 1 OFFSET 1` give
+  "integer overflow". So the items are not computed, and the argument of an aggregate
+  function and the `HAVING` are.
+`Plan::run` follows it for one table in a sure order with no sort, no group and no
+`DISTINCT`, and `Plan::without_from` for a `SELECT` with no `FROM`. In each other `SELECT`
+the engine computes the items of each row. No measurement above shows that SQLite does not,
+except for the groups, which are not measured: an error there is an error, never a guess.
+
+A real number at the end of the integers, measured for the review of ticket #154:
+- `SELECT b FROM o LIMIT -9223372036854775808.0`, `LIMIT 1 OFFSET -9223372036854775808.0`,
+  `LIMIT 9223372036854775808.0`, `LIMIT -1e19` and `LIMIT 1e19` give "datatype mismatch".
+  So do `LIMIT CAST(-9223372036854775807 - 1 AS REAL)`, `LIMIT CAST(9223372036854775807 AS
+  REAL)`, and the two as an offset after `LIMIT 1`: the two values are the negative of 2 to
+  the power 63, and 2 to the power 63.
+- The next real numbers are integers: `LIMIT -9223372036854774784.0`,
+  `LIMIT 9223372036854774784.0`, `LIMIT CAST(-9223372036854774784 AS REAL)` and
+  `LIMIT CAST(9223372036854774784 AS REAL)` give the seven rows. As an offset after
+  `LIMIT 1`, the negative ones give `1` and the positive ones give no row.
+- A real literal with more than 15 digits is an error of the lexer here (section
+  `real_literal`), so the tests have the forms with `CAST`.
+- The integer itself works: `LIMIT -9223372036854775807 - 1` gives the seven rows, and
+  `LIMIT 1 OFFSET -9223372036854775807 - 1` gives `1`.
+
+The limit of result rows of `Database::set_result_row_limit` is a limit of this engine, and
+no measurement of SQLite is behind it. Since ticket #154 it counts the rows after the cut:
+`Plan::run` checks it after `Cut::apply`. With a `LIMIT`, `emit` does not stop at the first
+row above that limit, so the rows before the cut are bound by the limit of row combinations.
+With no `ORDER BY` and a sure order, `Plan::run` stops at the last row of the cut. The test
+`result_row_limit_counts_the_rows_after_limit_and_offset` holds the rule.
+
+## Parser::limit
+
+In `src/select/limit.rs`. Ticket #154. Measured on SQLite 3.46.1 with `yt sqlite`, on the
+tables of the section `mod limit`.
+
+`LIMIT <expr> [(OFFSET | ,) <expr>]` is the last part of a `SELECT`. With a `,` the first
+expression is the offset: the section `mod limit` has `LIMIT 3, 2`.
+
+A name in the two expressions is no column:
+- `SELECT b FROM o LIMIT a`, `SELECT b FROM o LIMIT 2 OFFSET b`, `SELECT b FROM o LIMIT o.a`
+  and `SELECT b AS x FROM o LIMIT x` give "no such column", with the name.
+- In a subquery, a column of the outer query too: `SELECT b, (SELECT a FROM emp LIMIT o.b)
+  FROM o` and `SELECT b, (SELECT x.b FROM o AS x ORDER BY 1 LIMIT 1 OFFSET o.b) FROM o` give
+  "no such column: o.b".
+The parser reads the two expressions with no table of the `FROM` and of the outer query, so
+each of these is the error "unsupported syntax" at the name here, as a name in a `SELECT`
+without `FROM` is. After the `LIMIT` a name is a column again:
+`SELECT b, (SELECT 5 LIMIT 1) + a FROM o WHERE b = 1` gives `(1, 7)`.
+- `SELECT b FROM o LIMIT COUNT(*)` gives "misuse of aggregate function COUNT()". Here it is
+  the error of `Rules::aggregate` for a place with no aggregate function.
+- A subquery works: `SELECT b FROM o LIMIT (SELECT 2)` gives `1, 2`.
+
+Errors of the syntax in SQLite, and errors here: `SELECT b FROM o LIMIT`,
+`SELECT b FROM o LIMIT 1 OFFSET`, `SELECT b FROM o LIMIT 1,`,
+`SELECT b FROM o LIMIT 1, 2 OFFSET 3`, `SELECT b FROM o LIMIT 1 OFFSET 2, 3`,
+`SELECT b FROM o OFFSET 1`, `SELECT b FROM o LIMIT 1 LIMIT 1`,
+`SELECT b FROM o LIMIT 1 ORDER BY 1` and `SELECT b FROM o LIMIT 1 2`.

@@ -10,9 +10,9 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 |---|---|
 | Score on expressions and tables | **20,024 of 20,024** records of two SQLite test files give the same answer as SQLite |
 | Score on aggregates and `GROUP BY`, in work | 19,940 of 20,024 records of two more SQLite test files |
-| Score on SQLite's whole test suite | **5,797,341 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.26%. 413 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
+| Score on SQLite's whole test suite | **5,799,855 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.31%. 413 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
 | Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
-| Generated SQL compared with real SQLite | **2,684 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,201 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
+| Generated SQL compared with real SQLite | **2,736 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,149 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |
 | Code | Rust, with no dependencies |
 
@@ -59,7 +59,7 @@ let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1)
 | Area | Built | Not built yet |
 |---|---|---|
 | Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns and an `INTEGER PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT` with a column list, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, and a script of statements with `;` between them | `UPDATE`, views, triggers, storage on disk |
-| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table, `GROUP BY` on columns with `HAVING`, `ORDER BY` with the number of a result column, subqueries in an expression | `JOIN ... ON`, an aggregate function with `GROUP BY`, `ORDER BY` with a column name, `LIMIT`, a subquery in `FROM` |
+| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table and of each group, `GROUP BY` with a number, an alias or an expression in each term, `HAVING` with and without `GROUP BY`, `ORDER BY` with a number, an alias or an expression in each term and with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`, `LIMIT` and `OFFSET`, subqueries in an expression | `JOIN ... ON`, `COLLATE`, a column outside an aggregate function when the `SELECT` has no single `MIN` or `MAX`, a `LIMIT` that cuts between two rows with no sure order, `UNION`, a subquery in `FROM` |
 | Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list or a subquery, a subquery as an operand, `EXISTS`, `CASE`, `CAST`, `COALESCE`, `NULLIF`, `abs`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
 | Values | Integers, real numbers, NULL, and text that a table stores and a `SELECT` gives back | Text as an operand, and blobs |
 
@@ -428,12 +428,12 @@ An alias for the table, `INDEXED BY`, `ORDER BY`, `LIMIT`, `RETURNING` and a sch
 
 #### SELECT with FROM
 
-`SELECT [ALL | DISTINCT] <item> {, <item>} FROM <table> {<join> <table>} [WHERE <expr>] [GROUP BY <term> {, <term>} [HAVING <expr>]] [ORDER BY <term> {, <term>}]` reads from tables.
+`SELECT [ALL | DISTINCT] <item> {, <item>} FROM <table> {<join> <table>} [WHERE <expr>] [GROUP BY <term> {, <term>}] [HAVING <expr>] [ORDER BY <term> {, <term>}] [LIMIT <limit>]` reads from tables.
 A `<table>` is `<name>`, `<name> AS <alias>` or `<name> <alias>`, and a `<join>` is a comma or `CROSS JOIN`.
 With no aggregate function and no `GROUP BY`, the result has one row for each combination of one row of each table.
 `ON`, `USING`, `JOIN` without `CROSS`, `INNER`, `LEFT`, `NATURAL`, a schema name and a subquery in `FROM` are errors.
-So are `LIMIT`, `OFFSET`, `UNION`, and a `HAVING` with no `GROUP BY`.
-The sections "Aggregate functions with FROM", "GROUP BY and HAVING", "ORDER BY" and "Subqueries" have the rules of these parts.
+So are `UNION`, and an `OFFSET` with no `LIMIT`.
+The sections "Aggregate functions with FROM", "GROUP BY and HAVING", "ORDER BY", "LIMIT and OFFSET" and "Subqueries" have the rules of these parts.
 
 The rows of one table come in the order of their inserts, and with more tables the first table of the `FROM` is the outer loop.
 SQLite makes no promise about the order of the rows of a `SELECT` without `ORDER BY`, and the test file does not test this order: each of its queries sorts the result.
@@ -476,60 +476,107 @@ An `IN` does not remove this error, as it removes an error of arithmetic: for a 
 
 #### Aggregate functions with FROM
 
-A `SELECT` with `FROM` and no `GROUP BY` can have aggregate functions in its items: `COUNT(*)`, `COUNT(<expr>)`, `SUM`, `MIN`, `MAX` and `AVG`, each with `ALL` or `DISTINCT` in front of the argument.
-The result is then one row, computed over the row combinations that the `WHERE` keeps.
+A `SELECT` with `FROM` can have aggregate functions in its items, in its `HAVING` and in the terms of its `ORDER BY`: `COUNT(*)`, `COUNT(<expr>)`, `SUM`, `MIN`, `MAX` and `AVG`, each with `ALL` or `DISTINCT` in front of the argument.
+With a `GROUP BY`, each one is computed over the row combinations of one group: the section "GROUP BY and HAVING".
+With no `GROUP BY`, the result is one row, computed over the row combinations that the `WHERE` keeps.
 With no such row combination, and with a table that has no row, the result is still one row: `COUNT` gives 0, and each other aggregate function gives NULL.
 A NULL counts only for `COUNT(*)`, and `DISTINCT` counts each value one time.
 An item can be an expression around aggregate functions, with two or more of them: `SELECT - COUNT(*) * 2 + MAX(a) FROM t`.
 `SUM` of integers is an integer, and an integer overflow in it is the error `integer overflow`, as in SQLite. `SUM` with a real value is a real number, and `AVG` is a real number.
 For `MIN`, `MAX` and a `DISTINCT`, the first one of two equal values stays, so the integer 1 before the real number 1.0 gives the integer.
-The engine computes each aggregate function in one pass over the row combinations, and keeps none of them.
+The engine computes each aggregate function in one pass over the row combinations. For each group it keeps the first row combination, and the one of the minimum or maximum for a bare column.
+
+A bare column is a column outside an aggregate function, next to an aggregate function, that is no term of the `GROUP BY`.
+When the `SELECT` has exactly one aggregate function and that one is a `MIN` or a `MAX`, a bare column has its value from the row combination of the minimum or the maximum: `SELECT MAX(a), b FROM t`. That is the rule of the section "Bare columns in an aggregate query" of https://www.sqlite.org/lang_select.html.
+When two row combinations have the minimum, SQLite takes the first one that it reads. The engine does the same for one table that has no primary key and no index, and with no `DISTINCT` in the function.
+With no row combination, a bare column is NULL.
 
 These are errors:
-- A column outside an aggregate function, next to an aggregate function: `SELECT a, COUNT(*) FROM t`. SQLite gives a value of one row.
-- An aggregate function in the `WHERE`, and an aggregate function inside an aggregate function, as in SQLite.
-- An aggregate function in a `SELECT` with `GROUP BY`. SQLite gives a value.
+- Each other bare column: `SELECT a, COUNT(*) FROM t`, `SELECT MAX(a), MIN(a), b FROM t` and `SELECT MAX(a), b FROM t HAVING MAX(a) > 1`, which has two aggregate functions. SQLite gives a value of one row, and its document does not say which row.
+- A bare column when two row combinations have the minimum or the maximum, have other values in the bare columns, and are not in the order of the inserts of one table, or the function has `DISTINCT`. SQLite gives a value.
+- A bare column when the `MIN` or `MAX` has no value and the group has two or more row combinations. SQLite gives a value.
+- An aggregate function in the `WHERE`, in a term of the `GROUP BY`, in a `LIMIT`, and inside an aggregate function, as in SQLite.
+- An aggregate function in a term of the `ORDER BY` of a `SELECT` with `FROM` that has no `GROUP BY` and no aggregate function in an item, as in SQLite.
 - A text value in the argument of an aggregate function. SQLite gives a value.
 - An item with an integer overflow outside of `SUM`, such as `MAX(a) + 9223372036854775807`. SQLite gives a real number.
 - `COUNT()` with no argument, `total` and `group_concat`. SQLite gives a value.
 
-The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod aggregate` and `Sum`.
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod aggregate`, `Bare` and `Sum`.
 
 #### GROUP BY and HAVING
 
 `GROUP BY <term> {, <term>}` makes one result row for each group.
-A term is a column of a table of the `FROM`: `<column>`, `<table>.<column>` or `<alias>.<column>`, with the rules of the section "Column names".
+A term is one of these, as in SQLite:
+- An integer literal, also with a sign or in parentheses: the number of a result column, from 1. A number that is 0, negative or higher than the number of result columns is an error. An integer that does not fit 32 bits is a constant.
+- A name. It is a column of a table of the `FROM` when one has it, and if not, the first result column with that alias: in `SELECT a AS b, COUNT(*) FROM t GROUP BY b` the term is the column `b`.
+- Each other expression: `GROUP BY a + 1`. A constant makes all rows one group.
+
 A group is the row combinations that the `WHERE` keeps and that have the same values in each term. NULL is one group, as in SQLite.
 With no row combination after the `WHERE`, the result has no row.
-An item can name only columns that are terms. An item that names another column is the error `a column that is not in the GROUP BY is not supported`. SQLite gives a value of one row of the group.
+An item, the `HAVING` and a term of the `ORDER BY` can have aggregate functions, each one computed over the row combinations of the group, and the terms: a column that is a term, and an expression that is the same as a term. `SELECT (a + 1) * 2, COUNT(*) FROM t GROUP BY a + 1` works.
+Each other column is a bare column, with the rules of the section "Aggregate functions with FROM". With no single `MIN` or `MAX` it is the error `a column that is not in the GROUP BY is not supported`: in `SELECT a FROM t GROUP BY a + 1` the column `a` is not the term. SQLite gives a value of one row of the group.
 A `*` works when each of its columns is a term.
-`HAVING <expr>` keeps a group when the expression is true: not 0 and not NULL. It can name only columns that are terms.
+`HAVING <expr>` keeps a group when the expression is true: not 0 and not NULL.
+`HAVING` works with no `GROUP BY` when an item has an aggregate function: all rows are then one group, and the result has one row or none. With no `GROUP BY` and no aggregate function in an item, a `HAVING` is an error, as in SQLite, also with an aggregate function in the `HAVING`.
+A `SELECT` without `FROM` can have a `HAVING` with the same rule: `SELECT COUNT(*) HAVING 0` gives no row.
 `DISTINCT` removes equal rows after the groups are made.
 SQLite makes no promise about the order of the groups. The engine gives them in the order of the first row combination of each group, and this order is no promise.
-The engine makes the groups in one pass over the row combinations. It keeps one entry for each group, and no row combination.
+The engine makes the groups in one pass over the row combinations. It keeps one entry for each group, with the first row combination of the group.
+An integer and a real number with the same value are one group, and the group has the value of its first row combination, as in SQLite.
 
-These are errors, and SQLite gives a value for each one:
-- An aggregate function in an item or in the `HAVING`: `an aggregate function in a SELECT with GROUP BY is not supported`.
-- A term that is a number (`GROUP BY 1`), the alias of an item, or another expression.
-- A text value in a term.
-- `GROUP BY` in a `SELECT` without `FROM`.
+These are errors:
+- An aggregate function in a term, also when the term is the number or the alias of a result column with one: `aggregate functions are not allowed in the GROUP BY clause`, as in SQLite.
+- An alias in a larger term: `SELECT a AS z FROM t GROUP BY z + 1` is `no such column: z`. SQLite gives a value. An alias in the `HAVING` is the same error.
+- A text value in a term. SQLite gives a value.
+- An integer and a real number with the same value in one group, when the `FROM` is not one table with no primary key and no index: the first row combination is then not sure. SQLite gives a value.
+- `GROUP BY` in a `SELECT` without `FROM`. SQLite gives a value.
 
-A `HAVING` with no `GROUP BY` is an error.
-The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod group`, `Parser::group_by` and `Groups`.
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod group`, `Parser::group_by`, `Groups` and `Bare`.
 
 #### ORDER BY
 
-`ORDER BY <term> {, <term>}` at the end of a `SELECT` sorts the rows of the result. It works with `FROM` and without `FROM`.
-A term is `<n>`, `<n> ASC` or `<n> DESC`, and `<n>` is an integer literal: the number of a result column, from 1.
-The rows come in the order of the first term, and a later term decides for rows that are equal in each term before it. `DESC` turns the order of its term.
-NULL is below each number, and an integer and a real number compare by their exact numbers, as `<` does. Both are as in SQLite.
-The sort comes after `DISTINCT`, and after `GROUP BY` and `HAVING`.
-A number that is 0 or higher than the number of result columns is an error, as in SQLite, also when the result has no row.
-SQLite makes no promise about the order of two rows that are equal in each term. The engine keeps the order that the rows had before the sort, and this order is no promise.
-The limit of `Database::set_result_row_limit` counts the rows before the sort, as it does with no `ORDER BY`.
+`ORDER BY <term> {, <term>}` in a `SELECT` sorts the rows of the result. It works with `FROM` and without `FROM`, with `GROUP BY`, with aggregate functions, with `DISTINCT`, and in `INSERT ... SELECT`.
+A term is `<expr> [ASC | DESC] [NULLS FIRST | NULLS LAST]`, and the `<expr>` is one of these, as in SQLite:
+- An integer literal, also with a sign or in parentheses: the number of a result column, from 1. A number that is 0, negative or higher than the number of result columns is an error, also when the result has no row. An integer that does not fit 32 bits is a constant.
+- A name that is the alias of a result column, also in parentheses: the first result column with that alias. A column of a `*` has its name as an alias. A name that is an alias and a column of the `FROM` is the alias: `SELECT b AS a FROM t ORDER BY a` sorts by `b`. In a larger expression, and with its table in front, the name is the column: `ORDER BY a + 0` and `ORDER BY t.a` sort by the column `a`.
+- Each other expression, also one that is no result column: `SELECT a FROM t ORDER BY b` and `ORDER BY a + b`. A term that is the same expression as a result column is that result column. A constant sorts no row.
 
-These are errors, and SQLite gives a result for each one: a term that is a column name, an alias or another expression, `COLLATE`, `NULLS FIRST`, `NULLS LAST`, `LIMIT`, `OFFSET`, and a term on a column that has a text value.
+The rows come in the order of the first term, and a later term decides for rows that are equal in each term before it. `DESC` turns the order of its term.
+Without `NULLS`, NULL is below each number: it comes first in `ASC` and last in `DESC`. `NULLS FIRST` and `NULLS LAST` put it first or last in both.
+An integer and a real number compare by their exact numbers, as `<` does. All of this is as in SQLite.
+The sort comes after `DISTINCT`, and after `GROUP BY` and `HAVING`. In a `SELECT` with groups, a term follows the rules of an item: it can have aggregate functions and the terms of the `GROUP BY`.
+Two rows with equal sort keys have no promised order. SQLite makes no promise about it. The engine keeps the order that the rows had before the sort, and this order is no promise.
+The engine computes each term for each row of a `SELECT` with `FROM`, and no term of a `SELECT` without `FROM` and of an `EXISTS`, as SQLite does.
+With no `LIMIT`, the limit of `Database::set_result_row_limit` counts the rows before the sort, as it does with no `ORDER BY`.
+
+These are errors, and SQLite gives a result for each one:
+- `COLLATE` in a term.
+- A term that is no result column in a `SELECT DISTINCT`: `SELECT DISTINCT a FROM t ORDER BY b` and `ORDER BY a + 1`. SQLite sorts by a row that the engine does not know. A term that is the same expression as a result column works.
+- An alias in a larger term: `SELECT a AS z FROM t ORDER BY z + 1` is `no such column: z`.
+- A term with a column that is no term of the `GROUP BY` and in no aggregate function, with the rules of a bare column.
+- A term on a column that has a text value.
+
 The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod order`, `terms` and `sort`.
+
+#### LIMIT and OFFSET
+
+`LIMIT <count>`, `LIMIT <count> OFFSET <offset>` and `LIMIT <offset>, <count>` at the end of a `SELECT` cut the rows of the result, after the sort.
+They work in each `SELECT` that the engine runs: with and without `ORDER BY`, with and without `FROM`, with groups, in `INSERT ... SELECT` and in a subquery.
+These rules are as in SQLite:
+- The result leaves out the first `<offset>` rows and then has `<count>` rows at most. A count of 0 gives no row, and then no other part of the `SELECT` is computed, the offset too: `SELECT abs(-9223372036854775807 - 1) LIMIT 0` gives no row and no error.
+- With no `ORDER BY`, no group and no `DISTINCT`, the items of a row that the offset removes are not computed.
+- A negative count is no limit, and a negative offset is 0.
+- Each of the two is an expression that names no column: `LIMIT 1 + 1` and `LIMIT (SELECT 2)` work, and a name is an error.
+- A real number that is exactly an integer is that integer: `LIMIT 2.0`. NULL and each other real number, such as `1.5` and `CAST(-9223372036854775807 - 1 AS REAL)`, are the error `datatype mismatch`, also when the `SELECT` reads no row.
+
+The limit of `Database::set_result_row_limit` counts the rows after `LIMIT` and `OFFSET`. With a `LIMIT`, the engine can hold more rows than that limit before the cut, and the limit of row combinations is the bound.
+
+These are errors, and SQLite gives a result for each one:
+- A cut between two rows whose order is not sure: `a LIMIT or an OFFSET between two rows with no sure order is not supported`. With `ORDER BY`, that is two rows with equal sort keys and other values, such as `SELECT a, b FROM t ORDER BY a LIMIT 1` when two rows have the lowest `a`. With no `ORDER BY`, the order is sure only for one table that has no primary key and no index, with no `GROUP BY`: SQLite reads each other `FROM`, and gives the groups, in an order of its own. A cut that removes no row, and a cut between rows with the same values, is never this error.
+- A text value: `LIMIT '2'`. SQLite reads the number in it.
+- An `OFFSET` with no `LIMIT` is an error in SQLite too.
+
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod limit` and `Parser::limit`.
 
 #### Subqueries
 
@@ -546,11 +593,11 @@ A list of one subquery, `x IN ((<select>))`, is `x IN (<select>)`, as in SQLite:
 Its value is the first column of the first row of the subquery, and NULL when the subquery has no row.
 The subquery has one result column: two or more are the error `sub-select returns 2 columns - expected 1`, as in SQLite, so a row value such as `(SELECT 1, 2)` is an error.
 A subquery with two or more rows gives the value of its first row, as in SQLite, in these two forms:
-- With `ORDER BY`: the first row of the sort. When two rows are equal in the order and are not the same value, the integer 1 and the real number 1.0, the first row is not sure.
+- With `ORDER BY`: the first row of the sort. When two rows are equal in each term and are not the same value, such as the integer 1 and the real number 1.0, the first row is not sure.
 - With no `ORDER BY` and no `GROUP BY`, on one table that has no primary key and no index: the first row in the order of the inserts that the `WHERE` keeps. `DISTINCT` changes nothing there. The subquery computes only the item of that row.
 
 Each other subquery with two or more rows is the error `a subquery with more than one row is not supported`, and SQLite gives the value of a first row: a table with an `INTEGER PRIMARY KEY` or with an index, two or more tables in the `FROM`, and `GROUP BY`, each one with no `ORDER BY`. SQLite reads those rows in an order of its own.
-`LIMIT` is an error, also in a subquery. SQLite gives a value.
+A `LIMIT` in the subquery cuts its rows first, with the rules of the section "LIMIT and OFFSET": `(SELECT a FROM t LIMIT 1 OFFSET 2)` gives the third row of one table with no primary key and no index.
 A text as the value of a subquery is the error `text in an expression is not supported`. SQLite gives the text.
 
 `EXISTS ( <select> )` gives 1 when the subquery has one row or more, and 0 when it has none. `NOT EXISTS` is the `NOT` of that.
@@ -561,7 +608,7 @@ A name in a subquery that is an operand or an `EXISTS` is a column of the `FROM`
 So a name that both have is the column of the subquery, `<table>.<column>` names the outer table, and an alias of the subquery hides an outer table with the same name: `SELECT (SELECT t.a FROM u AS t) FROM t` reads `u.a`. All three are as in SQLite.
 A subquery that names a column of the outer query gives its value for each row of the outer query, and the engine runs it for each row.
 A subquery that names no column of the outer query runs one time for a statement, on the first row that needs it.
-The subquery can have aggregate functions, `GROUP BY`, `DISTINCT` and `ORDER BY`, with the rules of their sections.
+The subquery can have aggregate functions, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` and `LIMIT`, with the rules of their sections.
 A subquery in a subquery works when the inner one names only its own columns and the columns of the query directly around it. A name from two levels out is an error. SQLite gives a value.
 A subquery in a subquery counts for the limit of 100 levels of nesting.
 Each error in a subquery is an error for the statement, and no `IN` around it removes it.
@@ -620,8 +667,9 @@ A `SELECT` with a table that has no row reads none too, so it is never this erro
 A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
 
 `Database::set_result_row_limit` sets the highest number of rows in the result of one `SELECT`.
-A `SELECT` with more rows is an error that names the limit, `the result has more than 1000 rows`, and it stops at the first row above the limit.
-The limit counts the rows of the result of the statement. It does not count the rows of a subquery.
+A `SELECT` with more rows is an error that names the limit, `the result has more than 1000 rows`, and with no `LIMIT` it stops at the first row above the limit.
+The limit counts the rows of the result of the statement, after its `LIMIT` and `OFFSET`. It does not count the rows of a subquery.
+A `SELECT` with a `LIMIT` can hold more rows than this limit before the cut, and the limit of row combinations is the bound there.
 The limit holds for each `SELECT` of a script, not only for the last one.
 
 ### The page and the server
@@ -701,7 +749,7 @@ end
 
 ### Expressions
 
-The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>} [ORDER BY <term> {, <term>}]` without `FROM`. Its result is one row, and the section "ORDER BY" has the rules of the terms.
+The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>} [HAVING <expr>] [ORDER BY <term> {, <term>}] [LIMIT <limit>]` without `FROM`. Its result is one row, or no row when the `HAVING` or the `LIMIT` removes it. The sections "GROUP BY and HAVING", "ORDER BY" and "LIMIT and OFFSET" have the rules of these parts.
 An item is an expression with an optional alias.
 
 #### Operators and precedence
@@ -855,7 +903,7 @@ The server keeps nothing after a request.
 `site/` holds the live page.
 The section "How the score grew" shows the score after each merged pull request, and the pull requests of each day of the hackathon.
 `site/README.md` has the two files that it reads, and the script that makes one of them.
-The box holds a script: one statement, or more with a `;` between them. Three of its examples make a table and read it.
+The box holds a script: one statement, or more with a `;` between them. Four of its examples make a table and read it.
 The button "Run" runs the script in the engine in the browser, on a new database.
 The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
 The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.

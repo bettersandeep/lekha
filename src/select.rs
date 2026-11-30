@@ -17,6 +17,7 @@ mod compute;
 mod group;
 mod index;
 mod keywords;
+mod limit;
 mod order;
 mod remove;
 mod rules;
@@ -709,8 +710,9 @@ impl Limits {
     }
 
     /// The error for a result that has `rows` rows, when that is above the limit.
-    /// A `SELECT` with `FROM` calls this before it adds a row, so its result never has more
-    /// rows than the limit. A subquery does not call it: `Compute::result_rows` has the rule.
+    /// A `SELECT` with `FROM` and no `LIMIT` calls this before it adds a row, so its result
+    /// never has more rows than the limit. With a `LIMIT`, `Plan::run` calls it for the rows
+    /// after the cut. A subquery does not call it: `Compute::result_rows` has the rule.
     fn result_rows(&self, rows: usize) -> Result<(), Error> {
         match self.result_row_limit {
             Some(limit) if rows > limit => {
@@ -868,16 +870,24 @@ pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
     rows.into_iter().next().ok_or_else(none)
 }
 
+/// The parts of a `SELECT` without `FROM` that `Parser::items_without_from` read.
+struct WithoutFrom {
+    items: Vec<Id>,
+    having: Option<Id>,
+    limit: Option<limit::Limit>,
+}
+
 impl<'a> Parser<'a> {
-    /// Reads the items of `SELECT [ALL | DISTINCT] <item> {, <item>} [ORDER BY <terms>]`,
-    /// a `SELECT` without `FROM`, to the end of the statement. An item is
-    /// `<expr> [[AS] <alias>]`, and the module `order` has the terms.
-    /// `columns` gets the number of items after the statement is parsed to its end.
+    /// Reads `SELECT [ALL | DISTINCT] <item> {, <item>} [HAVING <expr>] [ORDER BY <terms>]
+    /// [LIMIT <limit>]`, a `SELECT` without `FROM`, to the end of the statement. An item is
+    /// `<expr> [[AS] <alias>]`, and the modules `group`, `order` and `limit` have the rest.
+    /// Gives the items, the `HAVING` and the `LIMIT`. `columns` gets the number of items
+    /// after the statement is parsed to its end. A `GROUP BY` is an error here.
     /// Returns an error for each other statement.
     fn items_without_from(
         &mut self,
         columns: &dyn Fn(usize) -> Result<(), Error>,
-    ) -> Result<Vec<Id>, Error> {
+    ) -> Result<WithoutFrom, Error> {
         if !self.keyword("SELECT") {
             return Err(self.unexpected());
         }
@@ -886,33 +896,45 @@ impl<'a> Parser<'a> {
             self.keyword("DISTINCT");
         }
         let mut items = Vec::new();
+        let mut names = Vec::new();
         loop {
             items.push(self.checked(false)?);
             // The source of the limit is at `MAX_COLUMNS`.
             if items.len() > MAX_COLUMNS {
                 return Err(Error("too many columns in result set".to_string()));
             }
-            // The alias has no effect on the result.
+            // The alias has no effect on the values of the result.
             let has_as = self.keyword("AS");
-            match self.peek() {
+            names.push(match self.peek() {
                 Some(Token::Word(word)) if !is_keyword(word) => {
                     self.pos += 1;
+                    Some(word)
                 }
                 _ if has_as => return Err(self.unexpected()),
-                _ => {}
-            }
+                _ => None,
+            });
             if self.peek() != Some(Token::Comma) {
                 break;
             }
             self.pos += 1;
         }
+        let outputs = tables::Output::of_items(&items, names);
+        let aggregate = items
+            .iter()
+            .any(|id| !aggregate::find(&self.tree, *id).aggregates.is_empty());
+        let having = self.having(aggregate)?;
         // The result has one row, so an `ORDER BY` changes no result. Its terms are checked.
-        let order = self.order_by()?;
+        let order = self.order_by(&outputs)?;
+        let limit = self.limit()?;
         if self.pos < self.tokens.len() {
             return Err(self.unexpected());
         }
         columns(items.len())?;
-        order::terms(&order, items.len())?;
-        Ok(items)
+        order::terms(&self.tree, &order, &outputs, false)?;
+        Ok(WithoutFrom {
+            items,
+            having,
+            limit,
+        })
     }
 }

@@ -47,6 +47,16 @@ impl Deferred {
         self.errors.len()
     }
 
+    /// Makes each error after the mark `mark` stay, so `forget` does not remove it. For the part
+    /// whose error stops a `CASE` or a `COALESCE`: SQLite's value of that part picks the parts
+    /// that SQLite computes after it, and one of them can be an error in SQLite.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::case`.
+    pub(super) fn keep(&mut self, mark: usize) {
+        for (_, stays) in self.errors.iter_mut().skip(mark) {
+            *stays = true;
+        }
+    }
+
     /// Removes each error that is after the mark `mark`, but not an error of `text`.
     pub(super) fn forget(&mut self, mark: usize) {
         let mut at = 0;

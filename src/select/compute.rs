@@ -328,13 +328,18 @@ impl<'t, 'a> Compute<'t, 'a> {
                     return value;
                 }
                 // The first argument that is not NULL, as in SQLite: no argument after it is
-                // computed. An argument with an error stops it too, and the error stays.
+                // computed. An argument with an error stops it too, and no `IN`, `AND` or `OR`
+                // removes that error (`Deferred::keep`): SQLite's value of it can be NULL.
                 // Measurements: `docs/sqlite-measurements.md`, section `Parser::call`.
                 if *function == Function::Coalesce && args.len() >= 2 {
                     for arg in args {
                         let before = self.deferred.mark();
                         let value = self.value(*arg);
-                        if value.is_some() || self.deferred.mark() != before {
+                        if self.deferred.mark() != before {
+                            self.deferred.keep(before);
+                            return value;
+                        }
+                        if value.is_some() {
                             return value;
                         }
                     }
@@ -364,11 +369,13 @@ impl<'t, 'a> Compute<'t, 'a> {
             } => {
                 // The base, the conditions in order up to the first that matches, and the
                 // result of that branch only, or the ELSE. A part with an error stops the
-                // `CASE`: the branch is not known, and the error stays in `deferred`.
+                // `CASE`: the branch is not known, and no `IN`, `AND` or `OR` removes the error
+                // (`Deferred::keep`), since the branch of SQLite can be an error.
                 // Measurements: `docs/sqlite-measurements.md`, section `Parser::case`.
                 let before = self.deferred.mark();
                 let base = (*base).map(|base| self.value(base));
                 if self.deferred.mark() != before {
+                    self.deferred.keep(before);
                     return None;
                 }
                 for (when, then) in whens {
@@ -385,7 +392,10 @@ impl<'t, 'a> Compute<'t, 'a> {
                     match matched {
                         Some(true) => return self.value(*then),
                         Some(false) => {}
-                        None => return None,
+                        None => {
+                            self.deferred.keep(before);
+                            return None;
+                        }
                     }
                 }
                 (*otherwise).and_then(|otherwise| self.value(otherwise))

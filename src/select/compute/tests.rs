@@ -455,6 +455,88 @@ fn coalesce_stops_at_the_first_value() {
     );
 }
 
+// Ticket #199, finding 1 of the review: an error that stops a `CASE` or a `COALESCE` stays.
+// SQLite's value of the part with the error picks the branch or the next argument, and that
+// can be an error in SQLite, so no `IN`, `AND` or `OR` around it removes the error.
+#[test]
+fn error_that_stops_a_case_or_a_coalesce_stays() {
+    check_with(
+        &mut tables(),
+        &[
+            (
+                "SELECT 1 IN (CASE WHEN 9223372036854775807 + 1 THEN {E} END, 1)",
+                OVERFLOW,
+            ),
+            (
+                "SELECT 1 OR CASE WHEN 9223372036854775807 + 1 > 0 THEN {E} END",
+                OVERFLOW,
+            ),
+            (
+                "SELECT 1 IN (CASE 9223372036854775807 + 1 WHEN 1 THEN 2 ELSE {E} END, 1)",
+                OVERFLOW,
+            ),
+            (
+                "SELECT 1 OR CASE 1 WHEN 9223372036854775807 + 1 THEN 2 ELSE {E} END",
+                OVERFLOW,
+            ),
+            (
+                "SELECT 1 - 1 AND CASE WHEN 9223372036854775807 + 1 THEN {E} END",
+                OVERFLOW,
+            ),
+            // SQLite gives NULL for the `NULLIF`, and then computes the second argument.
+            (
+                "SELECT 1 IN (COALESCE(NULLIF(1, (9223372036854775807 + 1) / 9223372036854775807), \
+                 {E}), 1)",
+                OVERFLOW,
+            ),
+            // SQLite gives 1 for these three: its branch or its argument is not the error.
+            // The engine does not know that, so they are errors here.
+            (
+                "SELECT 1 IN (CASE WHEN 9223372036854775807 + 1 < 0 THEN {E} END, 1)",
+                OVERFLOW,
+            ),
+            (
+                "SELECT 1 IN (CASE WHEN 9223372036854775807 + 1 THEN 1 END, 1)",
+                OVERFLOW,
+            ),
+            (
+                "SELECT 1 IN (COALESCE(9223372036854775807 + 1, {E}), 1)",
+                OVERFLOW,
+            ),
+            // An error of the branch that is taken is removed as before: SQLite gives 1.
+            (
+                "SELECT 1 IN (CASE WHEN 1 THEN 9223372036854775807 + 1 ELSE {E} END, 1)",
+                "1",
+            ),
+            (
+                "SELECT 1 IN (CASE WHEN 1 OR 9223372036854775807 + 1 THEN 3 ELSE {E} END, 1)",
+                "1",
+            ),
+        ],
+    );
+}
+
+// Ticket #199, finding 5 of the review: SQLite gives 1, 2 and 1. The literal 9223372036854775808
+// is an error of the lexer here, also in a part of a `CASE` that is not computed.
+#[test]
+fn lowest_integer_literal_in_a_case_is_an_error_of_the_lexer() {
+    let error = "error: unsupported number: 9223372036854775808";
+    check(&[
+        (
+            "SELECT CASE WHEN 1 THEN 1 ELSE abs(-9223372036854775808) END",
+            error,
+        ),
+        (
+            "SELECT CASE WHEN 0 THEN abs(-9223372036854775808) ELSE 2 END",
+            error,
+        ),
+        (
+            "SELECT CASE WHEN 1 THEN 1 WHEN abs(-9223372036854775808) THEN 2 END",
+            error,
+        ),
+    ]);
+}
+
 // Ticket #199: a list of `IN` stops at the first element that is equal, but a constant list of
 // three or more elements, and an `IN` that SQLite can read with an index.
 #[test]

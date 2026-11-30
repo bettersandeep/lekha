@@ -1049,6 +1049,22 @@ for each statement above, but two: `COALESCE(NULL, 9223372036854775807 + 1, E)` 
 overflow" here (the overflow is no value here, so `COALESCE` stops with its error), and
 `ifnull` is no function here.
 
+The error that stops `COALESCE` stays: no `IN`, `AND` or `OR` around it removes it
+(`Deferred::keep` in `src/select/value.rs`). The value of SQLite for that argument can be NULL,
+and then SQLite computes the next argument. Measured on SQLite 3.46.1 with `yt sqlite`, for
+finding 1 of the review of ticket #199:
+- `SELECT 1e308 * 10 - 1e308 * 10, typeof(1e308 * 10)` gives `(NULL, 'real')`,
+  `SELECT COALESCE(1e308 * 10 - 1e308 * 10, 5)` gives 5, and
+  `SELECT NULLIF(1, (9223372036854775807 + 1) / 9223372036854775807)` gives NULL.
+- `SELECT 1 IN (COALESCE(1e308 * 10 - 1e308 * 10, E), 1)`, `SELECT 1 OR COALESCE(1e308 * 10 -
+  1e308 * 10, E)` and `SELECT 1 IN (COALESCE(NULLIF(1, (9223372036854775807 + 1) /
+  9223372036854775807), E), 1)` give "integer overflow". Before that change the third one gave 1
+  here. The literal `1e308` of the first two is an error of the lexer here (the section
+  `real_literal`).
+- `SELECT 1 IN (COALESCE(9223372036854775807 + 1, E), 1)` and
+  `SELECT 1 IN (COALESCE(NULL, 9223372036854775807 + 1, E), 1)` give 1. They are "integer
+  overflow" here: the engine does not know if SQLite's value of the argument is NULL.
+
 A comment in the body of `Rules::aggregate` in `src/select/rules.rs`, above the error for an aggregate function in a statement with a table:
 
 "An aggregate sees one value" is the rule of a SELECT without FROM only. With the
@@ -1227,7 +1243,29 @@ gives the result of SQLite for each statement above, but two:
   stops the `CASE` with that error, so `CASE WHEN 9223372036854775807 + 1 THEN 1 ELSE 2 END` is
   "integer overflow" here.
 - `ELSE abs(-9223372036854775808)`: the literal is an error of the lexer here (the section
-  `abs`).
+  `abs`). SQLite 3.46.1 gives 1, 2 and 1 for `SELECT CASE WHEN 1 THEN 1 ELSE
+  abs(-9223372036854775808) END`, `SELECT CASE WHEN 0 THEN abs(-9223372036854775808) ELSE 2 END`
+  and `SELECT CASE WHEN 1 THEN 1 WHEN abs(-9223372036854775808) THEN 2 END`, and the three are
+  "unsupported number: 9223372036854775808" here.
+
+The error that stops a `CASE` stays: no `IN`, `AND` or `OR` around the `CASE` removes it
+(`Deferred::keep` in `src/select/value.rs`). SQLite's value of the part with the error picks
+the branch, and that branch can be an error in SQLite. Measured on SQLite 3.46.1 with
+`yt sqlite`, for finding 1 of the review of ticket #199:
+- `SELECT 1 IN (CASE WHEN 9223372036854775807 + 1 THEN E END, 1)`,
+  `SELECT 1 OR CASE WHEN 9223372036854775807 + 1 > 0 THEN E END`,
+  `SELECT 1 IN (CASE 9223372036854775807 + 1 WHEN 1 THEN 2 ELSE E END, 1)`,
+  `SELECT 1 OR CASE 1 WHEN 9223372036854775807 + 1 THEN 2 ELSE E END`,
+  `SELECT 1 - 1 AND CASE WHEN 9223372036854775807 + 1 THEN E END` and
+  `SELECT 1 IN (CASE WHEN 1e308 * 10 - 1e308 * 10 THEN 1 ELSE E END, 1)` give "integer overflow".
+  Before that change the fifth one gave 0 here, and the first four gave 1. The literal `1e308`
+  is an error of the lexer here (the section `real_literal`).
+- `SELECT 1 IN (CASE WHEN 9223372036854775807 + 1 < 0 THEN E END, 1)` and
+  `SELECT 1 IN (CASE WHEN 9223372036854775807 + 1 THEN 1 END, 1)` give 1. They are errors here:
+  the engine does not know the branch of SQLite.
+- `SELECT 1 IN (CASE WHEN 1 THEN 9223372036854775807 + 1 ELSE E END, 1)` and
+  `SELECT 1 IN (CASE WHEN 1 OR 9223372036854775807 + 1 THEN 3 ELSE E END, 1)` give 1, and here
+  too: the error of the branch that is taken is removed as before.
 
 With real values, SQLite 3.46.1 gives `5, 5, 7, real, integer` for
 `SELECT CASE CAST(1 AS REAL) WHEN 1 THEN 5 ELSE 6 END,

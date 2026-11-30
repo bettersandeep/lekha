@@ -802,7 +802,7 @@ A comparison gives 1 or 0, and NULL when an operand is NULL.
 `NOT`, `AND` and `OR` follow the three-valued logic of SQLite: a value is true when it is not 0 and not NULL, `NULL AND 0` is 0, `NULL OR 1` is 1, and `NOT NULL` is NULL.
 A `NOT` can be the operand of another operator, and it then takes the rest of the expression up to the next `AND` or `OR`: `- NOT 0 = 5` is `- (NOT (0 = 5))`, as in SQLite.
 In an item and in an operand the engine computes both operands of `AND` and `OR`, as SQLite does, so an error of `abs`, of a text or of a subquery in either operand is an error for the statement: `1 OR abs(-9223372036854775807 - 1)` is an error there and here.
-When one operand is 0 for `AND`, or true for `OR`, an integer overflow in the other operand is no error, because the result does not need it: `1 OR 9223372036854775807 + 1` is 1.
+When one operand is 0 for `AND`, or true for `OR`, an integer overflow in the other operand is no error, because the result does not need it: `1 OR 9223372036854775807 + 1` is 1. An overflow that stops a `CASE` or a `COALESCE` in the other operand stays an error: the sections "CASE" and "Functions".
 An `AND` with the integer literal 0 as an operand is 0, and its other operand is not computed, because SQLite's parser replaces it with 0: `abs(-9223372036854775807 - 1) AND 0` is 0. A name that is not there in that operand is still an error here. SQLite gives 0.
 In a condition of a `CASE`, `AND` and `OR` compute their right operand only when the result depends on it: the section "CASE".
 In a `WHERE` and a `HAVING` the engine computes both operands. SQLite computes the right one only when the result depends on it, in an order of the terms that its planner picks, so the engine gives an error where SQLite can give rows: `SELECT a FROM t WHERE a <> 1 AND abs(-9223372036854775807 - (b = 10))` is an error here when `t` has the row `(1, 10)`, and SQLite does not compute the right operand for that row.
@@ -825,6 +825,7 @@ It computes each element, as SQLite does, when the list has three or more elemen
 It computes each element of an `IN` with a column on its left that is in a `WHERE` or a `HAVING` with only `AND` and `OR` above it, because SQLite does so when it reads that `IN` with an index. Where SQLite reads no index, that is an error here and rows there.
 A value that the engine does not compute, such as an integer overflow, is an error for the statement, with two exceptions where SQLite's result does not depend on that value: the left operand of an empty list, and the elements of a list before an element that is equal to the left operand.
 So `9223372036854775807 + 1 IN ()` is 0 and `1 IN (9223372036854775807 + 1, 1)` is 1, and `1 IN (2, 9223372036854775807 + 1)` is an error.
+An overflow that stops a `CASE` or a `COALESCE` in an element is not removed: the sections "CASE" and "Functions".
 The rules for `BETWEEN` and `IN` are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `Parser::between`, `Parser::in_list` and `Parser::equality`.
 
 #### Operators that are errors
@@ -857,7 +858,7 @@ The argument of an aggregate function can start with `ALL` or `DISTINCT`.
 An aggregate function inside the argument of an aggregate function is an error.
 `MIN` and `MAX` with two or more arguments are errors.
 Function names are case-insensitive.
-`COALESCE` computes its arguments in order and stops at the first one that is not NULL, as SQLite does: `COALESCE(1, abs(-9223372036854775807 - 1))` is 1. An argument with an error stops it too, with that error.
+`COALESCE` computes its arguments in order and stops at the first one that is not NULL, as SQLite does: `COALESCE(1, abs(-9223372036854775807 - 1))` is 1. An argument with an error stops it too, with that error, and no `IN`, `AND` or `OR` around the `COALESCE` removes that error, because SQLite's value of that argument can be NULL: `1 IN (COALESCE(9223372036854775807 + 1, abs(-9223372036854775807 - 1)), 1)` is an error here and 1 in SQLite.
 The engine computes each argument of each other function, so an error in an argument is an error for the statement.
 
 #### Values and real numbers
@@ -897,6 +898,7 @@ The keywords of a `CASE` are case-insensitive.
 A `CASE` with no `WHEN`, a `WHEN` with no `THEN` and a missing `END` are errors.
 A `CASE` computes the base, then the conditions in order up to the first one that matches, and then only the result of that branch, or the `ELSE`, as SQLite does. So an error in a part that is not computed is no error: `CASE WHEN 1 THEN 1 ELSE abs(-9223372036854775807 - 1) END` is 1, and a subquery in such a part does not run and adds nothing to the count of `Database::set_row_combination_limit`.
 A condition with an error, also an integer overflow, is an error for the statement. SQLite gives 1 for `CASE WHEN 9223372036854775807 + 1 THEN 1 ELSE 2 END`.
+No `IN`, `AND` or `OR` around the `CASE` removes the error of its base or of a condition, because SQLite's value of that part picks the branch, and the branch can be an error in SQLite: `1 OR CASE WHEN 9223372036854775807 + 1 > 0 THEN abs(-9223372036854775807 - 1) END` is an error, as in SQLite, and `1 IN (CASE WHEN 9223372036854775807 + 1 THEN 1 END, 1)` is an error here and 1 in SQLite.
 In a condition of a `CASE` without a base, `AND`, `OR` and `BETWEEN` compute their right part only when the result depends on it, and `NOT` takes the condition under it with the opposite rule for NULL, as SQLite does: `CASE WHEN 1 OR abs(-9223372036854775807 - 1) THEN 1 END` and `CASE WHEN 1 BETWEEN 2 AND abs(-9223372036854775807 - 1) THEN 1 ELSE 2 END` are 1 and 2.
 A name that is not there is an error also in a part that is not computed, as in SQLite.
 The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries in the section `Parser::case`.

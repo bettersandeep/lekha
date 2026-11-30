@@ -31,6 +31,23 @@ They are not in this run, because the run gives its files to the code of the age
 Each file parses.
 1 file has no record that applies to SQLite: `index/view/10/slt_good_0.test`.
 
+### After ticket #154
+
+Ticket #154 built aggregate functions with `GROUP BY`, each form of an `ORDER BY` term, and `LIMIT`.
+Measured on 30 Nov 2026 with `yt fullsuite`, on the work of that ticket: 5,799,855 of 5,899,831 records pass, 98.31%, and that is 2,514 more.
+The count of five files changed, each one in `random/groupby`, and no count went down:
+
+| File | Before | After |
+|---|---|---|
+| `random/groupby/slt_good_8.test` | 9,875 | 9,948 |
+| `random/groupby/slt_good_9.test` | 9,661 | 9,940 |
+| `random/groupby/slt_good_10.test` | 9,568 | 9,943 |
+| `random/groupby/slt_good_11.test` | 9,598 | 9,852 |
+| `random/groupby/slt_good_12.test` | 8,299 | 9,832 |
+
+So `random/groupby` has 132,066 of 133,338 records, 99.05%, and 413 files still pass in full.
+The table above and the table of the errors below are the measure of before that ticket. The errors were not counted again: the engine has no text `an aggregate function in a SELECT with GROUP BY is not supported` now.
+
 ## The failed records, by the error of the engine
 
 A record that fails gives an error text, so the missing parts can be counted.

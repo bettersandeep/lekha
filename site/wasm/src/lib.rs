@@ -237,18 +237,20 @@ mod tests {
                 .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
                 .collect()
         };
-        assert_eq!(examples(works).len(), 14);
+        assert_eq!(examples(works).len(), 15);
         for sql in examples(works) {
             assert!(answer(sql.as_bytes()).starts_with(r#"{"ok":true"#), "{sql}");
         }
-        // The three examples with a table: the first one, the one with `ORDER BY` and the
-        // last one. The rows are the answer of SQLite 3.46.1, and so is the 5 of `abs`.
+        // The four examples with a table: the first one, the one with `ORDER BY 1`, the one
+        // with `CROSS JOIN` and the last one, with groups. The rows are the answer of SQLite
+        // 3.46.1, and so is the 5 of `abs`.
         assert_eq!(
             [
                 &examples(works)[0],
                 &examples(works)[11],
                 &examples(works)[12],
-                &examples(works)[13]
+                &examples(works)[13],
+                &examples(works)[14]
             ],
             [
                 "CREATE TABLE t(a INTEGER, b INTEGER); \
@@ -259,8 +261,15 @@ mod tests {
                  SELECT a FROM t ORDER BY 1",
                 "CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); \
                  INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); \
-                 SELECT a, b FROM t CROSS JOIN u"
+                 SELECT a, b FROM t CROSS JOIN u",
+                "CREATE TABLE t(a INTEGER, b INTEGER); \
+                 INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); \
+                 SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10"
             ]
+        );
+        assert_eq!(
+            answer(examples(works)[14].as_bytes()),
+            r#"{"ok":true,"rows":[["2","1","5"],["1","2","30"]]}"#
         );
         assert_eq!(
             answer(examples(works)[0].as_bytes()),

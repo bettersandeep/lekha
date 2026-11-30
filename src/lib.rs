@@ -180,9 +180,10 @@ impl Database {
 
     /// Sets the highest number of rows in the result of one `SELECT` of this database.
     /// A new database has no limit.
-    /// A `SELECT` whose result has more rows is an error that names the limit. It stops at
-    /// the first row above the limit. The limit holds for each `SELECT` of a script.
-    /// It counts the rows of the result of a statement, and not the rows of a subquery.
+    /// A `SELECT` whose result has more rows is an error that names the limit. With no
+    /// `LIMIT` it stops at the first row above the limit. The limit holds for each `SELECT`
+    /// of a script. It counts the rows of the result of a statement after its `LIMIT` and
+    /// `OFFSET`, and not the rows of a subquery.
     /// This is a limit of the engine for a caller that runs the SQL of a stranger. SQLite has
     /// no such limit.
     pub fn set_result_row_limit(&mut self, limit: usize) {

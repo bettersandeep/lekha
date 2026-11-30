@@ -9,11 +9,11 @@
 //! the rule of `Bare` in the module `aggregate`, or an error. SQLite gives a value.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod group`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::aggregate::{Aggregates, Chosen, find, find_outside};
-use super::order::integer;
-use super::tables::{Item, Key, Output, Slot, emit, key, lookup};
+use super::order::{Order, compare_keys, integer};
+use super::tables::{Item, Key, Output, Rows, Slot, key, lookup};
 use super::tree::{Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Num, text_in_expression};
 use super::{Compute, Error, Parser};
@@ -34,6 +34,13 @@ pub(super) struct Grouping {
     bare: Option<Vec<usize>>,
     /// True when the `HAVING` has such a column.
     having_bare: bool,
+    /// True when one of `aggregates` is a `MIN` or a `MAX`. SQLite 3.46.1 then takes the
+    /// value of a term from the row of the minimum or maximum, and not from the first row:
+    /// `Groups::add`. Measurements: `docs/sqlite-measurements.md`, section `Groups`.
+    min_max: bool,
+    /// True when an item, the `HAVING` or an `ORDER BY` term reads a term outside an
+    /// aggregate function. With none, the value of a term leaves no group: `Groups::add`.
+    reads_terms: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -73,6 +80,8 @@ impl<'a> Parser<'a> {
             aggregates: Vec::new(),
             bare: None,
             having_bare: false,
+            min_max: false,
+            reads_terms: true,
         }))
     }
 
@@ -156,21 +165,27 @@ impl Grouping {
     ) -> Result<(), Error> {
         let terms = &self.terms;
         let is_term = |column: &usize| terms.contains(&Slot::Column(*column));
+        // True when an expression of a group reads a term outside an aggregate function.
+        let reads = std::cell::Cell::new(false);
         // An expression that is a term has the same value in each row of a group.
         let covered = |id: Id| {
             let slot = Slot::of(tree, id);
-            terms.iter().any(|term| term.same(slot, tree))
+            let covered = terms.iter().any(|term| term.same(slot, tree));
+            reads.set(reads.get() || covered);
+            covered
         };
         let mut aggregates = Vec::new();
         let mut bare: Vec<usize> = Vec::new();
         let mut scan = |id: Id, bare: &mut Vec<usize>| {
             let found = find_outside(tree, id, &covered);
             aggregates.extend(found.aggregates);
+            reads.set(reads.get() || found.columns.iter().any(is_term));
             bare.extend(found.columns.iter().filter(|column| !is_term(column)));
         };
         for item in items {
             match item {
                 Item::Columns(columns) => {
+                    reads.set(reads.get() || columns.iter().any(is_term));
                     bare.extend(columns.iter().filter(|column| !is_term(column)));
                 }
                 Item::Expr(id) => scan(*id, &mut bare),
@@ -183,11 +198,12 @@ impl Grouping {
         let having_bare = bare.len() > before;
         for slot in hidden {
             match slot {
-                Slot::Column(column) if is_term(column) => {}
+                Slot::Column(column) if is_term(column) => reads.set(true),
                 Slot::Column(column) => bare.push(*column),
                 Slot::Expr(id) => scan(*id, &mut bare),
             }
         }
+        self.reads_terms = reads.get();
         self.bare = None;
         if !bare.is_empty() {
             let one = match aggregates[..] {
@@ -213,6 +229,15 @@ impl Grouping {
             bare.dedup();
             self.bare = Some(bare);
         }
+        self.min_max = aggregates.iter().any(|id| {
+            matches!(
+                tree.get(*id),
+                Expr::Start(Start::Call {
+                    function: Function::Min | Function::Max,
+                    ..
+                })
+            )
+        });
         self.aggregates = aggregates;
         self.having_bare = having_bare;
         Ok(())
@@ -220,17 +245,75 @@ impl Grouping {
 
     /// The empty groups of one run of the `SELECT`. `width` is the number of columns of the
     /// row of all tables. `ordered` is true when the engine and SQLite read the row
-    /// combinations in the same order: `insert_order` in the module `tables`.
-    pub(super) fn groups<'g>(&'g self, tree: &Tree<'_>, width: usize, ordered: bool) -> Groups<'g> {
+    /// combinations in the same order: `same_order` in the module `tables`. `bare_ordered`
+    /// is that for the columns of `Bare`: `insert_order` in the module `tables`.
+    pub(super) fn groups<'g>(
+        &'g self,
+        tree: &Tree<'_>,
+        width: usize,
+        ordered: bool,
+        bare_ordered: bool,
+    ) -> Groups<'g> {
+        let bare = self.bare.as_deref();
         Groups {
             grouping: self,
-            template: Aggregates::new(tree, &self.aggregates, self.bare.as_deref(), ordered),
+            template: Aggregates::new(tree, &self.aggregates, bare, bare_ordered),
             width,
             ordered,
             index: HashMap::new(),
             list: Vec::new(),
         }
     }
+
+    /// The order in which SQLite 3.46.1 gives the groups of a `GROUP BY`, when it reads no
+    /// index. `keys` are the columns of the row that are an `INTEGER PRIMARY KEY`, and
+    /// `tables` is the number of tables. A term that is such a key: `key_order`. Each other
+    /// term is ascending, but when the `ORDER BY` has as many terms as the `GROUP BY`: then
+    /// term `n` has the `DESC` of term `n` of the `ORDER BY`. `None` is an order that is not
+    /// measured. Measurements: `docs/sqlite-measurements.md`, section `Grouping::directions`.
+    pub(super) fn directions(
+        &self,
+        tree: &Tree<'_>,
+        order: &Order,
+        keys: &[usize],
+        tables: usize,
+    ) -> Option<GroupOrder> {
+        let key = self.key_order(keys, tables);
+        if let Some(Some(at)) = key {
+            return Some(GroupOrder::Key(at));
+        }
+        let ascending = vec![false; self.terms.len()];
+        if order.terms.len() != self.terms.len() {
+            return Some(GroupOrder::Terms(ascending));
+        }
+        let descending = order.descending();
+        if !descending.contains(&true) {
+            return Some(GroupOrder::Terms(ascending));
+        }
+        let mut pairs = self.terms.iter().enumerate();
+        let repeats = pairs.any(|(at, term)| self.terms[..at].iter().any(|t| t.same(*term, tree)));
+        (key.is_none() && !repeats && !order.repeats()).then_some(GroupOrder::Terms(descending))
+    }
+
+    /// The term of an `INTEGER PRIMARY KEY` that gives the order of the groups in SQLite
+    /// 3.46.1: it reads that table in the order of the key and makes no sort for the groups.
+    /// With one table, a term that is its key; with more, the one term of a `GROUP BY` that
+    /// is a key. `Some(None)` is a term that is a key next to other terms of more tables: an
+    /// order that is measured with no `DESC` only. `None` is no such term.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Grouping::directions`.
+    fn key_order(&self, keys: &[usize], tables: usize) -> Option<Option<usize>> {
+        let is_key = |term: &Slot| matches!(term, Slot::Column(column) if keys.contains(column));
+        let at = self.terms.iter().position(is_key)?;
+        Some((tables == 1 || self.terms.len() == 1).then_some(at))
+    }
+}
+
+/// The order of the groups of a `GROUP BY` in SQLite 3.46.1: `Grouping::directions`.
+pub(super) enum GroupOrder {
+    /// By the terms, each one with `DESC` when its entry is true.
+    Terms(Vec<bool>),
+    /// By the term at this place, ascending: an `INTEGER PRIMARY KEY`.
+    Key(usize),
 }
 
 /// One group: its first row combination, the values of its terms in that row combination,
@@ -263,7 +346,9 @@ impl Groups<'_> {
     /// Puts the row combination of `compute`, which the `WHERE` keeps, into its group.
     /// A text value in a term is an error: SQLite compares the text of two rows. An integer
     /// and a real number with the same value in one group are an error when the first row
-    /// combination of the group is not sure: `Grouping::groups` has `ordered`.
+    /// combination of the group is not sure: `Grouping::groups` has `ordered`. They are an
+    /// error next to a `MIN` or a `MAX` too: SQLite then takes the value of another row.
+    /// With no expression that reads a term, `reads_terms`, the value of no term is shown.
     pub(super) fn add(&mut self, compute: &mut Compute<'_, '_>) -> Result<(), Error> {
         let mut keys = Vec::with_capacity(self.grouping.terms.len());
         for term in &self.grouping.terms {
@@ -288,7 +373,7 @@ impl Groups<'_> {
                 rows: 0,
                 aggregates: self.template.fresh(),
             });
-        } else if !self.ordered {
+        } else if (!self.ordered || self.grouping.min_max) && self.grouping.reads_terms {
             let mut pairs = keys.iter().zip(&self.list[at].keys);
             if pairs.any(|(new, old)| !new.identical(old)) {
                 return Err(Error(
@@ -303,9 +388,10 @@ impl Groups<'_> {
         group.aggregates.add(compute)
     }
 
-    /// The result rows: one for each group that the `HAVING` keeps, in the order of the
-    /// first row combination of each group. SQLite makes no promise about that order.
-    /// `hidden` and `seen` are those of `emit`: `DISTINCT` is after the groups.
+    /// The result rows: one for each group that the `HAVING` keeps. With `order`, of
+    /// `Grouping::directions`, the groups come in the order of SQLite. With none they come
+    /// in the order of the first row combination of each group: SQL makes no promise there.
+    /// `hidden` is that of `emit`, and `rows` takes the rows: `DISTINCT` is after the groups.
     /// `presence` is for an `EXISTS`: a row then has no value, and the `HAVING` of each group
     /// is computed and no item. Measurements: `docs/sqlite-measurements.md`, section `Plan::run`.
     pub(super) fn rows(
@@ -313,9 +399,19 @@ impl Groups<'_> {
         compute: &mut Compute<'_, '_>,
         items: &[Item],
         hidden: &[Slot],
-        mut seen: Option<HashSet<Vec<Key>>>,
+        rows: &mut Rows<'_>,
         presence: bool,
-    ) -> Result<Vec<Vec<Cell>>, Error> {
+        order: Option<&GroupOrder>,
+    ) -> Result<(), Error> {
+        match order {
+            Some(GroupOrder::Terms(directions)) => self
+                .list
+                .sort_by(|left, right| compare_keys(&left.keys, &right.keys, directions)),
+            Some(GroupOrder::Key(at)) => self.list.sort_by(|left, right| {
+                compare_keys(&left.keys[*at..=*at], &right.keys[*at..=*at], &[false])
+            }),
+            None => {}
+        }
         // With no `GROUP BY`, the one group is there with no row combination too.
         if !self.grouping.by && self.list.is_empty() {
             self.list.push(Group {
@@ -325,8 +421,10 @@ impl Groups<'_> {
                 aggregates: self.template.fresh(),
             });
         }
-        let mut result = Vec::new();
         for group in self.list {
+            if rows.full() {
+                break;
+            }
             compute.aggregates = Some(group.aggregates.values()?);
             // The row of the group: the row of the one `MIN` or `MAX` for the columns of
             // `Bare`, and the first one if not. `unsure` is the error for a row of `Bare`
@@ -358,15 +456,15 @@ impl Groups<'_> {
                 None => true,
             };
             if keep && presence {
-                result.push(Vec::new());
-            } else if keep {
+                rows.present();
+            } else if keep && !rows.skip_one() {
                 if let Some(error) = unsure {
                     return Err(error);
                 }
-                emit(compute, items, hidden, seen.as_mut(), &mut result)?;
+                rows.emit(compute, items, hidden)?;
             }
         }
-        Ok(result)
+        Ok(())
     }
 }
 

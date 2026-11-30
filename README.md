@@ -458,6 +458,7 @@ The sections "Aggregate functions with FROM", "GROUP BY and HAVING", "ORDER BY",
 
 The rows of one table come in the order of their inserts, and with more tables the first table of the `FROM` is the outer loop.
 SQLite makes no promise about the order of the rows of a `SELECT` without `ORDER BY`, and the test file does not test this order: each of its queries sorts the result.
+With a `LIMIT`, this order decides which rows the result has. There the engine follows the order of SQLite 3.46.1 in the forms of the section "LIMIT and OFFSET", and it reads a table with an `INTEGER PRIMARY KEY` in the order of the key.
 
 #### Column names
 
@@ -505,17 +506,19 @@ A NULL counts only for `COUNT(*)`, and `DISTINCT` counts each value one time.
 An item can be an expression around aggregate functions, with two or more of them: `SELECT - COUNT(*) * 2 + MAX(a) FROM t`.
 `SUM` of integers is an integer, and an integer overflow in it is the error `integer overflow`, as in SQLite. `SUM` with a real value is a real number, and `AVG` is a real number.
 For `MIN`, `MAX` and a `DISTINCT`, the first one of two equal values stays, so the integer 1 before the real number 1.0 gives the integer.
-The engine computes each aggregate function in one pass over the row combinations. For each group it keeps the first row combination, and the one of the minimum or maximum for a bare column.
+The engine computes each aggregate function in one pass over the row combinations. For each group it keeps the first row combination, and for a bare column the one of the minimum or maximum, or the last one with NULL while the function has no value.
 
 A bare column is a column outside an aggregate function, next to an aggregate function, that is no term of the `GROUP BY`.
 When the `SELECT` has exactly one aggregate function and that one is a `MIN` or a `MAX`, a bare column has its value from the row combination of the minimum or the maximum: `SELECT MAX(a), b FROM t`. That is the rule of the section "Bare columns in an aggregate query" of https://www.sqlite.org/lang_select.html.
 When two row combinations have the minimum, SQLite takes the first one that it reads. The engine does the same for one table that has no primary key and no index, and with no `DISTINCT` in the function.
 With no row combination, a bare column is NULL.
+When each value of the `MIN` or `MAX` is NULL, SQLite 3.46.1 takes the last row combination of the group that it reads, and no document promises it. The engine does the same for one table that has no primary key and no index: `SELECT MIN(v), w FROM m WHERE k = 2` gives the `w` of the last row with `k = 2`.
 
 These are errors:
 - Each other bare column: `SELECT a, COUNT(*) FROM t`, `SELECT MAX(a), MIN(a), b FROM t` and `SELECT MAX(a), b FROM t HAVING MAX(a) > 1`, which has two aggregate functions. SQLite gives a value of one row, and its document does not say which row.
 - A bare column when two row combinations have the minimum or the maximum, have other values in the bare columns, and are not in the order of the inserts of one table, or the function has `DISTINCT`. SQLite gives a value.
-- A bare column when the `MIN` or `MAX` has no value and the group has two or more row combinations. SQLite gives a value.
+- A bare column when the function has `DISTINCT`, and SQLite 3.46.1 takes the row combination of a value that the function saw before, also of a second NULL, with other values in the bare columns: `SELECT MIN(DISTINCT v), w FROM d` on the rows `(3, 10)`, `(1, 20)`, `(3, 30)`. SQLite gives `(1, 30)` there, the row of the second 3.
+- A bare column when the `MIN` or `MAX` has no value, the group has two or more row combinations, and the `FROM` is not one table with no primary key and no index. SQLite gives a value.
 - An aggregate function in the `WHERE`, in a term of the `GROUP BY`, in a `LIMIT`, and inside an aggregate function, as in SQLite.
 - An aggregate function in a term of the `ORDER BY` of a `SELECT` with `FROM` that has no `GROUP BY` and no aggregate function in an item, as in SQLite.
 - A text value in the argument of an aggregate function. SQLite gives a value.
@@ -541,16 +544,19 @@ A `*` works when each of its columns is a term.
 `HAVING` works with no `GROUP BY` when an item has an aggregate function: all rows are then one group, and the result has one row or none. With no `GROUP BY` and no aggregate function in an item, a `HAVING` is an error, as in SQLite, also with an aggregate function in the `HAVING`.
 A `SELECT` without `FROM` can have a `HAVING` with the same rule: `SELECT COUNT(*) HAVING 0` gives no row.
 `DISTINCT` removes equal rows after the groups are made.
-SQLite makes no promise about the order of the groups. The engine gives them in the order of the first row combination of each group, and this order is no promise.
+SQLite makes no promise about the order of the groups. With no `LIMIT`, the engine gives them in the order of the first row combination of each group, and this order is no promise. With a `LIMIT`, it gives them in the order of SQLite 3.46.1: the section "LIMIT and OFFSET".
 The engine makes the groups in one pass over the row combinations. It keeps one entry for each group, with the first row combination of the group.
-An integer and a real number with the same value are one group, and the group has the value of its first row combination, as in SQLite.
+An integer and a real number with the same value are one group, and the group has the value of the first row combination that SQLite reads. The engine reads the row combinations in that order for tables with no index, when the `FROM` has one table or no `WHERE`. A table with an `INTEGER PRIMARY KEY` is in that order only in a `SELECT` with a `LIMIT`.
 
 These are errors:
 - An aggregate function in a term, also when the term is the number or the alias of a result column with one: `aggregate functions are not allowed in the GROUP BY clause`, as in SQLite.
 - An alias in a larger term: `SELECT a AS z FROM t GROUP BY z + 1` is `no such column: z`. SQLite gives a value. An alias in the `HAVING` is the same error.
 - A text value in a term. SQLite gives a value.
-- An integer and a real number with the same value in one group, when the `FROM` is not one table with no primary key and no index: the first row combination is then not sure. SQLite gives a value.
+- An integer and a real number with the same value in one group, when the engine does not read the row combinations in the order of SQLite: a table with an index, two or more tables with a `WHERE`, and a table with an `INTEGER PRIMARY KEY` in a `SELECT` with no `LIMIT`. The first row combination is then not sure. SQLite gives a value.
+- An integer and a real number with the same value in one group, in a `SELECT` with a `MIN` or a `MAX`. SQLite takes the value from the row of the minimum or maximum, and the engine keeps only the first row combination for a term.
 - `GROUP BY` in a `SELECT` without `FROM`. SQLite gives a value.
+
+The two errors of an integer and a real number in one group are errors only when an item, the `HAVING` or an `ORDER BY` term reads the term outside an aggregate function. With none, the value of the term is in no result: `SELECT count(*), max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END` gives the rows of SQLite.
 
 The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod group`, `Parser::group_by`, `Groups` and `Bare`.
 
@@ -566,7 +572,7 @@ The rows come in the order of the first term, and a later term decides for rows 
 Without `NULLS`, NULL is below each number: it comes first in `ASC` and last in `DESC`. `NULLS FIRST` and `NULLS LAST` put it first or last in both.
 An integer and a real number compare by their exact numbers, as `<` does. All of this is as in SQLite.
 The sort comes after `DISTINCT`, and after `GROUP BY` and `HAVING`. In a `SELECT` with groups, a term follows the rules of an item: it can have aggregate functions and the terms of the `GROUP BY`.
-Two rows with equal sort keys have no promised order. SQLite makes no promise about it. The engine keeps the order that the rows had before the sort, and this order is no promise.
+Two rows with equal sort keys have no promised order. SQLite makes no promise about it. The engine keeps the order that the rows had before the sort, and this order is no promise. With a `LIMIT`, SQLite 3.46.1 keeps that order too, and the section "LIMIT and OFFSET" says when the engine has the rows in the order of SQLite before the sort.
 The engine computes each term for each row of a `SELECT` with `FROM`, and no term of a `SELECT` without `FROM` and of an `EXISTS`, as SQLite does.
 With no `LIMIT`, the limit of `Database::set_result_row_limit` counts the rows before the sort, as it does with no `ORDER BY`.
 
@@ -585,19 +591,29 @@ The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has t
 They work in each `SELECT` that the engine runs: with and without `ORDER BY`, with and without `FROM`, with groups, in `INSERT ... SELECT` and in a subquery.
 These rules are as in SQLite:
 - The result leaves out the first `<offset>` rows and then has `<count>` rows at most. A count of 0 gives no row, and then no other part of the `SELECT` is computed, the offset too: `SELECT abs(-9223372036854775807 - 1) LIMIT 0` gives no row and no error.
-- With no `ORDER BY`, no group and no `DISTINCT`, the items of a row that the offset removes are not computed.
+- The items of a row that the offset removes are not computed in these forms: with no `ORDER BY`, no `DISTINCT` and no aggregate function without `GROUP BY`, when the engine reads the rows in the order of SQLite (the list below). That is so for one table, for two or more tables with no `WHERE`, and for the groups of a `GROUP BY`. The `WHERE`, the `HAVING` and the arguments of the aggregate functions are computed for each row.
+- In each other form the engine computes the items of each row before the cut: with `ORDER BY`, with `DISTINCT`, with an aggregate function and no `GROUP BY`, and in the forms where the order is not sure. SQLite does not compute them when it reads the rows in the order of the `ORDER BY` with no sort, as in `SELECT abs(b - 9223372036854775807 - 2) FROM m ORDER BY id LIMIT 2 OFFSET 1` on a primary key `id`. So an error in an item of a removed row is an error here, and SQLite gives the rows.
 - A negative count is no limit, and a negative offset is 0.
 - Each of the two is an expression that names no column: `LIMIT 1 + 1` and `LIMIT (SELECT 2)` work, and a name is an error.
 - A real number that is exactly an integer is that integer: `LIMIT 2.0`. NULL and each other real number, such as `1.5` and `CAST(-9223372036854775807 - 1 AS REAL)`, are the error `datatype mismatch`, also when the `SELECT` reads no row.
 
-The limit of `Database::set_result_row_limit` counts the rows after `LIMIT` and `OFFSET`. With a `LIMIT`, the engine can hold more rows than that limit before the cut, and the limit of row combinations is the bound.
+SQL does not promise the order of the rows of a `SELECT` with no `ORDER BY`, and of two rows with equal sort keys. A `LIMIT` cuts in that order, so the engine follows SQLite 3.46.1 there. Each rule is measured on 256 generated tables, and `docs/sqlite-measurements.md` has it in the section `same_order`. These forms work, for tables with no index:
+- One table with no primary key: the rows in the order of their inserts.
+- One table with an `INTEGER PRIMARY KEY`: the rows in the order of the key, with and without a `WHERE`. `SELECT * FROM p LIMIT 2` gives the two rows with the lowest keys.
+- Two or more tables with no `WHERE`: the first table of the `FROM` is the outer loop, and each table is in its own order.
+- `GROUP BY` with no `ORDER BY`: the groups in the order of the terms, with NULL first. `SELECT a FROM t GROUP BY a LIMIT 1` gives the lowest `a`. A term that is the `INTEGER PRIMARY KEY` of the one table is the exception: the groups are in the order of the key, as SQLite reads the table. `SELECT v, id FROM p GROUP BY v, id LIMIT 2` gives the two lowest `id`.
+- `DISTINCT` with no `ORDER BY`: the first one of two equal rows stays, in the order above.
+- `ORDER BY` with equal sort keys at the cut: the rows that are equal in each term keep the order above. `SELECT a, b FROM t ORDER BY a LIMIT 1` gives the first row of the table with the lowest `a`.
+- `GROUP BY` with `ORDER BY`: the groups are in the order of the terms before the sort. When the `ORDER BY` has as many terms as the `GROUP BY`, term `n` of the `GROUP BY` has the `DESC` of term `n` of the `ORDER BY`: `SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY COUNT(*) DESC LIMIT 3` gives groups with the same count in the order of `a DESC`. A term that is an `INTEGER PRIMARY KEY` has no `DESC`: with one table, and with more tables when it is the one term of the `GROUP BY`, the groups are in the order of the key, ascending. `SELECT id, COUNT(*) FROM p GROUP BY id ORDER BY COUNT(*) DESC LIMIT 1` gives the lowest `id`.
+
+The limit of `Database::set_result_row_limit` counts the rows after `LIMIT` and `OFFSET`. In the forms above, a statement with a `LIMIT` holds no more result rows than the rows of the `LIMIT` and `OFFSET`, and a row that takes the result above that limit is the error at once: `ORDER BY b LIMIT 1` on a large table holds one row. Two things are outside this bound: a `SELECT` with groups keeps one entry for each group, and a `DISTINCT` keeps each row that it has seen. In the forms that are errors below, the engine holds each row before the cut, and the limit of row combinations is the bound.
 
 These are errors, and SQLite gives a result for each one:
-- A cut between two rows whose order is not sure: `a LIMIT or an OFFSET between two rows with no sure order is not supported`. With `ORDER BY`, that is two rows with equal sort keys and other values, such as `SELECT a, b FROM t ORDER BY a LIMIT 1` when two rows have the lowest `a`. With no `ORDER BY`, the order is sure only for one table that has no primary key and no index, with no `GROUP BY`: SQLite reads each other `FROM`, and gives the groups, in an order of its own. A cut that removes no row, and a cut between rows with the same values, is never this error.
+- A cut between two rows whose order is not sure: `a LIMIT or an OFFSET between two rows with no sure order is not supported`. The order is not sure for a table with an index, and for two or more tables with a `WHERE`: SQLite picks the index and the order of the loops by the columns and the `WHERE` of the statement, and no one rule gives its order. It is not sure for a `GROUP BY` with an `ORDER BY` that has a `DESC`, the same number of terms, and one term two times, or an `INTEGER PRIMARY KEY` next to other terms of two or more tables. In these forms a cut works only when it removes no row, or when the two rows at the cut differ in a term of the `ORDER BY`, or when the rows there have the same values.
 - A text value: `LIMIT '2'`. SQLite reads the number in it.
 - An `OFFSET` with no `LIMIT` is an error in SQLite too.
 
-The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod limit` and `Parser::limit`.
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod limit`, `Parser::limit`, `same_order`, `Grouping::directions` and `Top`.
 
 #### Subqueries
 
@@ -690,7 +706,7 @@ A number of row combinations that does not fit 64 bits is above each limit, and 
 `Database::set_result_row_limit` sets the highest number of rows in the result of one `SELECT`.
 A `SELECT` with more rows is an error that names the limit, `the result has more than 1000 rows`, and with no `LIMIT` it stops at the first row above the limit.
 The limit counts the rows of the result of the statement, after its `LIMIT` and `OFFSET`. It does not count the rows of a subquery.
-A `SELECT` with a `LIMIT` can hold more rows than this limit before the cut, and the limit of row combinations is the bound there.
+A `SELECT` with a `LIMIT` holds no more result rows than this limit and the rows of its `LIMIT` and `OFFSET`, in the forms of the section "LIMIT and OFFSET" where the order of the rows is sure. In the other forms it can hold each row before the cut, and the limit of row combinations is the bound there.
 The limit holds for each `SELECT` of a script, not only for the last one.
 
 ### The page and the server

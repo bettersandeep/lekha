@@ -7,6 +7,7 @@
 //! Measurements: `docs/sqlite-measurements.md`, section `mod order`.
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 use super::aggregate::find;
 use super::tables::{Output, Slot};
@@ -46,6 +47,20 @@ pub(super) struct Order {
     /// The terms that are no result column. A row has the value of each one after the values
     /// of its result columns, until the rows are sorted and cut.
     pub(super) hidden: Vec<Slot>,
+    /// True when two terms are the same result column or the same expression.
+    repeats: bool,
+}
+
+impl Order {
+    /// `DESC` of each term, in their order: for `Grouping::directions` in the module `group`.
+    pub(super) fn descending(&self) -> Vec<bool> {
+        self.terms.iter().map(|term| term.descending).collect()
+    }
+
+    /// True when two terms are the same result column or the same expression.
+    pub(super) fn repeats(&self) -> bool {
+        self.repeats
+    }
 }
 
 /// The integer of an expression that SQLite reads as the number of a result column: an
@@ -196,12 +211,14 @@ pub(super) fn terms(
                         ));
                     }
                     None => {
+                        order.repeats |= order.hidden.iter().any(|other| other.same(slot, tree));
                         order.hidden.push(slot);
                         width + order.hidden.len() - 1
                     }
                 }
             }
         };
+        order.repeats |= order.terms.iter().any(|other| other.column == column);
         order.terms.push(Term {
             column,
             descending: term.descending,
@@ -265,6 +282,18 @@ fn compare_rows(left: &[Cell], right: &[Cell], terms: &[Term]) -> Ordering {
     Ordering::Equal
 }
 
+/// The error of `sort` for a row with a text value in the column of a term.
+fn no_text(row: &[Cell], terms: &[Term]) -> Result<(), Error> {
+    for term in terms {
+        if matches!(row.get(term.column), Some(Cell::Text(_)) | None) {
+            return Err(Error(
+                "ORDER BY on a column with a text value is not supported".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Sorts the rows of a result by the terms.
 /// Two rows that are equal in each term keep the order that they had: SQLite makes no promise
 /// about it. A text value in a column of a term is an error here. SQLite sorts it.
@@ -274,17 +303,105 @@ pub(super) fn sort(rows: &mut [Vec<Cell>], terms: &[Term]) -> Result<(), Error> 
         return Ok(());
     }
     for row in rows.iter() {
-        for term in terms {
-            if matches!(row.get(term.column), Some(Cell::Text(_)) | None) {
-                return Err(Error(
-                    "ORDER BY on a column with a text value is not supported".to_string(),
-                ));
-            }
-        }
+        no_text(row, terms)?;
     }
     // `sort_by` keeps the order of two rows that are equal.
     rows.sort_by(|left, right| compare_rows(left, right, terms));
     Ok(())
+}
+
+/// The order of the keys of two groups: term by term, NULL first and then the numbers, and
+/// with `descending` for a term the other way, NULL last.
+/// Measurements: `docs/sqlite-measurements.md`, section `Grouping::directions`.
+pub(super) fn compare_keys(left: &[Cell], right: &[Cell], descending: &[bool]) -> Ordering {
+    for ((left, right), descending) in left.iter().zip(right).zip(descending) {
+        let term = Term {
+            column: 0,
+            descending: *descending,
+            nulls_first: !*descending,
+        };
+        let order = compare(left, right, &term);
+        if order.is_ne() {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+/// One row of `Top`: `at` is its number in the order in which the rows came.
+struct Ranked<'t> {
+    row: Vec<Cell>,
+    at: usize,
+    terms: &'t [Term],
+}
+
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_rows(&self.row, &other.row, self.terms).then(self.at.cmp(&other.at))
+    }
+}
+
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Ranked<'_> {}
+
+/// The sort of a `SELECT` with a `LIMIT`, when the rows come in the order of SQLite: it holds
+/// the first `end` rows of the sort and no other row. Two rows that are equal in each term
+/// keep the order in which they came, as in SQLite 3.46.1 with a `LIMIT`.
+/// Measurements: `docs/sqlite-measurements.md`, section `Top`.
+pub(super) struct Top<'t> {
+    terms: &'t [Term],
+    end: usize,
+    next: usize,
+    /// The rows so far. The last one of the sort is at the top.
+    heap: BinaryHeap<Ranked<'t>>,
+}
+
+impl<'t> Top<'t> {
+    pub(super) fn new(terms: &'t [Term], end: usize) -> Self {
+        Top {
+            terms,
+            end,
+            next: 0,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    /// The number of rows that it holds: `end` at most.
+    pub(super) fn held(&self) -> usize {
+        self.heap.len()
+    }
+
+    /// Takes one row. A text value in the column of a term is the error of `sort`.
+    pub(super) fn push(&mut self, row: Vec<Cell>) -> Result<(), Error> {
+        no_text(&row, self.terms)?;
+        self.heap.push(Ranked {
+            row,
+            at: self.next,
+            terms: self.terms,
+        });
+        self.next += 1;
+        if self.heap.len() > self.end {
+            self.heap.pop();
+        }
+        Ok(())
+    }
+
+    /// The rows in the order of the sort.
+    pub(super) fn into_rows(self) -> Vec<Vec<Cell>> {
+        let sorted = self.heap.into_sorted_vec();
+        sorted.into_iter().map(|ranked| ranked.row).collect()
+    }
 }
 
 /// True when it is sure which rows are before the place `at` of the sorted `rows`, from 1 to

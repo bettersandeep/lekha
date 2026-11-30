@@ -400,7 +400,6 @@ fn bare_column_has_its_value_from_the_row_of_the_one_min_or_max() {
                    with an aggregate function";
     let two = "error: a column outside the MIN or MAX, with two rows that have the minimum or \
                the maximum, is not supported";
-    let no_value = "error: a column outside a MIN or MAX with no value is not supported";
     on_tables_154(&[
         ("SELECT MAX(a), b FROM t", "3,NULL"),
         ("SELECT MIN(a), b FROM t", "1,2"),
@@ -436,10 +435,14 @@ fn bare_column_has_its_value_from_the_row_of_the_one_min_or_max() {
         ("SELECT COALESCE(MAX(v), w) FROM m WHERE w = 50", "50"),
         // Two rows have the minimum and the same value in the column: `t.b` is 2 in each.
         ("SELECT MIN(t.a), t.b FROM t, t AS u", "1,2"),
-        // SQLite gives a value for each one from here: 60 and 60 for a function with no
-        // value, 110 and 4 with `DISTINCT`, and 2 for two tables.
-        ("SELECT MIN(v), w FROM m WHERE k = 2", no_value),
-        ("SELECT k, w FROM m GROUP BY k ORDER BY MAX(v)", no_value),
+        // A function with no value: the last row of the group, as in SQLite. Ticket #205.
+        ("SELECT MIN(v), w FROM m WHERE k = 2", "NULL,60"),
+        (
+            "SELECT k, w FROM m GROUP BY k ORDER BY MAX(v)",
+            "2,60 | 1,10 | 3,80",
+        ),
+        // SQLite gives a value for each one from here: 110 and 4 with `DISTINCT`, and 2 for
+        // two tables.
         ("SELECT MIN(DISTINCT v), w FROM m", two),
         ("SELECT MAX(DISTINCT a), b FROM t", two),
         ("SELECT MIN(t.a), u.b FROM t, t AS u", two),
@@ -517,9 +520,9 @@ fn aggregate_function_in_a_where_or_in_an_aggregate_function_is_an_error() {
     ]);
 }
 
-// An integer and a real number with the same value are one group. In one table the group has
-// the value of its first row, as in SQLite. With two tables the first row is not sure:
-// SQLite gives `NULL`, `1`, `2.0` there.
+// An integer and a real number with the same value are one group. The group has the value
+// of its first row, as in SQLite, also with two tables and no `WHERE`: ticket #205. With no
+// `LIMIT` the groups come in the order of this engine, and SQLite gives `NULL`, `1`, `2.0`.
 #[test]
 fn group_of_an_integer_and_a_real_number_has_the_value_of_its_first_row() {
     on_tables_154(&[
@@ -534,8 +537,272 @@ fn group_of_an_integer_and_a_real_number_has_the_value_of_its_first_row() {
         (
             "SELECT CASE WHEN x.b = 1 THEN x.a ELSE CAST(x.a AS REAL) END AS z FROM gm x, n \
              GROUP BY z",
+            "1 | 2.0 | NULL",
+        ),
+    ]);
+}
+
+// Ticket #205. A bare column next to a `MIN` or `MAX` whose values are all NULL has the
+// value of the last row of the group, as in SQLite 3.46.1: the section `Bare`. The engine
+// follows it for one table with no primary key and no index. For a primary key SQLite
+// gives `(NULL, 9)`, the last row in the order of the key, and the error stays here.
+#[test]
+fn bare_column_next_to_a_min_or_max_of_only_null_has_the_last_row() {
+    let no_value = "error: a column outside a MIN or MAX with no value is not supported";
+    let two = "error: a column outside the MIN or MAX, with two rows that have the minimum or \
+               the maximum, is not supported";
+    check(&[
+        ("CREATE TABLE n(k INTEGER, v INTEGER, w INTEGER)", ""),
+        (
+            "INSERT INTO n VALUES (1, NULL, 10), (2, NULL, 30), (1, NULL, 20), (2, 5, 40), \
+             (1, NULL, 15), (3, NULL, 7), (2, NULL, 50), (3, NULL, 9), (3, NULL, 8)",
+            "",
+        ),
+        ("CREATE TABLE n2(k INTEGER, v INTEGER, w INTEGER)", ""),
+        (
+            "INSERT INTO n2 VALUES (1, NULL, 3), (1, NULL, 1), (1, NULL, 2), (2, NULL, 9), \
+             (1, NULL, 0), (2, NULL, 4)",
+            "",
+        ),
+        (
+            "CREATE TABLE n3(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+            "",
+        ),
+        (
+            "INSERT INTO n3 VALUES (5, 1, NULL), (2, 1, NULL), (9, 2, NULL), (1, 2, NULL), \
+             (7, 1, NULL)",
+            "",
+        ),
+        ("SELECT min(v), w FROM n WHERE k = 1", "NULL,15"),
+        ("SELECT max(v), w FROM n WHERE k = 1", "NULL,15"),
+        ("SELECT min(v), w FROM n WHERE k = 3", "NULL,8"),
+        ("SELECT max(v), w, k FROM n WHERE k <> 2", "NULL,8,3"),
+        (
+            "SELECT k, min(v), w FROM n GROUP BY k",
+            "1,NULL,15 | 2,5,40 | 3,NULL,8",
+        ),
+        (
+            "SELECT k, max(v), w FROM n GROUP BY k",
+            "1,NULL,15 | 2,5,40 | 3,NULL,8",
+        ),
+        (
+            "SELECT k, min(v), w FROM n WHERE v IS NULL GROUP BY k",
+            "1,NULL,15 | 2,NULL,50 | 3,NULL,8",
+        ),
+        ("SELECT min(v), w FROM n WHERE k = 9", "NULL,NULL"),
+        (
+            "SELECT k, w FROM n GROUP BY k HAVING max(v) IS NULL",
+            "1,15 | 3,8",
+        ),
+        ("SELECT min(DISTINCT v), w FROM n WHERE k = 1", "NULL,15"),
+        ("SELECT max(DISTINCT v), w FROM n WHERE k = 3", "NULL,8"),
+        // A NULL before the first value changes nothing: the row of the value.
+        ("SELECT min(v), w FROM n WHERE k = 2", "5,40"),
+        ("SELECT max(v), w FROM n WHERE k = 2", "5,40"),
+        ("SELECT min(v), w FROM n2", "NULL,4"),
+        ("SELECT min(v), w FROM n2 WHERE w < 4", "NULL,0"),
+        ("SELECT w, max(v) FROM n2 WHERE k = 1", "0,NULL"),
+        (
+            "SELECT k, min(v), w FROM n2 GROUP BY k LIMIT 1 OFFSET 1",
+            "2,NULL,4",
+        ),
+        ("SELECT min(v), id FROM n3", no_value),
+        // With `DISTINCT` and a value, SQLite takes the row of a second NULL after the
+        // value: `(1, NULL, 15)`, `(2, 5, 50)`, `(3, NULL, 8)`. That row is not sure here.
+        ("SELECT k, min(DISTINCT v), w FROM n GROUP BY k", two),
+        // With `DISTINCT`, SQLite does for a value that it saw before what it did for the
+        // row before it. It gives `(1, 30)` for the first one, the row of the second 3, and
+        // `(3, 10)` for the second one. The engine does not take such a row, so the first is
+        // an error, and the second is the error of ticket #154 for two rows with the maximum.
+        ("CREATE TABLE d(v INTEGER, w INTEGER)", ""),
+        ("INSERT INTO d VALUES (3, 10), (1, 20), (3, 30)", ""),
+        ("SELECT min(DISTINCT v), w FROM d", two),
+        ("SELECT max(DISTINCT v), w FROM d", two),
+        ("SELECT min(v), w FROM d", "1,20"),
+        // A NULL after the value that is the first NULL changes nothing, and the second
+        // NULL does what the first one did.
+        ("CREATE TABLE d4(v INTEGER, w INTEGER)", ""),
+        ("INSERT INTO d4 VALUES (4, 1), (NULL, 2), (NULL, 3)", ""),
+        ("SELECT min(DISTINCT v), w FROM d4", "4,1"),
+        ("SELECT max(DISTINCT v), w FROM d4", "4,1"),
+    ]);
+}
+
+// Ticket #205. A `GROUP BY` key that is an integer in one row and an equal real number in
+// another: the group has the value of the first row that SQLite reads, the section `Groups`.
+// With a `LIMIT` the engine reads a primary key in the order of the key, and two tables
+// with the first one as the outer loop, so it gives the rows of SQLite.
+#[test]
+fn group_key_of_an_integer_and_a_real_number_follows_the_order_of_sqlite() {
+    check(&[
+        ("CREATE TABLE e(k INTEGER, f INTEGER)", ""),
+        (
+            "INSERT INTO e VALUES (1, 1), (1, 0), (2, 0), (2, 1), (3, 0), (3, 0), (3, 1), \
+             (3, 0), (4, 1), (4, 1), (4, 0), (4, 1)",
+            "",
+        ),
+        (
+            "CREATE TABLE e2(id INTEGER PRIMARY KEY, k INTEGER, f INTEGER)",
+            "",
+        ),
+        (
+            "INSERT INTO e2 VALUES (9, 1, 1), (2, 1, 0), (5, 2, 1), (7, 2, 0), (1, 3, 0), \
+             (8, 3, 1)",
+            "",
+        ),
+        ("CREATE TABLE one(x INTEGER)", ""),
+        ("INSERT INTO one VALUES (0), (1)", ""),
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, count(*) FROM e \
+             GROUP BY z",
+            "1,2 | 2.0,2 | 3.0,4 | 4,4",
+        ),
+        (
+            "SELECT CASE WHEN f = 0 THEN k ELSE CAST(k AS REAL) END AS z, count(*) FROM e \
+             GROUP BY z",
+            "1.0,2 | 2,2 | 3,4 | 4.0,4",
+        ),
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, count(*) FROM e \
+             GROUP BY z LIMIT 2 OFFSET 1",
+            "2.0,2 | 3.0,4",
+        ),
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z FROM e GROUP BY z \
+             ORDER BY count(*) DESC LIMIT 3",
+            "4 | 3.0 | 2.0",
+        ),
+        // Each other aggregate function changes nothing.
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, sum(f), avg(f), \
+             count(f) FROM e GROUP BY z",
+            "1,1,0.5,2 | 2.0,1,0.5,2 | 3.0,1,0.25,4 | 4,3,0.75,4",
+        ),
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, count(DISTINCT f) \
+             FROM e GROUP BY z",
+            "1,2 | 2.0,2 | 3.0,2 | 4,2",
+        ),
+        // Next to a `MIN` or a `MAX`, SQLite takes the value of the row of the minimum or
+        // maximum: `(1, 1)`, `(2, 1)`, `(3, 1)`, `(4, 1)`, then `1.0`, `2.0`, `3.0`, `4.0`
+        // with 0. The engine has the first row only, so it is an error.
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, max(f) FROM e \
+             GROUP BY z",
             "error: a group with an integer and a real number of the same value in a GROUP BY \
              term is not supported",
+        ),
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, min(f) FROM e \
+             GROUP BY z",
+            "error: a group with an integer and a real number of the same value in a GROUP BY \
+             term is not supported",
+        ),
+        // A primary key, with a `LIMIT`: the first row in the order of the key.
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z FROM e2 GROUP BY z \
+             LIMIT 2",
+            "1.0 | 2",
+        ),
+        (
+            "SELECT CASE WHEN f = 0 THEN k ELSE CAST(k AS REAL) END AS z FROM e2 GROUP BY z \
+             LIMIT 3",
+            "1 | 2.0 | 3",
+        ),
+        // With no `LIMIT` the engine reads `e2` in the order of its inserts, so the first
+        // row is not sure. SQLite gives `1.0`, `2`, `3.0`.
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z FROM e2 GROUP BY z",
+            "error: a group with an integer and a real number of the same value in a GROUP BY \
+             term is not supported",
+        ),
+        // Two tables with no `WHERE`: the first table of the `FROM` is the outer loop.
+        (
+            "SELECT CASE WHEN e.f = 1 THEN e.k + one.x ELSE CAST(e.k + one.x AS REAL) END AS z \
+             FROM e, one GROUP BY z LIMIT 3",
+            "1 | 2 | 3.0",
+        ),
+        (
+            "SELECT CASE WHEN e.f = 1 THEN e.k + one.x ELSE CAST(e.k + one.x AS REAL) END AS z \
+             FROM one, e GROUP BY z LIMIT 3",
+            "1 | 2.0 | 3.0",
+        ),
+    ]);
+}
+
+// Ticket #205, the review of its pull request. A `GROUP BY` key that is an integer in one row
+// and an equal real number in another, when no item, `HAVING` or `ORDER BY` term reads the
+// key outside an aggregate function: the value of the key is in no result, so the rows of
+// SQLite come next to a `MIN` or a `MAX`, and for a table with a primary key with no
+// `LIMIT`. Section `Groups`.
+#[test]
+fn group_key_of_an_integer_and_a_real_number_that_no_expression_reads_gives_rows() {
+    let mixed = "error: a group with an integer and a real number of the same value in a GROUP \
+                 BY term is not supported";
+    check(&[
+        ("CREATE TABLE e(k INTEGER, f INTEGER)", ""),
+        (
+            "INSERT INTO e VALUES (1, 1), (1, 0), (2, 0), (2, 1), (3, 0), (3, 0), (3, 1), \
+             (3, 0), (4, 1), (4, 1), (4, 0), (4, 1)",
+            "",
+        ),
+        (
+            "CREATE TABLE e2(id INTEGER PRIMARY KEY, k INTEGER, f INTEGER)",
+            "",
+        ),
+        (
+            "INSERT INTO e2 VALUES (9, 1, 1), (2, 1, 0), (5, 2, 1), (7, 2, 0), (1, 3, 0), \
+             (8, 3, 1)",
+            "",
+        ),
+        (
+            "SELECT max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END",
+            "1 | 1 | 1 | 1",
+        ),
+        (
+            "SELECT count(*), max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS \
+             REAL) END",
+            "2,1 | 2,1 | 4,1 | 4,1",
+        ),
+        (
+            "SELECT min(f), sum(k) FROM e GROUP BY CASE WHEN f = 0 THEN k ELSE CAST(k AS \
+             REAL) END",
+            "0,2 | 0,4 | 0,12 | 0,16",
+        ),
+        (
+            "SELECT max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END \
+             HAVING count(*) > 2",
+            "1 | 1",
+        ),
+        (
+            "SELECT max(f), count(*) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS \
+             REAL) END LIMIT 2 OFFSET 1",
+            "1,2 | 1,4",
+        ),
+        (
+            "SELECT count(*), sum(f) FROM e2 GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS \
+             REAL) END",
+            "2,1 | 2,1 | 2,1",
+        ),
+        (
+            "SELECT max(id) FROM e2 GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END",
+            "9 | 7 | 8",
+        ),
+        // An expression that reads the key stays the error. SQLite gives `1`, `2`, `3`, `4`
+        // with 1 in `max(f)`, then four times 1, and `1.0`, `2`, `3.0`.
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z, max(f) FROM e \
+             GROUP BY z",
+            mixed,
+        ),
+        (
+            "SELECT max(f) FROM e GROUP BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END \
+             ORDER BY CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END",
+            mixed,
+        ),
+        (
+            "SELECT CASE WHEN f = 1 THEN k ELSE CAST(k AS REAL) END AS z FROM e2 GROUP BY z",
+            mixed,
         ),
     ]);
 }

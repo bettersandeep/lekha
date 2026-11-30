@@ -1,6 +1,6 @@
 # How complete is lekha, against SQLite's whole test suite
 
-Measured on 30 Nov 2026, on the engine at commit `c1a3b52`.
+Measured on 30 Nov 2026, on the engine at commit `bf8c970`.
 
 SQLite's sqllogictest suite has 622 test files in 14 parts, 1.1 GB in total.
 This file is the measure for all of it: each of the 622 files, with the harness that makes the score.
@@ -14,17 +14,17 @@ This file is the measure for all of it: each of the 622 files, with the harness 
 | `random/select` | 127 | 116 | 1,244,311 | 1,244,323 | 99.99 |
 | `random/aggregates` | 130 | 0 | 1,288,413 | 1,292,350 | 99.70 |
 | `random/groupby` | 14 | 0 | 129,552 | 133,338 | 97.16 |
-| `select1` to `select5` | 5 | 0 | 3,849 | 10,706 | 35.95 |
-| `evidence` | 12 | 1 | 177 | 489 | 36.20 |
-| `index/between` | 13 | 0 | 107,177 | 124,618 | 86.00 |
-| `index/commute` | 52 | 0 | 490,431 | 514,321 | 95.36 |
+| `select1` to `select5` | 5 | 3 | 7,534 | 10,706 | 70.37 |
+| `evidence` | 12 | 1 | 196 | 489 | 40.08 |
+| `index/between` | 13 | 13 | 124,618 | 124,618 | 100.00 |
+| `index/commute` | 52 | 52 | 514,321 | 514,321 | 100.00 |
 | `index/delete` | 14 | 14 | 160,942 | 160,942 | 100.00 |
-| `index/in` | 13 | 0 | 114,772 | 132,907 | 86.36 |
-| `index/orderby` | 31 | 0 | 302,395 | 312,955 | 96.63 |
-| `index/orderby_nosort` | 49 | 1 | 476,327 | 495,167 | 96.20 |
+| `index/in` | 13 | 13 | 132,907 | 132,907 | 100.00 |
+| `index/orderby` | 31 | 31 | 312,955 | 312,955 | 100.00 |
+| `index/orderby_nosort` | 49 | 49 | 495,167 | 495,167 | 100.00 |
 | `index/random` | 26 | 4 | 199,498 | 208,168 | 95.84 |
-| `index/view` | 16 | 1 | 26,219 | 109,229 | 24.00 |
-| **All 14 parts** | 622 | 257 | **5,744,429** | **5,939,879** | **96.71** |
+| `index/view` | 16 | 1 | 26,609 | 109,229 | 24.36 |
+| **All 14 parts** | 622 | 417 | **5,837,389** | **5,939,879** | **98.27** |
 
 Each file parses.
 1 file has no record that applies to SQLite: `index/view/10/slt_good_0.test`.
@@ -37,31 +37,28 @@ One missing part can hide the next one: a table that the engine cannot make stop
 
 | Records | Error or result |
 |---|---|
-| 91,658 | `unsupported syntax at Word("SELECT")` |
 | 43,748 | `unsupported syntax at Word("VIEW")` |
-| 24,317 | `no such table` |
-| 9,979 | `unsupported syntax at Word("UNION")` |
+| 24,337 | `no such table` |
+| 10,239 | `unsupported syntax at Word("UNION")` |
 | 8,092 | `unsupported syntax at LeftParen` |
 | 7,159 | `text in an expression is not supported` |
 | 2,586 | `an aggregate function in a SELECT with GROUP BY is not supported` |
 | 1,632 | `too many row combinations: this SELECT reads <n>, the statements before it read <n>, and the limit is <n>` |
 | 1,595 | a text value in a column of type `I` |
-| 1,313 | `unsupported syntax at Word("abs")` |
 | 1,199 | `a column that is not in the GROUP BY is not supported` |
 | 540 | `too many row combinations: this SELECT reads more than <n>, the statements before it read <n>, and the limit is <n>` |
 | 375 | `unsupported syntax at Word("JOIN")` |
-| 287 | `unsupported syntax at Word("EXISTS")` |
 | 249 | `unsupported syntax at Word("EXCEPT")` |
 | 232 | `unsupported syntax at Word("INTERSECT")` |
 | 189 | `unsupported syntax at Word("LEFT")` |
 | 159 | `unsupported syntax at Word("INNER")` |
 | 52 | `IN with a right side that is not a list in parentheses is not supported` |
+| 28 | a different result |
 | 14 | `unsupported character at byte <n>` |
 | 11 | `unsupported syntax at Word("TRIGGER")` |
 | 11 | `unsupported syntax at Word("UPDATE")` |
 | 11 | `unsupported syntax at Word("total")` |
 | 10 | `unsupported syntax at Word("NOT")` |
-| 10 | a different result |
 | 6 | `unsupported syntax at Word("x")` |
 | 5 | `unsupported syntax at Word("UNIQUE")` |
 | 2 | `the operator << is not supported` |
@@ -75,8 +72,8 @@ One missing part can hide the next one: a table that the engine cannot make stop
 "A text value in a column of type `I`" is a query of type `I` that gives a text value, for example the value of a `TEXT` column.
 `render` of `tests/slt.rs` has no rendering for a text value in a column of type `I`, so the record fails.
 "A different result" is a value or a number of rows that is not the expected one.
-There are 10 such records, in `evidence/slt_lang_aggfunc.test`, `evidence/slt_lang_replace.test`, `evidence/slt_lang_update.test`.
-10 of them come after a `statement ok` record of the same file that failed.
+There are 28 such records, in `evidence/in1.test`, `evidence/slt_lang_aggfunc.test`, `evidence/slt_lang_replace.test`, `evidence/slt_lang_update.test`.
+28 of them come after a `statement ok` record of the same file that failed.
 
 ## How it was measured
 

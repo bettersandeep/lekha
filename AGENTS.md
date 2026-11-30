@@ -32,6 +32,12 @@ To see the first 20 failing test records with the SQL, the expected result and t
 SLT_FAILURES=20 cargo test --test slt -- --nocapture
 ```
 
+To run the harness on SQLite's whole sqllogictest suite, with the 622 files of `tests/slt/FULLSUITE.SHA256` in a folder outside the repo:
+
+```
+SLT_DIR=<folder> SLT_BASELINE=tests/slt/fullsuite.txt cargo test --release --test slt -- --exact slt --nocapture
+```
+
 To run without a local Rust install (no network, read-only source):
 
 ```
@@ -56,17 +62,17 @@ docker run --rm --network none -v "$PWD":/src:ro rust:1.96.1 sh -c 'cp -r /src /
 
 ### 3. The test data is not yours to change
 
-- Scope: `tests/slt/**/*.test`, `tests/slt/SHA256SUMS`, `tests/slt.rs`, `ci/`, `ci/compare/`, `tests/compare/` but not its baseline, `.github/`, `yantra/`, `.claude/skills/unseen-check/`.
+- Scope: `tests/slt/**/*.test`, `tests/slt/SHA256SUMS`, `tests/slt/FULLSUITE.SHA256`, `tests/slt.rs`, `ci/`, `ci/compare/`, `tests/compare/` but not its baseline, `.github/`, `yantra/`, `.claude/skills/unseen-check/`.
 - Rule: a ticket for the engine does not edit a test file, the checksum file or the harness. If the harness is wrong, that is a separate ticket.
 - Reason: the score is the one number that this project trusts. A change that raises the score by a change to the thing that measures it is worse than no change.
-- Check: `ci/guard.sh` compares the list of test files with the list in `tests/slt/SHA256SUMS`, path by path, and each file with its checksum. In a pull request it also fails when one change touches the code (`src/`, `Cargo.toml`, `Cargo.lock`, `server/`, `site/`) and the things that measure it (`tests/slt/` but not the baseline, `tests/slt.rs`, `tests/compare/` but not the baseline, `.github/`, `ci/` with `ci/compare/`, `yantra/`, `.claude/skills/unseen-check/`). A pull request that changes only the measuring side is not stopped by a check. A person reads those.
+- Check: `ci/guard.sh` compares the list of test files with the list in `tests/slt/SHA256SUMS`, path by path, and each file with its checksum. In a pull request it also fails when one change touches the code (`src/`, `Cargo.toml`, `Cargo.lock`, `server/`, `site/`) and the things that measure it (`tests/slt/` but not the baseline and not `tests/slt/fullsuite.txt`, `tests/slt.rs`, `tests/compare/` but not the baseline, `.github/`, `ci/` with `ci/compare/`, `yantra/`, `.claude/skills/unseen-check/`). A pull request that changes only the measuring side is not stopped by a check. A person reads those.
 
 ### 4. The baseline is the measured number
 
-- Scope: `tests/slt/baseline.txt`, `tests/compare/baseline.txt`.
-- Rule: write the exact number that the test prints, and the exact `agree` and `wrong` numbers that `ci/compare/compare.py` prints. The number goes up or stays the same. A pull request that lowers it says why in its description.
+- Scope: `tests/slt/baseline.txt`, `tests/slt/fullsuite.txt`, `tests/compare/baseline.txt`.
+- Rule: write the exact number that the test prints, the exact count of each file of the whole suite that `yt fullsuite` prints, and the exact `agree` and `wrong` numbers that `ci/compare/compare.py` prints. The number goes up or stays the same. A pull request that lowers it says why in its description.
 - Reason: the number in the repo is always the true score, so nobody has to run the tests to know it.
-- Check: the test fails when the measured count is not equal to the baseline. `compare.py --check` fails when a measured `agree` or `wrong` number is not equal to `tests/compare/baseline.txt`. "It does not go down": the runner fails a run when the score goes down, or when an `agree` number goes down or a `wrong` number goes up, against the base branch. A pull request that no run of the runner made has no such check in CI.
+- Check: the test fails when the measured count is not equal to the baseline. `compare.py --check` fails when a measured `agree` or `wrong` number is not equal to `tests/compare/baseline.txt`. With `SLT_DIR`, the test fails when a count is not equal to `tests/slt/fullsuite.txt`. "It does not go down": the runner fails a run when the score goes down, when a count of the whole suite goes down, or when an `agree` number goes down or a `wrong` number goes up, against the base branch. A pull request that no run of the runner made has no such check in CI.
 
 ### 5. Take SQLite's behaviour from a source, not from memory
 
@@ -88,15 +94,16 @@ The yantra runner enforces this gate on each ticket, in this order.
 A person merges.
 The runner never merges.
 
-1. Local review: before each commit, Qodo reviews the work that is not committed yet (`qodo review`). A finding at the threshold goes back to the agent 1 time in a run, and that uses a fix round of step 8. The runner commits only when no such finding is open, or when the agent disputes each open one (see "A disputed finding" below). If the review cannot run, there is no commit. Qodo reviews a snapshot of the work in a copy that the agent cannot write to, and the runner makes the commit from that same snapshot.
+1. Local review: before each commit, Qodo reviews the work that is not committed yet (`qodo review`). A finding at the threshold goes back to the agent 1 time in a run, and that uses a fix round of step 9. The runner commits only when no such finding is open, or when the agent disputes each open one (see "A disputed finding" below). If the review cannot run, there is no commit. Qodo reviews a snapshot of the work in a copy that the agent cannot write to, and the runner makes the commit from that same snapshot.
 2. Scope: each changed path of the commit is inside the `Scope:` line of the ticket.
 3. Guard: `ci/guard.sh` from the base branch passes.
 4. Build, lint and tests: `cargo fmt --check`, `cargo clippy` with warnings as errors, and `cargo test` pass.
 5. Score: the test prints the exact number that is in `tests/slt/baseline.txt`, and the number does not go down.
 6. Comparison: the Rust image builds `target/release/lekha`, and `ci/compare/compare.py` of the base branch compares it with SQLite, with `--check tests/compare/baseline.txt --show 20`. It exits with 0, and for each group `agree` is not lower and `wrong` is not higher than in `tests/compare/baseline.txt` of the base branch.
-7. Review: the Qodo review of the head commit is complete. The runner reads Qodo's review record, not the text of its comment.
-8. Findings: each open `action_required` and `remediation_recommended` finding is fixed. There are at most 2 fix rounds for one ticket: failed checks, findings of the local review and findings of the pull request review use the same 2 rounds. So the agent starts at most 3 times. Each commit is a commit by the runner.
-9. Open `informational` findings and `dismissed` findings are listed for the person. The runner does not fix them.
+7. Full suite: the harness of the change runs on the 622 files of SQLite's whole sqllogictest suite, which the runner keeps outside each clone and checks against `tests/slt/FULLSUITE.SHA256` of the base branch. Each count is equal to `tests/slt/fullsuite.txt` of the change and not lower than in `tests/slt/fullsuite.txt` of the base branch.
+8. Review: the Qodo review of the head commit is complete. The runner reads Qodo's review record, not the text of its comment.
+9. Findings: each open `action_required` and `remediation_recommended` finding is fixed. There are at most 2 fix rounds for one ticket: failed checks, findings of the local review and findings of the pull request review use the same 2 rounds. So the agent starts at most 3 times. Each commit is a commit by the runner.
+10. Open `informational` findings and `dismissed` findings are listed for the person. The runner does not fix them.
 
 A finding is open when its status is `pending`, `partial_implementation`, `not_implemented` or `focus_areas_edited`.
 A status, a level or a record shape that the runner does not know is never read as clean.
@@ -109,12 +116,12 @@ Then it changes no file in its fix round, and its report has one line for each o
 `<n>` is the number of the finding in the file that the agent got.
 That is a dispute. The decision on it is the decision of a person, and the work must reach that person.
 
-- The runner runs steps 2 to 6 on the work: scope, guard, build, score and comparison.
+- The runner runs steps 2 to 7 on the work: scope, guard, build, score, comparison and full suite.
 - When they pass, the runner makes the commit from the snapshot that Qodo reviewed, pushes the branch, and opens the pull request, or updates it when it exists.
 - The body of the pull request and the comment on the ticket name each disputed finding: its title, its level, and the reason of the agent, word for word from the report.
-- The runner waits for step 7, the Qodo review of the pull request, and puts its result in the comment. It starts no fix round after a dispute.
+- The runner waits for step 8, the Qodo review of the pull request, and puts its result in the comment. It starts no fix round after a dispute.
 - The end state is `needs-human`, never `ready-for-human`. The disputed findings are still open.
-- When a check of steps 2 to 6 fails or cannot run, or the report has no reason for one of the open findings, the run ends `needs-human` with no commit and no push. The work stays in the clone of the run directory.
+- When a check of steps 2 to 7 fails or cannot run, or the report has no reason for one of the open findings, the run ends `needs-human` with no commit and no push. The work stays in the clone of the run directory.
 - Only a fix round for the local review can be a dispute. A round with no change after a failed check, or after the review of the pull request, ends `needs-human` as before.
 
 The end states:

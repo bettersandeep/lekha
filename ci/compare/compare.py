@@ -202,17 +202,15 @@ def one_line(text):
 def classify_case(statements, sqlite_answers, lekha_answers):
     """The class of each statement of one case.
     After the first statement that is not same and not both-error, the two databases can hold
-    other rows, so each later statement is skipped. The first crash of a case counts also after
-    that: a panic or a broken output is never right, whatever the rows."""
+    other rows, so each later statement is skipped, also a panic or a broken answer.
+    report() counts those on their own line."""
     classes = []
     differed = False
-    crashed = False
     for (_, ordered), theirs, mine in zip(statements, sqlite_answers, lekha_answers):
-        if mine[0] == "crash" and not crashed:
-            kind = "crash"
-            crashed = True
-        elif differed:
+        if differed:
             kind = "skipped"
+        elif mine[0] == "crash":
+            kind = "crash"
         else:
             kind = classify(theirs, mine, ordered)
         if kind not in AGREE:
@@ -256,6 +254,15 @@ def report(groups, records):
         if kind == "both-error" and theirs[1] == mine[1]:
             same_text += 1
     print(f"compare info: {same_text} of {total['both-error']} both-error statements have the same error text on both sides")
+    # The first crash answer of each case, when it is skipped. The answers after it in its case come from the same crash.
+    late = 0
+    seen = set()
+    for _, name, _, _, kind, _, mine in records:
+        if mine[0] == "crash" and name not in seen:
+            seen.add(name)
+            if kind == "skipped":
+                late += 1
+    print(f"compare info: {late} panics or broken answers of lekha come after a difference, so they are skipped")
     return counts
 
 

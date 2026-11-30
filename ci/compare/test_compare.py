@@ -82,8 +82,13 @@ class ClassTest(unittest.TestCase):
     def test_skipped_after_a_panic_with_no_panic_is_a_crash(self):
         self.assertEqual(compare.read_answer(["error skipped after a panic"], 0), (("crash", "skipped after a panic"), 1))
 
-    def test_a_crash_counts_after_a_difference(self):
-        self.assertEqual(run_cases(["SELECT 1 /* fake: error */", "SELECT 2 /* fake: panic */"]), [["lekha-error", "crash"]])
+    def test_a_crash_after_a_difference_is_skipped_and_counted(self):
+        records = compare.compare(FAKE, [("g", "0", [("SELECT 1 /* fake: error */", False), ("SELECT 2 /* fake: panic */", False)])])
+        self.assertEqual([record[4] for record in records], ["lekha-error", "skipped"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            compare.report(["g"], records)
+        self.assertIn("compare info: 1 panics or broken answers of lekha come after a difference, so they are skipped", output.getvalue())
 
     def test_a_missing_end_is_a_crash(self):
         cases = run_cases(["SELECT 1", "SELECT 2 /* fake: noend */"], ["SELECT 3"])

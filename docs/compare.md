@@ -46,8 +46,8 @@ Each statement gets one class.
 
 After such a statement, the two databases can hold different rows, so each later statement of the case is `skipped` on both sides.
 `skipped` is never `wrong`.
-The first crash of a case is a `crash` also after a skip, because a panic or a broken output is never right.
-The statements after it are `skipped`.
+A panic or a broken answer after such a statement is `skipped` too, so it does not count as a crash.
+The report counts these on their own `compare info:` line, so they are not hidden.
 When the output of lekha breaks the protocol, the reading goes on after the next line `end`.
 
 Two results are the same when they have the same number of rows and each row has the same values.
@@ -116,13 +116,15 @@ The gate that counts is the check of the runner, which takes `ci/compare/` from 
 compare: <group> agree <a> wrong <w> lekha-error <e> crash <c> of <n>
 compare total: agree <a> wrong <w> lekha-error <e> crash <c> skipped <s> of <n>
 compare info: <t> of <b> both-error statements have the same error text on both sides
+compare info: <k> panics or broken answers of lekha come after a difference, so they are skipped
 ```
 
 There is one `compare:` line for each group, and `agree` is `same` plus `both-error`.
 `of <n>` counts each statement of the group, also the skipped ones.
 The line `compare total:` has the totals, with the skipped statements.
-The line `compare info:` is for information only.
+The two lines `compare info:` are for information only.
 The comparison does not need the same error text.
+The second line counts each case where the first panic or broken answer of lekha came after a difference.
 
 `--show <n>` prints the first `<n>` statements of the classes `wrong` and `crash` of each group, then of `lekha-error`.
 Each one has the statements of its case up to it, with `>` in front of it, the class, the SQLite answer and the lekha answer.

@@ -279,7 +279,7 @@ fn select_gives_one_row_for_each_combination() {
 #[test]
 fn other_forms_of_from_are_errors() {
     errors(&[
-        // SQLite gives rows for each one up to the subquery in the items.
+        // SQLite gives rows for each one up to the `UNION`.
         "SELECT * FROM t JOIN u",
         "SELECT * FROM t INNER JOIN u",
         "SELECT * FROM t LEFT JOIN u",
@@ -295,8 +295,6 @@ fn other_forms_of_from_are_errors() {
         "SELECT * FROM t LIMIT 1",
         "SELECT a FROM t GROUP BY 1",
         "SELECT * FROM t UNION SELECT * FROM t",
-        "SELECT * FROM t WHERE a IN (SELECT a FROM u)",
-        "SELECT (SELECT a FROM u) FROM t",
         // SQLite gives an error for the rest.
         "SELECT * FROM t,",
         "SELECT * FROM t CROSS u",

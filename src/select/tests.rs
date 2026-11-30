@@ -232,7 +232,7 @@ fn error_in_an_argument_is_an_error() {
     for sql in [
         // SQLite gives 1 for the first three. It does not compute the second argument.
         "SELECT COALESCE(1, 9223372036854775807 + 1)",
-        "SELECT COALESCE(1, abs(1))",
+        "SELECT COALESCE(1, ifnull(1, 2))",
         "SELECT COALESCE(1, 2, COALESCE(3))",
         "SELECT COALESCE(1, x)",
         "SELECT COALESCE(1, 'a')",
@@ -261,7 +261,6 @@ fn error_in_an_argument_is_an_error() {
 #[test]
 fn each_other_function_is_an_error() {
     for sql in [
-        "SELECT abs(1)",
         "SELECT ifnull(NULL, 2)",
         "SELECT max(1, 2)",
         "SELECT iif(1, 2, 3)",
@@ -274,8 +273,8 @@ fn each_other_function_is_an_error() {
         assert!(select(sql).is_err(), "no error: {sql}");
     }
     assert_eq!(
-        select("SELECT abs (1)").unwrap_err().to_string(),
-        "unsupported syntax at Word(\"abs\")"
+        select("SELECT ifnull (1, 2)").unwrap_err().to_string(),
+        "unsupported syntax at Word(\"ifnull\")"
     );
 }
 
@@ -1049,7 +1048,7 @@ fn cast_errors() {
         "SELECT CAST(* AS INTEGER)",
         "SELECT COUNT(CAST(* AS INTEGER))",
         "SELECT CAST(1 AS INTEGER) OVER ()",
-        "SELECT CAST(abs(1) AS INTEGER)",
+        "SELECT CAST(ifnull(1, 2) AS INTEGER)",
         "SELECT 1 CAST(2 AS INTEGER)",
         // SQLite gives 1.
         "SELECT 1 AS CAST",
@@ -1353,7 +1352,7 @@ fn other_operators_are_errors() {
     for sql in [
         "SELECT 0 AND 9223372036854775807 + 1",
         "SELECT 1 OR 9223372036854775807 + 1",
-        "SELECT 1 OR abs(1)",
+        "SELECT 1 OR ifnull(1, 2)",
     ] {
         assert!(select(sql).is_err(), "no error: {sql}");
     }
@@ -1668,7 +1667,7 @@ fn unsupported_input_is_an_error() {
         "SELECT 1e5",
         "SELECT 0x10",
         "SELECT a",
-        "SELECT abs(1)",
+        "SELECT ifnull(1, 2)",
         "SELECT 5 ISNULL",
         "SELECT 5 notnull",
         "SELECT ~1",
@@ -2432,13 +2431,10 @@ fn in_does_not_need_a_value_that_cannot_change_its_result() {
 fn unsupported_forms_of_between_and_in_are_errors() {
     for sql in [
         // SQLite 3.46.1 gives a value for each one up to the row value lines.
-        // A subquery and a table-valued right side.
-        "SELECT 1 IN (SELECT 1)",
-        "SELECT 1 NOT IN (SELECT 1)",
         // A row value.
         "SELECT (1, 2) IN ((1, 2))",
         "SELECT (1, 2) BETWEEN (0, 0) AND (3, 3)",
-        // The function `abs` is not built.
+        // The overflow of `abs` is an error that no `IN` removes.
         "SELECT 1 IN (1, abs(-9223372036854775807 - 1))",
         "SELECT abs(-9223372036854775807 - 1) IN ()",
         // Postfix operators that are not built.
@@ -2636,7 +2632,7 @@ fn error_of_arithmetic_is_after_each_other_error() {
         (", 1 2", "unsupported syntax at Integer(2)"),
         (", x", "unsupported syntax at Word(\"x\")"),
         (" )", "unsupported syntax at RightParen"),
-        (", abs(1)", "unsupported syntax at Word(\"abs\")"),
+        (", ifnull(1)", "unsupported syntax at Word(\"ifnull\")"),
         (", MAX(COUNT(*))", "misuse of aggregate function COUNT"),
         (
             ", COALESCE(1)",
@@ -2682,8 +2678,8 @@ fn first_error_in_the_order_of_the_tokens_is_the_answer() {
             "unsupported syntax at RightParen",
         ),
         (
-            "SELECT abs(MAX(COUNT(*)))".to_string(),
-            "unsupported syntax at Word(\"abs\")",
+            "SELECT ifnull(MAX(COUNT(*)))".to_string(),
+            "unsupported syntax at Word(\"ifnull\")",
         ),
         (
             "SELECT CAST(1 AS TEXT) +".to_string(),

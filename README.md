@@ -9,8 +9,8 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 | | |
 |---|---|
 | Score on expressions and tables | **20,024 of 20,024** records of two SQLite test files give the same answer as SQLite |
-| Score on aggregates and `GROUP BY`, in work | 7,591 of 20,024 records of two more SQLite test files |
-| A sample of each part of SQLite's test suite | 34,982 of 132,023 records, 26.5%. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
+| Score on aggregates and `GROUP BY`, in work | 19,940 of 20,024 records of two more SQLite test files |
+| A sample of each part of SQLite's test suite | 34,982 of 132,023 records, 26.5%, counted before aggregates, `GROUP BY` and `ORDER BY` were built. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
 | Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
 | When the engine cannot answer | An error. Never a guessed value |
 | Code | Rust, with no dependencies |
@@ -58,7 +58,7 @@ let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1)
 | Area | Built | Not built yet |
 |---|---|---|
 | Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns and an `INTEGER PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT` with a column list, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, and a script of statements with `;` between them | `UPDATE`, views, triggers, storage on disk |
-| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT` | `JOIN ... ON`, `GROUP BY`, `ORDER BY`, `LIMIT`, subqueries, aggregates over the rows of a table |
+| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table, `GROUP BY` on columns with `HAVING`, `ORDER BY` with the number of a result column | `JOIN ... ON`, an aggregate function with `GROUP BY`, `ORDER BY` with a column name, `LIMIT`, subqueries |
 | Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list, `CASE`, `CAST`, `COALESCE`, `NULLIF`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
 | Values | Integers, real numbers, NULL, and text that a table stores and a `SELECT` gives back | Text as an operand, and blobs |
 
@@ -205,13 +205,13 @@ The number must not go down.
 
 Score: 10012 of 10012 records pass in `random/expr/slt_good_0.test`.
 Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
-Score: 7579 of 10012 records pass in `random/aggregates/slt_good_0.test`.
-Score: 12 of 10012 records pass in `random/groupby/slt_good_0.test`.
+Score: 9977 of 10012 records pass in `random/aggregates/slt_good_0.test`.
+Score: 9963 of 10012 records pass in `random/groupby/slt_good_0.test`.
 Score: 1032 of 1032 records pass in `index/random/1000/slt_good_4.test`.
 Score: 4161 of 4261 records pass in `index/commute/10/slt_good_10.test`.
 Score: 344 of 1031 records pass in `select2.test`.
 Score: 10907 of 10907 records pass in `index/delete/1/slt_good_0.test`.
-Score: 32 of 10052 records pass in `index/orderby_nosort/10/slt_good_14.test`.
+Score: 10052 of 10052 records pass in `index/orderby_nosort/10/slt_good_14.test`.
 Score: 10112 of 10622 records pass in `index/view/10000/slt_good_0.test`.
 
 #### Test data
@@ -224,10 +224,10 @@ Each of its queries reads from a table, and 1,297 of them read from two or more 
 The sha256 of the file is `ac3221c9a510007545b561ce2fe625b982c43df4d9d305d2e1d8d2f0048834c3`.
 `tests/slt/random/aggregates/slt_good_0.test` is the file `test/random/aggregates/slt_good_0.test` from the same repository at the same commit.
 Many of its queries have an aggregate function over the rows of a table.
-2,433 of its records fail today, and 2,398 of them fail because the engine computes no aggregate over the rows of a table.
+35 of its records fail today. The first four of them fail because the engine has no table list in parentheses in a `FROM`, such as `FROM ( tab0 AS cor0 CROSS JOIN tab0 cor1 )`.
 The sha256 of the file is `892136396d7de8e769775cacfef3c93a57f0bc961f0d7433ff5f1ba9050470f2`.
 `tests/slt/random/groupby/slt_good_0.test` is the file `test/random/groupby/slt_good_0.test` from the same repository at the same commit.
-10,000 of its records fail today, each one because the engine has no `GROUP BY`.
+49 of its records fail today, each one because an item names a column that is not a term of the `GROUP BY`.
 The sha256 of the file is `e7ee14a796828b90c09aa79d8b258950b38af6936679d69a29fbd8ea8d9dd876`.
 `tests/slt/index/random/1000/slt_good_4.test` is the file `test/index/random/1000/slt_good_4.test` from the same repository at the same commit.
 Its tables have a primary key, and columns for real numbers and for text. It fills one table with 1,000 rows and copies them to four tables with indexes.
@@ -336,11 +336,12 @@ An alias for the table, `INDEXED BY`, `ORDER BY`, `LIMIT`, `RETURNING` and a sch
 
 #### SELECT with FROM
 
-`SELECT [ALL | DISTINCT] <item> {, <item>} FROM <table> {<join> <table>} [WHERE <expr>]` reads from tables.
+`SELECT [ALL | DISTINCT] <item> {, <item>} FROM <table> {<join> <table>} [WHERE <expr>] [GROUP BY <term> {, <term>} [HAVING <expr>]] [ORDER BY <term> {, <term>}]` reads from tables.
 A `<table>` is `<name>`, `<name> AS <alias>` or `<name> <alias>`, and a `<join>` is a comma or `CROSS JOIN`.
-The result has one row for each combination of one row of each table.
+With no aggregate function and no `GROUP BY`, the result has one row for each combination of one row of each table.
 `ON`, `USING`, `JOIN` without `CROSS`, `INNER`, `LEFT`, `NATURAL`, a schema name and a subquery in `FROM` are errors.
-So are `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `UNION` and each subquery.
+So are `LIMIT`, `OFFSET`, `UNION`, each subquery, and a `HAVING` with no `GROUP BY`.
+The sections "Aggregate functions with FROM", "GROUP BY and HAVING" and "ORDER BY" have the rules of these parts.
 
 The rows of one table come in the order of their inserts, and with more tables the first table of the `FROM` is the outer loop.
 SQLite makes no promise about the order of the rows of a `SELECT` without `ORDER BY`, and the test file does not test this order: each of its queries sorts the result.
@@ -383,8 +384,60 @@ An `IN` does not remove this error, as it removes an error of arithmetic: for a 
 
 #### Aggregate functions with FROM
 
-An aggregate function (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`) in a `SELECT` with `FROM` is an error, in the items and in the `WHERE`.
-SQLite gives a value in the items. The engine does not compute an aggregate over the rows of a table yet.
+A `SELECT` with `FROM` and no `GROUP BY` can have aggregate functions in its items: `COUNT(*)`, `COUNT(<expr>)`, `SUM`, `MIN`, `MAX` and `AVG`, each with `ALL` or `DISTINCT` in front of the argument.
+The result is then one row, computed over the row combinations that the `WHERE` keeps.
+With no such row combination, and with a table that has no row, the result is still one row: `COUNT` gives 0, and each other aggregate function gives NULL.
+A NULL counts only for `COUNT(*)`, and `DISTINCT` counts each value one time.
+An item can be an expression around aggregate functions, with two or more of them: `SELECT - COUNT(*) * 2 + MAX(a) FROM t`.
+`SUM` of integers is an integer, and an integer overflow in it is the error `integer overflow`, as in SQLite. `SUM` with a real value is a real number, and `AVG` is a real number.
+For `MIN`, `MAX` and a `DISTINCT`, the first one of two equal values stays, so the integer 1 before the real number 1.0 gives the integer.
+The engine computes each aggregate function in one pass over the row combinations, and keeps none of them.
+
+These are errors:
+- A column outside an aggregate function, next to an aggregate function: `SELECT a, COUNT(*) FROM t`. SQLite gives a value of one row.
+- An aggregate function in the `WHERE`, and an aggregate function inside an aggregate function, as in SQLite.
+- An aggregate function in a `SELECT` with `GROUP BY`. SQLite gives a value.
+- A text value in the argument of an aggregate function. SQLite gives a value.
+- An item with an integer overflow outside of `SUM`, such as `MAX(a) + 9223372036854775807`. SQLite gives a real number.
+- `COUNT()` with no argument, `total` and `group_concat`. SQLite gives a value.
+
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod aggregate` and `Sum`.
+
+#### GROUP BY and HAVING
+
+`GROUP BY <term> {, <term>}` makes one result row for each group.
+A term is a column of a table of the `FROM`: `<column>`, `<table>.<column>` or `<alias>.<column>`, with the rules of the section "Column names".
+A group is the row combinations that the `WHERE` keeps and that have the same values in each term. NULL is one group, as in SQLite.
+With no row combination after the `WHERE`, the result has no row.
+An item can name only columns that are terms. An item that names another column is the error `a column that is not in the GROUP BY is not supported`. SQLite gives a value of one row of the group.
+A `*` works when each of its columns is a term.
+`HAVING <expr>` keeps a group when the expression is true: not 0 and not NULL. It can name only columns that are terms.
+`DISTINCT` removes equal rows after the groups are made.
+SQLite makes no promise about the order of the groups. The engine gives them in the order of the first row combination of each group, and this order is no promise.
+The engine makes the groups in one pass over the row combinations. It keeps one entry for each group, and no row combination.
+
+These are errors, and SQLite gives a value for each one:
+- An aggregate function in an item or in the `HAVING`: `an aggregate function in a SELECT with GROUP BY is not supported`.
+- A term that is a number (`GROUP BY 1`), the alias of an item, or another expression.
+- A text value in a term.
+- `GROUP BY` in a `SELECT` without `FROM`.
+
+A `HAVING` with no `GROUP BY` is an error.
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod group`, `Parser::group_by` and `Groups`.
+
+#### ORDER BY
+
+`ORDER BY <term> {, <term>}` at the end of a `SELECT` sorts the rows of the result. It works with `FROM` and without `FROM`.
+A term is `<n>`, `<n> ASC` or `<n> DESC`, and `<n>` is an integer literal: the number of a result column, from 1.
+The rows come in the order of the first term, and a later term decides for rows that are equal in each term before it. `DESC` turns the order of its term.
+NULL is below each number, and an integer and a real number compare by their exact numbers, as `<` does. Both are as in SQLite.
+The sort comes after `DISTINCT`, and after `GROUP BY` and `HAVING`.
+A number that is 0 or higher than the number of result columns is an error, as in SQLite, also when the result has no row.
+SQLite makes no promise about the order of two rows that are equal in each term. The engine keeps the order that the rows had before the sort, and this order is no promise.
+The limit of `Database::set_result_row_limit` counts the rows before the sort, as it does with no `ORDER BY`.
+
+These are errors, and SQLite gives a result for each one: a term that is a column name, an alias or another expression, `COLLATE`, `NULLS FIRST`, `NULLS LAST`, `LIMIT`, `OFFSET`, and a term on a column that has a text value.
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod order`, `terms` and `sort`.
 
 #### Size and speed
 
@@ -507,7 +560,7 @@ end
 
 ### Expressions
 
-The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>}` without `FROM`, as before the engine had tables.
+The engine runs `SELECT [ALL | DISTINCT] <item> {, <item>} [ORDER BY <term> {, <term>}]` without `FROM`. Its result is one row, and the section "ORDER BY" has the rules of the terms.
 An item is an expression with an optional alias.
 
 #### Operators and precedence

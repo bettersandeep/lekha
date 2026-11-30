@@ -12,9 +12,12 @@
 use crate::lexer::{Token, is_blank, lex, lex_from};
 use crate::{Error, Value};
 
+mod aggregate;
 mod compute;
+mod group;
 mod index;
 mod keywords;
+mod order;
 mod remove;
 mod rules;
 mod tables;
@@ -378,12 +381,14 @@ impl<'a> Parser<'a> {
     /// https://www.sqlite.org/lang_corefunc.html.
     /// `COUNT ( * )` and `(COUNT | MIN | MAX | SUM | AVG) ( [ALL | DISTINCT] expr )` are from
     /// https://www.sqlite.org/lang_aggfunc.html. Without FROM, each aggregate sees one value.
+    /// With FROM, the module `aggregate` computes them over the row combinations.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::call`.
     fn call(&mut self, name: &'a str) -> Id {
         let Some(function) = Function::named(name) else {
             return self.stop_unexpected(Vec::new());
         };
         self.pos += 2;
+        let mut distinct = false;
         if function.is_aggregate() {
             // The number of rows.
             if function == Function::Count
@@ -392,9 +397,9 @@ impl<'a> Parser<'a> {
                 self.pos += 2;
                 return self.start(Start::CountStar { name });
             }
-            // One value has no duplicates, so DISTINCT changes nothing.
+            // Without FROM, one value has no duplicates, so DISTINCT changes nothing there.
             if !self.keyword("ALL") {
-                self.keyword("DISTINCT");
+                distinct = self.keyword("DISTINCT");
             }
         }
         // `rules` has the errors for the number of arguments, and for an aggregate function
@@ -419,6 +424,7 @@ impl<'a> Parser<'a> {
             name,
             function,
             args,
+            distinct,
         })
     }
 
@@ -794,8 +800,8 @@ pub fn select(sql: &str) -> Result<Vec<Value>, Error> {
     select_row(lex(sql)?)
 }
 
-/// Runs `SELECT [ALL | DISTINCT] <item> {, <item>}` and returns its one row.
-/// An item is `<expr> [[AS] <alias>]`.
+/// Runs `SELECT [ALL | DISTINCT] <item> {, <item>} [ORDER BY <terms>]` and returns its one
+/// row. An item is `<expr> [[AS] <alias>]`, and the module `order` has the terms.
 /// Returns an error for each other statement.
 fn select_row(tokens: Vec<Token<'_>>) -> Result<Vec<Value>, Error> {
     select_row_of(tokens, &|_| Ok(()))
@@ -836,10 +842,13 @@ fn select_row_of(
         }
         parser.pos += 1;
     }
+    // The result has one row, so an `ORDER BY` changes no result. Its terms are checked.
+    let order = parser.order_by()?;
     if parser.pos < parser.tokens.len() {
         return Err(parser.unexpected());
     }
     columns(items.len())?;
+    order::terms(&order, items.len())?;
     let mut compute = Compute::new(&parser.tree);
     let row = items
         .iter()

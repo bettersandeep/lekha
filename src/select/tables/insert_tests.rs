@@ -83,12 +83,13 @@ fn insert_select_with_an_error_adds_no_row() {
             "error: unsupported syntax at Word(\"RETURNING\")",
         ),
         (
-            "INSERT INTO t SELECT MAX(x), 1 FROM u",
-            "error: the aggregate function MAX is not supported in a statement with a table",
+            "INSERT INTO t SELECT x, MAX(y) FROM u",
+            "error: a column outside an aggregate function is not supported in a SELECT with \
+             an aggregate function",
         ),
         (
             "INSERT INTO t SELECT x, y FROM u ORDER BY x",
-            "error: unsupported syntax at Word(\"ORDER\")",
+            "error: an ORDER BY term that is not the number of a result column is not supported",
         ),
     ] {
         assert_eq!(run(&mut tables, sql), want, "{sql}");

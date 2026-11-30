@@ -5,11 +5,14 @@
 //! Set `SLT_FAILURES=<n>` to print the first n records that fail in each file.
 //! Set `SLT_MAP=<path>` to write one line for each applicable record to that file:
 //! `<file>\t<line>\tP` for a record that passes, and `F` for one that fails.
+//! Set `SLT_DIR=<folder>` to run the files of that folder instead, such as the whole suite,
+//! and compare with the file that `SLT_BASELINE` names. In this mode a file that does not
+//! parse prints `slt-unparsed: <file>: <error>`, counts as 0 passed, and the run goes on.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::{env, fs};
 
@@ -409,9 +412,9 @@ fn run(
     }
 }
 
-/// Checks the measured pass counts against the text of the baseline file.
+/// Checks the measured pass counts against the text of the baseline file `name`.
 /// Returns one message for each problem.
-fn check_baseline(measured: &BTreeMap<String, usize>, baseline: &str) -> Vec<String> {
+fn check_baseline(measured: &BTreeMap<String, usize>, baseline: &str, name: &str) -> Vec<String> {
     let mut errors = Vec::new();
     let mut seen = BTreeSet::new();
     for line in baseline.lines() {
@@ -427,7 +430,7 @@ fn check_baseline(measured: &BTreeMap<String, usize>, baseline: &str) -> Vec<Str
                 None => errors.push(format!("baseline: {file} is not a test file")),
                 Some(got) if *got != want => errors.push(format!(
                     "{file}: {got} records pass, but the baseline says {want}. \
-                     Set the number in tests/slt/baseline.txt to exactly {got}."
+                     Set the number in {name} to exactly {got}."
                 )),
                 Some(_) => {}
             },
@@ -462,7 +465,19 @@ fn find_tests(dir: &Path, prefix: &str, files: &mut Vec<String>) {
 
 #[test]
 fn slt() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt");
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let suite = env::var_os("SLT_DIR");
+    // A relative SLT_BASELINE is a path in the crate, such as `tests/slt/fullsuite.txt`.
+    let (root, baseline_name) = match &suite {
+        Some(dir) => (
+            PathBuf::from(dir),
+            env::var("SLT_BASELINE").expect("SLT_DIR needs SLT_BASELINE"),
+        ),
+        None => (
+            crate_dir.join("tests/slt"),
+            "tests/slt/baseline.txt".to_string(),
+        ),
+    };
     let show: usize = match env::var("SLT_FAILURES") {
         Ok(n) => n.parse().expect("SLT_FAILURES must be a number"),
         Err(env::VarError::NotPresent) => 0,
@@ -471,14 +486,26 @@ fn slt() {
     let mut files = Vec::new();
     find_tests(&root, "", &mut files);
     files.sort();
-    assert!(!files.is_empty(), "no test files under tests/slt");
+    assert!(!files.is_empty(), "no test files under {}", root.display());
 
     let mut measured = BTreeMap::new();
     let mut map = String::new();
+    let (mut total, mut total_applicable) = (0, 0);
     for file in files {
         let text = fs::read_to_string(root.join(&file)).unwrap();
-        let records = parse(&text).unwrap_or_else(|error| panic!("{file}: {error}"));
+        let records = match parse(&text) {
+            Ok(records) => records,
+            Err(error) if suite.is_some() => {
+                println!("slt-unparsed: {file}: {error}");
+                measured.insert(file, 0);
+                continue;
+            }
+            Err(error) => panic!("{file}: {error}"),
+        };
         let mut db = Database::new();
+        // One query of `select5.test` reads 10 to the power 64 row combinations (#125).
+        // The limit makes that query an error, so that the run of each file ends.
+        db.set_row_combination_limit(2_000_000_000);
         let mut passed = 0;
         let mut shown = 0;
         for record in &records {
@@ -511,14 +538,17 @@ fn slt() {
             }
         }
         println!("slt: {file} {passed}/{}", records.len());
+        total += passed;
+        total_applicable += records.len();
         measured.insert(file, passed);
     }
+    println!("slt total: {total}/{total_applicable}");
     if let Some(path) = env::var_os("SLT_MAP") {
         fs::write(path, map).unwrap();
     }
 
-    let baseline = fs::read_to_string(root.join("baseline.txt")).unwrap();
-    let errors = check_baseline(&measured, &baseline);
+    let baseline = fs::read_to_string(crate_dir.join(&baseline_name)).unwrap();
+    let errors = check_baseline(&measured, &baseline, &baseline_name);
     assert!(errors.is_empty(), "\n{}", errors.join("\n"));
 }
 
@@ -791,7 +821,7 @@ fn map_line_has_the_file_the_line_and_the_mark() {
 #[test]
 fn baseline_must_match_exactly() {
     let measured = BTreeMap::from([("a.test".to_string(), 3), ("dir/b c.test".to_string(), 0)]);
-    let problems = |baseline| check_baseline(&measured, baseline).len();
+    let problems = |baseline| check_baseline(&measured, baseline, "b.txt").len();
     assert_eq!(problems("a.test 3\ndir/b c.test 0\n"), 0);
     // A lower or higher number, a file with no line, a line with no file,
     // a line that does not parse and a file with two lines are all errors.
@@ -802,8 +832,8 @@ fn baseline_must_match_exactly() {
     assert_eq!(problems("a.test 3\ndir/b c.test 0\n\n"), 1);
     assert_eq!(problems("a.test three\ndir/b c.test 0\n"), 2);
     assert_eq!(problems("a.test 3\na.test 3\ndir/b c.test 0\n"), 1);
-    let message = &check_baseline(&measured, "a.test 2\ndir/b c.test 0\n")[0];
-    assert!(message.contains("3 records pass") && message.contains("exactly 3"));
+    let message = &check_baseline(&measured, "a.test 2\ndir/b c.test 0\n", "b.txt")[0];
+    assert!(message.contains("3 records pass") && message.contains("in b.txt to exactly 3"));
 }
 
 #[test]

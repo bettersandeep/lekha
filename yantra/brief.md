@@ -13,7 +13,7 @@ The paths of this run and the ticket are below this brief.
    Where `AGENTS.md` gives a `cargo`, `docker` or `git` command, use `yt` as this brief says.
 2. Read the ticket.
    Its acceptance criteria and its `Scope:` line are the contract.
-3. Do the work, run `yt check`, and write the report.
+3. Do the work, run `yt check`, run `yt fullsuite`, and write the report.
 
 ## What to build
 
@@ -40,7 +40,7 @@ The paths of this run and the ticket are below this brief.
 - Change only paths that are inside the `Scope:` line of the ticket.
   A scope path that ends with `/` covers everything below it.
   Each other scope path is one file.
-- Never edit `tests/slt.rs`, a `.test` file, `tests/slt/SHA256SUMS`, `ci/`, `.github/`, `yantra/`, `AGENTS.md`, `Cargo.toml` or `Cargo.lock`, unless the `Scope:` line names it.
+- Never edit `tests/slt.rs`, a `.test` file, `tests/slt/SHA256SUMS`, `tests/slt/FULLSUITE.SHA256`, `ci/`, `.github/`, `yantra/`, `AGENTS.md`, `Cargo.toml` or `Cargo.lock`, unless the `Scope:` line names it.
 - The runner commits each change in the clone and compares each changed path with the scope.
   One path outside the scope fails the run.
 - Write a scratch file only in the directory `.yt/` at the root of the clone.
@@ -64,6 +64,11 @@ The paths of this run and the ticket are below this brief.
 - `yt compare <n>`: builds lekha, runs the generated SQL of `ci/compare/` on lekha and on the real SQLite, and checks the numbers against `tests/compare/baseline.txt`.
   For each group, it shows the first `<n>` statements of the classes `wrong` and `crash`, then of `lekha-error`.
   `<n>` must be a number.
+- `yt fullsuite`: runs the sqllogictest harness on 618 of the 622 files of SQLite's whole sqllogictest suite, in the Rust container with no network.
+  The runner keeps the files outside the clone and mounts them read-only.
+  It prints the line `slt: <file> <passed>/<applicable>` of each file and the line `slt total: <passed>/<applicable>`.
+  It fails when a count is not equal to the line of that file in `tests/slt/fullsuite.txt`.
+  One run took 587 seconds on 30 Nov 2026, so start it in the background and wait for its end.
 - `yt sqlite <file>`: asks the real SQLite.
   `<file>` is a file in the clone, for example `.yt/q.sql`.
   Each line of the file is one SQL statement.
@@ -95,6 +100,9 @@ It does not trust the report.
 
 - `tests/slt/baseline.txt` gets the exact number that the test prints.
 - The number does not go down.
+- `tests/slt/fullsuite.txt` has one line `<file> <passed>` for each file of the whole suite.
+- Run `yt fullsuite` before the report, and write each count that changed into `tests/slt/fullsuite.txt`.
+- The runner fails the check `full suite` when a count is not equal to `tests/slt/fullsuite.txt`, or lower than on `main`.
 
 ## Commits
 

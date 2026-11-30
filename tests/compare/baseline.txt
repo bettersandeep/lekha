@@ -1,8 +1,8 @@
 expr 284 0
 select 448 0
-aggregate 287 0
-order 316 0
+aggregate 301 0
+order 317 0
 subquery 434 0
-compound 441 0
+compound 449 0
 write 0 0
 schema 426 0

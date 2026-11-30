@@ -219,6 +219,13 @@ class CommandTest(unittest.TestCase):
             self.assertIn("compare: select agree 0 wrong 0 lekha-error 0 crash 2 of 20", output.getvalue())
             self.assertIn("compare: select has 2 crash statements. A crash is never allowed.", output.getvalue())
 
+    def test_ci_pins_the_sqlite_image_by_its_digest(self):
+        with open(os.path.join(HERE, "..", "..", ".github", "workflows", "ci.yml"), encoding="utf-8") as file:
+            runs = [line for line in file if "docker run" in line and "python:" in line]
+        self.assertEqual(len(runs), 2)
+        for line in runs:
+            self.assertIn("python:3.13-slim@sha256:", line)
+
     def test_the_docs_have_the_baseline_command(self):
         with open(os.path.join(HERE, "..", "..", "docs", "compare.md"), encoding="utf-8") as file:
             self.assertIn(BASELINE_SED, file.read())

@@ -66,7 +66,7 @@ docker run --rm --network none -v "$PWD":/src:ro rust:1.96.1 sh -c 'cp -r /src /
 - Scope: `tests/slt/baseline.txt`, `tests/compare/baseline.txt`.
 - Rule: write the exact number that the test prints, and the exact `agree` and `wrong` numbers that `ci/compare/compare.py` prints. The number goes up or stays the same. A pull request that lowers it says why in its description.
 - Reason: the number in the repo is always the true score, so nobody has to run the tests to know it.
-- Check: the test fails when the measured count is not equal to the baseline. `compare.py --check` fails when a measured `agree` or `wrong` number is not equal to `tests/compare/baseline.txt`. "It does not go down" has no automatic check yet.
+- Check: the test fails when the measured count is not equal to the baseline. `compare.py --check` fails when a measured `agree` or `wrong` number is not equal to `tests/compare/baseline.txt`. "It does not go down": the runner fails a run when the score goes down, or when an `agree` number goes down or a `wrong` number goes up, against the base branch. A pull request that no run of the runner made has no such check in CI.
 
 ### 5. Take SQLite's behaviour from a source, not from memory
 

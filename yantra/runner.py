@@ -202,6 +202,17 @@ COMPARE_IMAGE = "python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea72
 COMPARE_SCRIPT = 'python3 /compare/compare.py --lekha /lekha/lekha --check /src/tests/compare/baseline.txt --show "$SHOW"'
 # The one `compare:` line that is not a group. compare.py --check prints it when it passes.
 COMPARE_PASSED = "compare: the numbers are equal to the baseline"
+# The check after the comparison: the harness of the clone on SQLite's whole sqllogictest suite, in the Rust container.
+# Where the code comes from at run time (rule 6 of AGENTS.md): the 622 test files are in SUITE_FOLDER of the state
+# directory, outside each clone, and the runner checks them against tests/slt/FULLSUITE.SHA256 of origin/main before
+# each use. The rule "not lower" takes tests/slt/fullsuite.txt of origin/main. The clone gives the harness and the
+# engine, and tests/slt/fullsuite.txt for the rule "equal".
+FULLSUITE_CHECK = "full suite"
+SUITE_FOLDER = "slt-suite"
+FULLSUITE_SCRIPT = (
+    COPY + "SLT_DIR=/suite SLT_BASELINE=tests/slt/fullsuite.txt "
+    "cargo test --release --locked --offline --test slt -- --exact slt --nocapture"
+)
 # `yt sqlite`: each line of the file is one statement for one in-memory database.
 SQLITE_PY = """import sqlite3, sys
 db = sqlite3.connect(":memory:", isolation_level=None)
@@ -228,12 +239,14 @@ clone=@CLONE@
 # The folder for the lekha binary, and the copy of ci/compare/ of origin/main.
 lekha_dir=@LEKHA_DIR@
 compare_dir=@COMPARE_DIR@
+# The 622 files of the whole sqllogictest suite, in the state directory. The runner checked them before the agent started.
+suite_dir=@SUITE_DIR@
 # The PATH of the runner, with full paths only. No command comes from the working directory.
 PATH=@PATH@
 export PATH
 
 usage() {
-	echo "usage: yt check | yt failures <n> | yt compare <n> | yt sqlite <file> | yt status | yt diff" >&2
+	echo "usage: yt check | yt failures <n> | yt compare <n> | yt fullsuite | yt sqlite <file> | yt status | yt diff" >&2
 	exit 2
 }
 box() {
@@ -323,6 +336,9 @@ case "${1:-} $#" in
 		;;
 	esac
 	compare "$2"
+	;;
+"fullsuite 1")
+	box -v "$suite_dir":/suite:ro @RUST@ sh -c @FULLSUITE@
 	;;
 "sqlite 2")
 	if [ ! -f "$2" ] || [ -L "$2" ]; then
@@ -525,6 +541,92 @@ def compare_line(groups, baseline):
     wrong_main = sum(one[1] for one in baseline.values())
     numbers = (agree, agree_main, wrong, wrong_main, crash)
     return "Comparison with SQLite: agree %d (main %d), wrong %d (main %d), crash %d" % numbers
+
+
+def parse_counts(text):
+    """Return file -> passed of tests/slt/fullsuite.txt. Lines are `<file> <passed>`."""
+    counts = {}
+    for line in text.splitlines():
+        parts = line.split(" ")
+        if len(parts) != 2 or not parts[1].isdigit() or parts[0] in counts:
+            raise ValueError("the line of tests/slt/fullsuite.txt is not `<file> <passed>`: %r" % line)
+        counts[parts[0]] = int(parts[1])
+    if not counts:
+        raise ValueError("tests/slt/fullsuite.txt is empty")
+    return counts
+
+
+def parse_fullsuite(text):
+    """Return file -> passed from the output of the harness with SLT_DIR.
+
+    A `slt: <file> <passed>/<applicable>` line gives its count. A `slt-unparsed: <file>: <error>` line gives 0.
+    """
+    counts = {}
+    for line in text.splitlines():
+        found = None
+        if line.startswith("slt:"):
+            found = re.fullmatch(r"slt: (\S+) (\d+)/(\d+)", line.rstrip())
+            if found and int(found.group(2)) > int(found.group(3)):
+                found = None
+        elif line.startswith("slt-unparsed:"):
+            found = re.match(r"slt-unparsed: (\S+): ", line)
+        else:
+            continue
+        if not found or found.group(1) in counts:
+            raise ValueError("the line is not a correct `slt:` or `slt-unparsed:` line: %r" % line)
+        counts[found.group(1)] = int(found.group(2)) if line.startswith("slt:") else 0
+    if not counts:
+        raise ValueError("the output of the full suite has no `slt:` line")
+    return counts
+
+
+def check_fullsuite(measured, clone, main):
+    """ValueError when a count is not equal to tests/slt/fullsuite.txt of the clone, or lower than in that of origin/main.
+
+    measured: from parse_fullsuite. clone and main: from parse_counts. A file that is in one and not in the other fails.
+    """
+    for path in sorted(set(measured) | set(clone)):
+        if path not in measured:
+            raise ValueError("the run has no count for %s, which tests/slt/fullsuite.txt lists" % path)
+        if path not in clone:
+            raise ValueError("tests/slt/fullsuite.txt has no line for %s" % path)
+        if measured[path] != clone[path]:
+            raise ValueError("%s: %d records pass, and tests/slt/fullsuite.txt says %d" % (path, measured[path], clone[path]))
+    for path in sorted(main):
+        if path not in measured:
+            raise ValueError("the run has no count for %s, which tests/slt/fullsuite.txt of origin/main lists" % path)
+        if measured[path] < main[path]:
+            raise ValueError("%s: the count went down from %d on origin/main to %d" % (path, main[path], measured[path]))
+
+
+def check_suite(manifest, folder):
+    """ValueError when the files in folder are not the files of tests/slt/FULLSUITE.SHA256 of origin/main.
+
+    manifest: the text of that file, one line `<sha256>  <path>` for each file, as sha256sum writes it.
+    A missing file, a wrong sha256 and a `.test` file that the manifest does not list each fail.
+    """
+    wanted = {}
+    for line in manifest.splitlines():
+        found = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+        if not found or found.group(2) in wanted:
+            raise ValueError("the line of tests/slt/FULLSUITE.SHA256 is not `<sha256>  <path>`: %r" % line)
+        wanted[found.group(2)] = found.group(1)
+    if not wanted:
+        raise ValueError("tests/slt/FULLSUITE.SHA256 is empty")
+    for path, digest in sorted(wanted.items()):
+        try:
+            with open(os.path.join(folder, path), "rb") as f:
+                got = hashlib.sha256(f.read()).hexdigest()
+        except FileNotFoundError:
+            raise ValueError("the file %s is missing in %s" % (path, folder))
+        if got != digest:
+            raise ValueError("the file %s in %s has the sha256 %s, and tests/slt/FULLSUITE.SHA256 has %s" % (path, folder, got, digest))
+    # The harness reads each `.test` file of the folder, so a file more changes the counts.
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.relpath(os.path.join(root, name), folder)
+            if name.endswith(".test") and path not in wanted:
+                raise ValueError("the file %s in %s is not in tests/slt/FULLSUITE.SHA256" % (path, folder))
 
 
 def parse_record(text):
@@ -916,6 +1018,8 @@ def yt_script(clone, path=None):
         "@BUILD@": BUILD_SCRIPT,
         "@COMPARE_IMAGE@": COMPARE_IMAGE,
         "@COMPARE@": COMPARE_SCRIPT,
+        "@SUITE_DIR@": os.path.join(STATE, SUITE_FOLDER),
+        "@FULLSUITE@": FULLSUITE_SCRIPT,
     }
     lines = [
         "\tcheck " + " ".join(shlex.quote(word) for word in (label, image, script) + parts)
@@ -1255,6 +1359,7 @@ class Run:
         self.guard = os.path.join(self.dir, "guard.sh")  # ci/guard.sh of origin/main
         self.compare_dir = os.path.join(self.dir, "compare")  # ci/compare/ of origin/main
         self.lekha_dir = os.path.join(self.dir, "lekha-bin")  # target/release/lekha of the candidate, and nothing else
+        self.suite_dir = os.path.join(STATE, SUITE_FOLDER)  # the 622 files of the whole suite, for each run
         os.makedirs(self.input)
         os.makedirs(os.path.join(self.dir, "bin"))
         os.makedirs(self.compare_dir)
@@ -1268,6 +1373,8 @@ class Run:
         self.old = self.new = self.applicable = None
         self.compare_old = None  # tests/compare/baseline.txt of origin/main: group -> (agree, wrong)
         self.comparison = None  # the line of compare_line, after the checks passed
+        self.suite_manifest = None  # the text of tests/slt/FULLSUITE.SHA256 of origin/main
+        self.fullsuite_old = None  # tests/slt/fullsuite.txt of origin/main: file -> passed
         self.commits = 0
         self.local_reviews = 0  # the local reviews that ran
         self.local_seen = {}  # the findings at the threshold in the local reviews of this run: id to the finding as last seen
@@ -1543,6 +1650,13 @@ class Run:
             self.compare_old = parse_compare_baseline(self.must_git("show", "origin/main:tests/compare/baseline.txt"))
         except ValueError as error:
             raise NeedsHuman("origin/main has no correct tests/compare/baseline.txt: %s" % error)
+        # The same for the check `full suite`: the list of its files and its rule "not lower" are those of the base.
+        self.suite_manifest = self.must_git("show", "origin/main:tests/slt/FULLSUITE.SHA256")
+        try:
+            self.fullsuite_old = parse_counts(self.must_git("show", "origin/main:tests/slt/fullsuite.txt"))
+            check_suite(self.suite_manifest, self.suite_dir)
+        except (OSError, ValueError) as error:
+            raise NeedsHuman("the check `%s` cannot run: %s" % (FULLSUITE_CHECK, error))
         # .yt/ is the scratch directory of the agent. git does not see it, so it is not committed.
         with open(os.path.join(self.clone, ".git", "info", "exclude"), "a", encoding="utf-8") as f:
             f.write("/.yt/\n")
@@ -1789,6 +1903,21 @@ class Run:
             check_compare(groups, self.compare_old)
         except ValueError as error:
             return COMPARE_CHECK, "%s. The report of compare.py:\n\n%s" % (error, out + err)
+        # The whole suite. FULLSUITE_CHECK says where its code comes from. The files are checked again before this use.
+        try:
+            check_suite(self.suite_manifest, self.suite_dir)
+        except (OSError, ValueError) as error:
+            raise NeedsHuman("the check `%s` cannot run: %s" % (FULLSUITE_CHECK, error))
+        suite = mount + ["-v", self.suite_dir + ":/suite:ro", RUST_IMAGE, "sh", "-c", FULLSUITE_SCRIPT]
+        code, out, err = self.sh(suite, timeout=CHECK_LIMIT_S)
+        self.docker_ran(FULLSUITE_CHECK, code, err)
+        if code != 0:
+            return FULLSUITE_CHECK, "The run of the whole suite exited with %d. Its output:\n\n%s" % (code, out + err)
+        try:
+            with open(os.path.join(self.clone, "tests", "slt", "fullsuite.txt"), encoding="utf-8") as f:
+                check_fullsuite(parse_fullsuite(out), parse_counts(f.read()), self.fullsuite_old)
+        except (OSError, ValueError) as error:
+            return FULLSUITE_CHECK, "%s. The output of the run of the whole suite:\n\n%s" % (error, out + err)
         self.new, self.applicable = new, applicable
         self.comparison = compare_line(groups, self.compare_old)
         self.log("checks passed, score %d -> %d of %d. %s" % (self.old, new, applicable, self.comparison))

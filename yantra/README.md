@@ -56,6 +56,7 @@ It changes nothing.
    If the remote branch is there already, it stops.
    It copies `ci/guard.sh` and the folder `ci/compare/` of `origin/main` into the run directory, and writes the command `yt` there.
    It reads `tests/compare/baseline.txt` of `origin/main` for the check `compare with SQLite`.
+   It reads `tests/slt/FULLSUITE.SHA256` and `tests/slt/fullsuite.txt` of `origin/main` for the check `full suite`, and checks the files of the whole suite in the state directory.
 4. It records the old score from `tests/slt/baseline.txt`.
 5. It starts one agent in the clone with `claude -p`.
    The prompt is `yantra/brief.md` from the clone, the paths of the run, and the ticket.
@@ -74,6 +75,8 @@ It changes nothing.
    The score is not lower than the old score.
    Then the check `compare with SQLite` runs in two containers: the Rust container builds lekha, and the Python container runs `ci/compare/compare.py` of `origin/main` on it.
    The section "The comparison with SQLite" below has the rules.
+   Then the check `full suite` runs the harness of the clone on SQLite's whole sqllogictest suite.
+   The section "The whole suite" below has the rules.
 8. If a check fails, it starts the agent again with the name of the check, and with the output of the check in a file.
    When more than one build check fails, the agent gets each name and each output in that one round.
    Then steps 6 and 7 run again.
@@ -188,6 +191,35 @@ It is not in `CHECKS`, because it needs two containers and more mounts than the 
   The numbers are the sums of the groups.
 - Each container has the time limit of 30 minutes.
 
+### The whole suite
+
+After the comparison with SQLite, the runner runs one more check, `full suite`.
+It runs `tests/slt.rs` of the clone on the 622 files of SQLite's whole sqllogictest suite.
+`yt check` does not run it. `yt fullsuite` runs it.
+
+- The files are in the folder `slt-suite/` of the state directory, outside each clone, with their paths below `test/` of the source, for example `slt-suite/index/view/10/slt_good_0.test`.
+  A person puts them there one time, from https://github.com/gregrahn/sqllogictest at commit `c93ac416f05635ff5cc490009add936d9753d01d`:
+
+  ```
+  git clone https://github.com/gregrahn/sqllogictest /tmp/sqllogictest
+  git -C /tmp/sqllogictest checkout c93ac416f05635ff5cc490009add936d9753d01d
+  mkdir -p ~/.local/state/yantra/slt-suite
+  cp -R /tmp/sqllogictest/test/evidence /tmp/sqllogictest/test/index /tmp/sqllogictest/test/random /tmp/sqllogictest/test/select*.test ~/.local/state/yantra/slt-suite/
+  ```
+
+- Before each use, the runner checks each file against `tests/slt/FULLSUITE.SHA256` of `origin/main`: when the clone is made, and again before each run of the check.
+  A missing file, a wrong sha256 or a `.test` file that the list does not have stops the run as `needs-human`.
+- The Rust container, `yantra-rust:1.96.1`, mounts the clone and `slt-suite/`, each one read-only, with no network.
+  It copies the clone to `/tmp/w` and runs `SLT_DIR=/suite SLT_BASELINE=tests/slt/fullsuite.txt cargo test --release --locked --offline --test slt -- --exact slt --nocapture`.
+  The harness prints the line `slt: <file> <passed>/<applicable>` of each file and the line `slt total: <passed>/<applicable>`.
+  A file that it cannot parse prints `slt-unparsed: <file>: <error>` and counts as 0.
+- The check passes when the container exits with 0, and each count is equal to the line of `tests/slt/fullsuite.txt` of the clone and not lower than the line of `tests/slt/fullsuite.txt` of `origin/main`.
+  A file with no count, or a count with no line, fails the check.
+  A failure gives a fix round like each other check, with the reason and the output of the run.
+- Where the code comes from: the files and the two lists of `origin/main` are outside the clone.
+  The harness and the engine are those of the clone, as for the score.
+- The container has the time limit of 30 minutes.
+
 ## The local review
 
 The pull request review comes late: by then the commit is public.
@@ -261,7 +293,7 @@ A fix round for the local review is a dispute when both are true:
 Then the runner does this:
 
 1. It commits the snapshot that the last local review saw. The local review does not run again, because the tree is the same.
-2. It runs its own checks on that commit: scope, guard, build, score and the comparison with SQLite.
+2. It runs its own checks on that commit: scope, guard, build, score, the comparison with SQLite and the whole suite.
 3. When they pass, it pushes the branch and opens the pull request, or sets the new body when the pull request exists.
 4. It waits for CI and for the Qodo review of the head commit, as in a normal run, also with the one `/agentic_review`.
 5. It stops with `needs-human` on the issue and on the pull request. It never sets `ready-for-human` after a dispute, and it never merges.
@@ -356,6 +388,7 @@ The candidate must not change the checks that check it.
   The Python tests of `site/` run the Python files of the candidate.
   The Python tests of `yantra/` run `yantra/test_runner.py` and `yantra/runner.py` of the candidate.
   The comparison with SQLite runs the lekha binary of the candidate, and `ci/compare/` of `origin/main` reads its output.
+  The check `full suite` runs `tests/slt.rs` and the engine of the candidate on the files of `slt-suite/`.
   That happens in containers with no network and with the clone mounted read-only.
   The scope check runs before it, so each of those files is the file of `origin/main` unless the Scope of the ticket names it.
 - So a ticket with `yantra/` in its Scope can change the tests of the runner, and with them the result of the check `tests of the runner`.
@@ -501,6 +534,7 @@ The path can have only letters, digits and `_ @ % + = : . / -`.
 With white space, a quote or a different special character in the real path, the runner does not start: it exits with code 2 and writes nothing to GitHub.
 
 - `tick.log`: the output of each tick from launchd.
+- `slt-suite/`: the 622 files of the whole sqllogictest suite. See "The whole suite".
 - `runs/<branch>-<UTC time>/run.log`: each command of one run, with its exit code and output, and UTC times.
 - `runs/<branch>-<UTC time>/agent-prompt-<k>.md` and `agent-report-<k>.md`: the prompt and the report of agent start `<k>`.
 - `runs/<branch>-<UTC time>/input/`: the files that the agent can read, which are the output of a failed check and the open findings of a Qodo review.
@@ -526,12 +560,14 @@ A Bash rule compares the text of the command, so a call with a relative path is 
 `yt` does not depend on the working directory or on the PATH of the agent: the path of the clone and the PATH for `docker` and `git` are fixed in the script.
 It builds each Docker command itself: the clone is mounted read-only, with `--network none --pull never`.
 The comparison with SQLite also mounts `lekha-bin/` and `compare/` of the run directory, outside the clone.
+`yt fullsuite` also mounts `slt-suite/` of the state directory, read-only.
 
 | Command | What it does |
 |---|---|
 | `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, the Python tests of `site/`, and the Python tests of `yantra/`. See "The build checks". Then the comparison with SQLite, as `yt compare 20`. |
 | `yt failures <n>` | The first `<n>` failing test records. `<n>` must be digits. |
 | `yt compare <n>` | The two containers of the comparison with SQLite, with `--show <n>`. `<n>` must be digits. See "The comparison with SQLite". |
+| `yt fullsuite` | The harness on the 622 files of the whole suite, with the counts of `tests/slt/fullsuite.txt` of the clone. See "The whole suite". |
 | `yt sqlite <file>` | Runs each line of `<file>` as one statement in the real SQLite, in one in-memory database. `<file>` must be a regular file inside the clone. |
 | `yt status` | `git status --porcelain` of the clone. |
 | `yt diff` | `git diff` of the clone. |

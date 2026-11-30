@@ -208,6 +208,11 @@ Score: 10012 of 10012 records pass in `random/select/slt_good_0.test`.
 Score: 7579 of 10012 records pass in `random/aggregates/slt_good_0.test`.
 Score: 12 of 10012 records pass in `random/groupby/slt_good_0.test`.
 Score: 0 of 1032 records pass in `index/random/1000/slt_good_4.test`.
+Score: 0 of 4261 records pass in `index/commute/10/slt_good_10.test`.
+Score: 15 of 1031 records pass in `select2.test`.
+Score: 0 of 10907 records pass in `index/delete/1/slt_good_0.test`.
+Score: 0 of 10052 records pass in `index/orderby_nosort/10/slt_good_14.test`.
+Score: 0 of 10622 records pass in `index/view/10000/slt_good_0.test`.
 
 #### Test data
 
@@ -227,6 +232,21 @@ The sha256 of the file is `e7ee14a796828b90c09aa79d8b258950b38af6936679d69a29fbd
 `tests/slt/index/random/1000/slt_good_4.test` is the file `test/index/random/1000/slt_good_4.test` from the same repository at the same commit.
 Its tables have a primary key, and columns for real numbers and for text. The engine cannot make these tables today, so no record of the file passes.
 The sha256 of the file is `33edf5431dfb42df5f8133e89a795592f3bbe6f5ca0c6c09b8fa1bce61b26c3d`.
+`tests/slt/index/commute/10/slt_good_10.test` is the file `test/index/commute/10/slt_good_10.test` from the same repository at the same commit.
+Its tables have a primary key and columns for real numbers and for text, and it makes indexes.
+The sha256 of the file is `f910651a0a3c9a914a9c48875b78d1a61116efa85db6b13a6158906cdf9a20f5`.
+`tests/slt/select2.test` is the file `test/select2.test` from the same repository at the same commit.
+It fills one table with `INSERT` statements that have a column list, and its queries have `abs`, `CASE` and subqueries.
+The sha256 of the file is `a8ecc3d206c4d4b2cd6a154c18999e558ec97168cd7e327a4369e23aaf31be64`.
+`tests/slt/index/delete/1/slt_good_0.test` is the file `test/index/delete/1/slt_good_0.test` from the same repository at the same commit.
+It makes tables and indexes, deletes rows with `DELETE`, and drops the tables again.
+The sha256 of the file is `d9589860a9111f5abca7027c1b41fdcbc268d129748e788cd612905f09bce008`.
+`tests/slt/index/orderby_nosort/10/slt_good_14.test` is the file `test/index/orderby_nosort/10/slt_good_14.test` from the same repository at the same commit.
+Each of its queries has an `ORDER BY`.
+The sha256 of the file is `cf970e676632a167f7be2cd7d346a01e9802434412feb3bee8d812078ebcf1ad`.
+`tests/slt/index/view/10000/slt_good_0.test` is the file `test/index/view/10000/slt_good_0.test` from the same repository at the same commit.
+It makes views, and its queries have `UNION` and other compound forms.
+The sha256 of the file is `f823defdacd5170797b4f866981dbad64ecf89bc7c7815e9f8fad593fde8c42f`.
 The licence of the files is in `tests/slt/COPYRIGHT.md`.
 The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 

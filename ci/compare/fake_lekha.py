@@ -20,7 +20,8 @@ def value_text(value):
     if isinstance(value, int):
         return f"int {value}"
     if isinstance(value, float):
-        return f"real {value!r}"
+        # Rust's {:?} writes 1e20 and 1e-7 where Python writes 1e+20 and 1e-07.
+        return "real " + re.sub(r"e\+?(-?)0*([0-9])", r"e\1\2", repr(value))
     if isinstance(value, bytes):
         raise ValueError("lekha has no blob")
     return f"text {value}"

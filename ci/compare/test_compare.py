@@ -91,12 +91,18 @@ class ClassTest(unittest.TestCase):
         self.assertEqual([record[4] for record in records], ["same", "crash"])
         self.assertEqual(records[1][6], ("crash", "no output within the time limit of 1 seconds"))
 
-    def test_values_out_of_the_protocol(self):
-        for text in ["int 1.5", "int", "text 4A", "text 4", "real x", "bool 1", "NULL", ""]:
-            with self.assertRaises(ValueError, msg=text):
-                compare.read_value(text)
-        self.assertEqual(compare.read_value("text "), ("text", ""))
-        self.assertEqual(compare.read_value("real 1e20"), ("real", 1e20))
+    def test_a_value_out_of_the_protocol_is_a_crash(self):
+        # The forms of #134: null, int <decimal>, real <text of Rust's {:?}>, text <hex>, with one space after the kind.
+        broken = ["text", "int", "real", "null ", " null", "NULL", "bool 1", "", "int  1", "int 1.5", "int 01", "int +1",
+                  "real x", "real 1.5x", "real  1.5", "real 1_0", "real 1.", "text 4A", "text 4", "text ab "]
+        for line in broken:
+            answers, at = compare.read_case(["ok 1", line, "end"], 0, 1, "stop")
+            self.assertEqual(answers[0][0], "crash", repr(line))
+            self.assertEqual(at, 3)
+        good = {"null": ("null", None), "text ": ("text", ""), "text c3a9": ("text", "c3a9"), "int -9223372036854775808": ("int", -9223372036854775808),
+                "real 1e20": ("real", 1e20), "real -0.0": ("real", -0.0), "real 1.5e-7": ("real", 1.5e-7), "real -inf": ("real", float("-inf"))}
+        for line, value in good.items():
+            self.assertEqual(compare.read_value(line), value, line)
 
 
 class CommandTest(unittest.TestCase):

@@ -18,6 +18,8 @@ The oracle changes only in a pull request that changes the line `ORACLE` in `ci/
 It writes all cases of a run to one `lekha run` process: one statement per line, and an empty line between two cases.
 It runs the same statements on a new in-memory `sqlite3` database for each case, with `isolation_level=None`.
 The time limit for the whole run of lekha is 120 seconds.
+Each line of the output of lekha must have the exact form of the protocol.
+A value is `null`, `int <decimal>`, `real <text>` or `text <hex>`, with one space after the kind, and a real is the text of Rust's `{:?}`.
 
 ## The command
 

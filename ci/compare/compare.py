@@ -138,16 +138,19 @@ def read_answer(lines, at):
 
 
 def read_value(text):
-    """One value of a row of lekha, as (kind, value). A text stays the hex of its UTF-8 bytes."""
+    """One value of a row of lekha, as (kind, value). A text stays the hex of its UTF-8 bytes.
+    Each form is exact: a kind, one space and the data, as #134 writes it. A real is the text of Rust's {:?}."""
     if text == "null":
         return ("null", None)
-    kind, _, data = text.partition(" ")
-    if kind == "int" and re.fullmatch(r"-?[0-9]+", data):
-        return ("int", int(data))
-    if kind == "real":
-        return ("real", float(data))
-    if kind == "text" and re.fullmatch(r"(?:[0-9a-f]{2})*", data):
-        return ("text", data)
+    match = re.fullmatch(r"int (-?(?:0|[1-9][0-9]*))", text)
+    if match:
+        return ("int", int(match[1]))
+    match = re.fullmatch(r"real (-?(?:inf|NaN|[0-9]+(?:\.[0-9]+)?(?:e-?[0-9]+)?))", text)
+    if match:
+        return ("real", float(match[1]))
+    match = re.fullmatch(r"text ((?:[0-9a-f]{2})*)", text)
+    if match:
+        return ("text", match[1])
     raise ValueError(f"not a value: {text!r}")
 
 

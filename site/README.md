@@ -117,7 +117,10 @@ When the list has such a merge, the text below the chart says that a square adde
 
 A `journey.json` from before the fields `files` and `measure_changed` has none of them.
 The page still draws the chart: each merge is a diamond or a circle, and the text below the chart does not name the square.
-A merge has the two fields or none of them. With only one of them, the file is not in the expected form.
+A file with only one of the two fields also gives the chart.
+Only `measure_changed: true` makes a merge a square.
+A merge without it is a diamond or a circle, also when it has `files`.
+A square with no `files`, or with no `files` for the merge before it, has the text "added a test file to the measure".
 
 When one of the two files does not load, or is not in this form, the section says "The history did not load."
 Each text of the two files goes into the page as text.

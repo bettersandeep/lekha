@@ -221,10 +221,9 @@ fetch("score.json")
           isObject(merge) &&
           isPr(merge.pr) &&
           typeof merge.title === "string" &&
-          isCount(merge.passed) &&
-          // The two fields of the measure: a merge has the two of them, or none.
-          ((merge.files === undefined && merge.measure_changed === undefined) ||
-            (isCount(merge.files) && typeof merge.measure_changed === "boolean")),
+          // The two fields of the measure are not checked here: a file with none of them,
+          // or with only one of them, still gives the chart. measures() reads them.
+          isCount(merge.passed),
       )
     );
   }
@@ -303,10 +302,12 @@ fetch("score.json")
   // What each merge did to the measure: "" when it did not change it, and a text when it did.
   // With a changed measure, a different pass count is not a gain or a loss of the engine.
   // The text is for a merge with `measure_changed`. It says "took out" when the merge has fewer files than the one before.
+  // Only `measure_changed: true` gives a text. A merge without it, or with a different value, is drawn as before the field.
+  // `files` counts only when it is a count for this merge and for the one before. If not, the text is "added".
   function measures(merges) {
     return merges.map((merge, i) => {
       if (merge.measure_changed !== true) return "";
-      if (i > 0 && merges[i - 1].files !== undefined && merge.files < merges[i - 1].files) {
+      if (i > 0 && isCount(merge.files) && isCount(merges[i - 1].files) && merge.files < merges[i - 1].files) {
         return "took a test file out of the measure";
       }
       return "added a test file to the measure";

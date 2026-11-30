@@ -34,5 +34,20 @@ class SquareTextTest(unittest.TestCase):
         )
 
 
+class PartialFieldsTest(unittest.TestCase):
+    def test_the_check_of_the_file_does_not_need_the_two_fields_of_the_measure(self):
+        # A journey.json with only one of `files` and `measure_changed` still gives the chart.
+        # So isJourney reads neither field: its only code lines with them are comments.
+        code = [line for line in function("isJourney").splitlines() if not line.strip().startswith("//")]
+        self.assertNotIn("merge.files", "\n".join(code))
+        self.assertNotIn("merge.measure_changed", "\n".join(code))
+        self.assertIn("isCount(merge.passed)", "\n".join(code))
+
+    def test_a_square_without_a_count_of_files_does_not_compare_the_files(self):
+        # `files` can be missing for the merge or for the one before. Then the text is "added".
+        self.assertIn("isCount(merge.files) && isCount(merges[i - 1].files)", function("measures"))
+        self.assertIn("merge.measure_changed !== true", function("measures"))
+
+
 if __name__ == "__main__":
     unittest.main()

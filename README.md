@@ -12,6 +12,7 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 | Score on aggregates and `GROUP BY`, in work | 7,591 of 20,024 records of two more SQLite test files |
 | A sample of each part of SQLite's test suite | 34,982 of 132,023 records, 26.5%. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
 | Test files that the agents never saw | **40,048 of 40,048** records, with 0 wrong values |
+| Generated SQL compared with real SQLite | **AGREE of 16,000** statements agree with SQLite 3.46.1, with WRONG wrong values and CRASH crashes. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |
 | Code | Rust, with no dependencies |
 
@@ -628,6 +629,11 @@ An `AND` with the integer literal 0 as an operand has height 1, because SQLite's
 `tests/slt/SHA256SUMS` has the checksum of each test file.
 `ci/guard.sh` runs in CI before the build and checks the test data, the dependencies, and that a pull request does not change the engine and its measure in one change.
 The measure includes `yantra/`.
+`ci/compare/` runs generated SQL on the engine and on real SQLite, and counts each difference.
+`docs/compare.md` has the details.
+`tests/compare/baseline.txt` holds its exact `agree` and `wrong` numbers for each group.
+The measure includes `ci/compare/` and `tests/compare/`.
+`tests/compare/baseline.txt` is an exception, like `tests/slt/baseline.txt`, so an engine pull request can raise it.
 
 ### The runner
 

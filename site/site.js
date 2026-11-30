@@ -177,13 +177,17 @@ fetch("score.json")
   .then((score) => {
     const count = (n) => n.toLocaleString("en-US");
     const percent = ((100 * score.passed) / score.applicable).toFixed(1);
+    // score.file has the names of the test files, with ", " between two names.
+    // One name goes into the sentence. More names would fill the first screen, so the sentence has their number.
+    const files = score.file.split(", ");
+    const what = files.length === 1 ? `SQLite's test file ${score.file}` : `${count(files.length)} of SQLite's test files`;
     const commit = document.createElement("a");
     commit.href = `https://github.com/bettersandeep/lekha/commit/${encodeURIComponent(score.generated_from_commit)}`;
     commit.textContent = score.generated_from_commit.slice(0, 7);
     document
       .getElementById("score")
       .append(
-        `Score: ${count(score.passed)} of ${count(score.applicable)} records of SQLite's test file ${score.file} pass (${percent}%). Measured at commit `,
+        `Score: ${count(score.passed)} of ${count(score.applicable)} records of ${what} pass (${percent}%). Measured at commit `,
         commit,
         ".",
       );

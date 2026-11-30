@@ -1,6 +1,6 @@
 # How complete is lekha, against SQLite's whole test suite
 
-Measured on 30 Nov 2026, on the engine at commit `bfd266d`.
+Measured on 30 Nov 2026, on the engine at commit `7cd21e1`.
 
 SQLite's sqllogictest suite has 622 test files in 14 parts, 1.1 GB in total.
 This file is the measure for 618 of them, with the harness that makes the score.
@@ -15,7 +15,7 @@ They are not in this run, because the run gives its files to the code of the age
 | `random/expr` | 118 | 118 | 1,180,342 | 1,180,342 | 100.00 |
 | `random/select` | 125 | 114 | 1,224,287 | 1,224,299 | 99.99 |
 | `random/aggregates` | 130 | 0 | 1,288,413 | 1,292,350 | 99.70 |
-| `random/groupby` | 14 | 0 | 129,552 | 133,338 | 97.16 |
+| `random/groupby` | 14 | 0 | 132,066 | 133,338 | 99.05 |
 | `select1` to `select5` | 5 | 3 | 7,534 | 10,706 | 70.37 |
 | `evidence` | 12 | 1 | 196 | 489 | 40.08 |
 | `index/between` | 13 | 13 | 124,618 | 124,618 | 100.00 |
@@ -26,27 +26,10 @@ They are not in this run, because the run gives its files to the code of the age
 | `index/orderby_nosort` | 49 | 49 | 495,167 | 495,167 | 100.00 |
 | `index/random` | 26 | 4 | 199,498 | 208,168 | 95.84 |
 | `index/view` | 16 | 1 | 26,609 | 109,229 | 24.36 |
-| **All 14 parts** | 618 | 413 | **5,797,341** | **5,899,831** | **98.26** |
+| **All 14 parts** | 618 | 413 | **5,799,855** | **5,899,831** | **98.31** |
 
 Each file parses.
 1 file has no record that applies to SQLite: `index/view/10/slt_good_0.test`.
-
-### After ticket #154
-
-Ticket #154 built aggregate functions with `GROUP BY`, each form of an `ORDER BY` term, and `LIMIT`.
-Measured on 30 Nov 2026 with `yt fullsuite`, on the work of that ticket: 5,799,855 of 5,899,831 records pass, 98.31%, and that is 2,514 more.
-The count of five files changed, each one in `random/groupby`, and no count went down:
-
-| File | Before | After |
-|---|---|---|
-| `random/groupby/slt_good_8.test` | 9,875 | 9,948 |
-| `random/groupby/slt_good_9.test` | 9,661 | 9,940 |
-| `random/groupby/slt_good_10.test` | 9,568 | 9,943 |
-| `random/groupby/slt_good_11.test` | 9,598 | 9,852 |
-| `random/groupby/slt_good_12.test` | 8,299 | 9,832 |
-
-So `random/groupby` has 132,066 of 133,338 records, 99.05%, and 413 files still pass in full.
-The table above and the table of the errors below are the measure of before that ticket. The errors were not counted again: the engine has no text `an aggregate function in a SELECT with GROUP BY is not supported` now.
 
 ## The failed records, by the error of the engine
 
@@ -61,10 +44,9 @@ One missing part can hide the next one: a table that the engine cannot make stop
 | 10,239 | `unsupported syntax at Word("UNION")` |
 | 8,092 | `unsupported syntax at LeftParen` |
 | 7,159 | `text in an expression is not supported` |
-| 2,586 | `an aggregate function in a SELECT with GROUP BY is not supported` |
 | 1,632 | `too many row combinations: this SELECT reads <n>, the statements before it read <n>, and the limit is <n>` |
 | 1,595 | a text value in a column of type `I` |
-| 1,199 | `a column that is not in the GROUP BY is not supported` |
+| 1,271 | `a column that is not in the GROUP BY is not supported` |
 | 540 | `too many row combinations: this SELECT reads more than <n>, the statements before it read <n>, and the limit is <n>` |
 | 375 | `unsupported syntax at Word("JOIN")` |
 | 249 | `unsupported syntax at Word("EXCEPT")` |

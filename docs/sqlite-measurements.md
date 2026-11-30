@@ -535,9 +535,10 @@ each rule below is from a measurement.
 - Two or more rows: `SELECT (SELECT a FROM u), (SELECT c FROM u)` gives `1, 100`, the first row.
   `SELECT (SELECT a FROM t ORDER BY 1), (SELECT DISTINCT a FROM u), (SELECT a FROM u GROUP BY
   a)` gives `NULL, 1, 1`, and `SELECT a, (SELECT c FROM u WHERE u.a = t.a) FROM t` gives
-  `(1, 100)`, `(2, NULL)` and `(NULL, NULL)`. The engine has no promise for the order of the
-  rows of a `SELECT`, so a subquery with two or more rows is the error "a subquery with more
-  than one row is not supported" here. That is the decision of ticket #119.
+  `(1, 100)`, `(2, NULL)` and `(NULL, NULL)`. Ticket #119 made each of them the error "a
+  subquery with more than one row is not supported". Since ticket #201 the engine gives the
+  value of the first row where the first row is sure, and that error for the rest: the
+  section `first` has the rule and its measurements.
 - A text: `SELECT (SELECT s FROM tx)` gives `a`. It is the error of the section `Cell` here.
 - `SELECT (SELECT 9223372036854775807 + 1)` gives a real number, and an error here.
   In an `EXISTS` it is no error: the section `Plan::run`.
@@ -604,11 +605,17 @@ The engine runs a subquery that names no column of the outer query one time for 
 on the first row that needs it, and keeps the value. It runs each other subquery for each
 row that needs it. The count of row combinations adds each run. An `EXISTS` stops at the
 first row, when the subquery has no aggregate function and no `GROUP BY`. An operand stops at
-the second one, when the subquery has no aggregate function, no `GROUP BY` and no `ORDER BY`.
-The count has the whole product of each run.
+the first row when the order of the rows is sure with no `ORDER BY`, and at the second one
+when it is not: the section `first`. With an aggregate function, a `GROUP BY` or an
+`ORDER BY`, it reads each row combination. The count has the whole product of each run.
 Each error of a subquery is an error of the statement, and no `IN` removes it:
-`SELECT 1 IN (1, (SELECT a FROM u))` gives 1 there and an error here.
+`SELECT 1 IN (1, (SELECT a FROM u GROUP BY a))` gives 1 there and an error here.
 An `EXISTS` does not compute the items of its subquery: the section `Plan::run`.
+
+The two limits of the database are limits of this engine, so no measurement of SQLite is
+behind them. Since ticket #201 the rows of a subquery do not count for the limit of result
+rows: `Compute::result_rows` in `src/select/compute.rs` has the rule, and the limit of row
+combinations is the bound of a subquery.
 
 The heights are in the section `Parser::subselect`. An operand and an `EXISTS` are one level
 above the highest expression of the subquery, and SQLite adds the heights of the two
@@ -622,7 +629,8 @@ The engine follows these rules.
 
 ## Plan::run
 
-In `src/select/tables.rs`, with `present` in that file. The rule of the parameter `presence`:
+In `src/select/tables.rs`. The rule of `Need::Presence`, the value of the parameter `need`
+for an `EXISTS`, also in `Groups::rows` in `src/select/group.rs`:
 an `EXISTS` needs no value of its subquery, so SQLite does not compute the items.
 Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the section `mod subquery` and a
 table `w(a INTEGER)` with the rows `9223372036854775807` and `1`. `L` is
@@ -652,14 +660,138 @@ table `w(a INTEGER)` with the rows `9223372036854775807` and `1`. `L` is
 - An operand and an `IN` compute the item: `SELECT (SELECT L)`, `SELECT 1 IN (SELECT L)` and
   `SELECT (SELECT L FROM t WHERE a = 1)` give "integer overflow".
 
-The engine follows these rules for a subquery with no `GROUP BY`. Two forms are an error here
-where SQLite gives a value:
-- `SELECT EXISTS(SELECT L FROM t GROUP BY a)` gives 1, and
-  `SELECT EXISTS(SELECT L FROM t GROUP BY a HAVING a > 5)` gives 0. Here a subquery with
-  `GROUP BY` computes its items for each group.
-- `SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2))` gives 1. Here a subquery
-  with no `FROM` and an aggregate function computes its items: that is where the engine
-  computes the argument of the function.
+With `GROUP BY`, with `HAVING`, and with an aggregate function and no `FROM`. Measured for
+ticket #201 on SQLite 3.46.1 with `yt sqlite`, on the same tables:
+- `SELECT EXISTS(SELECT L FROM t GROUP BY a)` gives 1,
+  `SELECT EXISTS(SELECT L FROM t GROUP BY a HAVING a > 5)` gives 0, and so does the same with
+  `HAVING 0`. `SELECT EXISTS(SELECT L FROM e GROUP BY a)` and
+  `SELECT EXISTS(SELECT L FROM t WHERE a > 5 GROUP BY a)` give 0.
+- `SELECT EXISTS(SELECT abs(a - 9223372036854775807 - 2) FROM t GROUP BY a)` gives 1, and so
+  does `SELECT EXISTS(SELECT DISTINCT abs(a - 9223372036854775807 - 2) FROM t GROUP BY a
+  ORDER BY 1)`. `SELECT EXISTS(SELECT (SELECT L) FROM t GROUP BY a)` gives 1. So an item of a
+  group is not computed.
+- `SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2))` gives 1, and so does
+  `SELECT EXISTS(SELECT 1, abs(MAX(1) - 9223372036854775807 - 2))`. So the expression around
+  an aggregate function is not computed with no `FROM` too.
+- For each row of the outer query: `SELECT a, EXISTS(SELECT L FROM u WHERE u.a = t.a GROUP BY
+  c) FROM t` gives `(1, 1)`, `(2, 0)` and `(NULL, 0)`, and `SELECT a, EXISTS(SELECT
+  abs(COUNT(*) + t.a - 9223372036854775807 - 3)) FROM t` gives 1 for each row.
+- These parts are computed, and each one gives "integer overflow":
+  `SELECT EXISTS(SELECT SUM(L))`, `SELECT EXISTS(SELECT abs(SUM(L)))`,
+  `SELECT EXISTS(SELECT COUNT(L))`, `SELECT EXISTS(SELECT MIN(L), 1)`,
+  `SELECT EXISTS(SELECT MAX((SELECT L)))`,
+  `SELECT EXISTS(SELECT a FROM t GROUP BY a HAVING L > 0)`,
+  `SELECT EXISTS(SELECT a FROM t GROUP BY a HAVING abs(a - 9223372036854775807 - 2) > 0)`,
+  the same with `HAVING a IS NULL OR abs(a - 9223372036854775807 - 2) > 0`, and
+  `SELECT EXISTS(SELECT a FROM t WHERE L > 0 GROUP BY a)`.
+  So the argument of an aggregate function, the `HAVING` and the `WHERE` are computed.
+
+The engine follows these rules. For a subquery with `GROUP BY` it computes the `HAVING` of
+each group and no item. For a subquery with no `FROM` it computes the arguments of the
+aggregate functions and no item. SQLite makes its groups in an order of its own and can stop
+at the first group that the `HAVING` keeps. No measurement above shows a `HAVING` that it
+does not compute, so the engine computes each one: an error there is an error, never a guess.
+
+One form is an error here where SQLite gives a value: a `HAVING` with no `GROUP BY`.
+`SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) HAVING 0)` gives 0, the same
+with `HAVING 1` gives 1, and the same with `FROM t HAVING 0` gives 0. Here each one is the
+error "unsupported syntax" at the `HAVING`: the module `group` reads a `HAVING` only after a
+`GROUP BY`.
+
+## first
+
+In `src/select/tables.rs`, with `insert_order` in that file. The value of a subquery as an
+operand with two rows or more: SQLite gives the value of the first row. The section
+`select_from` says that SQLite makes no promise about the order of the rows of a `SELECT`
+with no `ORDER BY`. This run had no network, so no text of a document is copied here: each
+rule below is from a measurement, and a form is "sure" only where the measurements show one
+order and the engine has the same one.
+Measured for ticket #201 on SQLite 3.46.1 with `yt sqlite`, on the tables `t` and `u` of the
+section `mod subquery`, and on these tables:
+- `v(a INTEGER, b INTEGER)` with the rows `(7, 1)`, `(3, 2)`, `(9, 3)`, `(3, 4)`, `(NULL, 5)`
+  and `(1, 6)`. `x(a INTEGER, b INTEGER)` has the same rows.
+- `p(k INTEGER PRIMARY KEY, v INTEGER)` with the rows `(5, 50)`, `(2, 20)`, `(9, 90)` and
+  `(1, 10)`, in this order of the inserts.
+- `mix(a INTEGER, x FLOAT)` with the rows `(1, 1.0)`, `(1, 2.0)` and `(2, 1.0)`.
+
+One table with no primary key and no index, and no `ORDER BY`: the first row in the order of
+the inserts.
+- `SELECT (SELECT a FROM v), (SELECT b FROM v), (SELECT a + b FROM v), (SELECT a FROM u),
+  (SELECT c FROM u)` gives `7, 1, 8, 1, 100`.
+- With `WHERE`: `SELECT (SELECT a FROM v WHERE b > 1), (SELECT a FROM v WHERE a < 5),
+  (SELECT b FROM v WHERE a = 3), (SELECT b FROM v WHERE a IS NULL OR a = 1),
+  (SELECT a FROM v WHERE b IN (6, 3))` gives `3, 3, 2, 5, 9`.
+- With `DISTINCT`: `SELECT (SELECT DISTINCT a FROM v), (SELECT DISTINCT a FROM v WHERE b > 1),
+  (SELECT ALL a FROM v WHERE b > 2), (SELECT DISTINCT a FROM u)` gives `7, 3, 9, 1`.
+- `SELECT (SELECT 1 FROM v), (SELECT NULL FROM v), (SELECT 1.5 FROM v),
+  (SELECT a FROM u WHERE a = 1)` gives `1, NULL, 1.5, 1`.
+- For each row of the outer query: `SELECT a, (SELECT c FROM u WHERE u.a = t.a),
+  (SELECT b FROM v WHERE v.a > t.a), (SELECT b FROM v WHERE v.a > t.a ORDER BY 1 DESC),
+  (SELECT v.a + t.a FROM v WHERE v.b > 1) FROM t` gives `(1, 100, 1, 4, 4)`,
+  `(2, NULL, 1, 4, 5)` and five NULLs.
+- With a subquery in the `WHERE`, on a table `s(a INTEGER)` with the rows 9, 2, 1 and 3, and
+  three rows more in `v`, `(2, 7)`, `(2, 8)` and `(1, 9)`: `SELECT (SELECT b FROM v WHERE a IN
+  (SELECT a FROM s)), (SELECT b FROM v WHERE a IN (9, 1, 2)), (SELECT b FROM v WHERE EXISTS(
+  SELECT 1 FROM s WHERE s.a = v.a))` gives `2, 3, 2`: the order of `v`, not of `s`.
+- In an expression: `SELECT 1 IN (1, (SELECT a FROM u)), 7 IN ((SELECT a FROM v), 2),
+  (SELECT a FROM v) + (SELECT b FROM v ORDER BY 1 DESC)` gives `1, 1, 13`.
+- After `DELETE FROM v WHERE b = 1 OR b = 6` and `INSERT INTO v VALUES(4, 7)`:
+  `SELECT (SELECT a FROM v), (SELECT b FROM v), (SELECT a FROM v WHERE a > 3)` gives `3, 2, 9`.
+  After `DELETE FROM v` and `INSERT INTO v VALUES(8, 8),(6, 9)`, `SELECT (SELECT a FROM v)`
+  gives 8. So the order is the order of the inserts after a `DELETE` too.
+- Only the item of the first row is computed: `SELECT (SELECT abs(a - 9223372036854775807 - 4)
+  FROM v)` gives `9223372036854775804`, and the item of the second row is an integer overflow.
+The engine reads the rows of a table in the order of their inserts, and it stops at the
+first row that the `WHERE` keeps. So it gives the same value.
+
+With `ORDER BY`: the first row of the sort, for each `FROM`.
+- `SELECT (SELECT a FROM v ORDER BY 1), (SELECT a FROM v ORDER BY 1 ASC), (SELECT a FROM v
+  ORDER BY 1 DESC), (SELECT b FROM v ORDER BY 1 DESC), (SELECT a FROM v WHERE a > 1 ORDER BY
+  1), (SELECT a FROM t ORDER BY 1), (SELECT a FROM t ORDER BY 1 DESC)` gives
+  `NULL, NULL, 9, 6, 3, NULL, 2`.
+- `SELECT (SELECT DISTINCT a FROM v ORDER BY 1), (SELECT DISTINCT a FROM v ORDER BY 1 DESC),
+  (SELECT a FROM v GROUP BY a ORDER BY 1), (SELECT a FROM v GROUP BY a ORDER BY 1 DESC)`
+  gives `NULL, 9, NULL, 9`.
+- Two tables: `SELECT (SELECT a FROM u GROUP BY a ORDER BY 1 DESC), (SELECT t.a FROM t, u
+  ORDER BY 1 DESC), (SELECT t.a + u.a FROM t, u WHERE t.a = 2 ORDER BY 1)` gives `5, 2, 3`.
+- Rows that are equal in the order: `SELECT (SELECT a FROM v WHERE a = 3 ORDER BY 1)` gives 3.
+- Each item is computed: `SELECT (SELECT abs(a - 9223372036854775807 - 4) FROM v ORDER BY 1)`
+  gives "integer overflow".
+- The integer 1 and the real number 1.0 are equal in the order, and they are not the same
+  value: `SELECT (SELECT CASE WHEN x = 1.0 AND a = 1 THEN a ELSE x END FROM mix ORDER BY 1)`
+  gives the integer 1, the row of the first insert. No document says which of two rows that
+  are equal in the order is first. So the first row is sure here only when each row that is
+  equal to it in the order is the same value with the same type, and that query is the error
+  "a subquery with more than one row is not supported". `SELECT (SELECT x FROM mix ORDER BY
+  1), (SELECT a FROM mix ORDER BY 1 DESC), (SELECT x FROM mix ORDER BY 1 DESC)` gives
+  `1.0, 2, 2.0`, and so it does here.
+
+Forms where the first row is not sure. Each one stays the error "a subquery with more than
+one row is not supported" when the subquery has two rows or more:
+- A table with an `INTEGER PRIMARY KEY`: SQLite reads it in the order of the key, and the
+  engine in the order of the inserts. `SELECT (SELECT v FROM p), (SELECT k FROM p),
+  (SELECT v FROM p WHERE k > 1)` gives `10, 1, 20`, and `SELECT v FROM p` gives 10, 20, 50, 90.
+- A table with an index: SQLite can read the index in place of the table. Before
+  `CREATE INDEX xa ON x(a)`, `SELECT (SELECT a FROM x), (SELECT b FROM x), (SELECT a FROM x
+  WHERE a > 1), (SELECT b FROM x WHERE a > 1)` gives `7, 1, 7, 1`. After it, the same gives
+  `NULL, 1, 3, 2`, and `(SELECT DISTINCT a FROM x)` gives NULL. After `DROP INDEX xa` it gives
+  `7, 1, 7, 1` again. The engine does not copy the choice of SQLite, so each index of the
+  table makes the order not sure.
+- Two tables or more in the `FROM`: `SELECT (SELECT u.c FROM u, t),
+  (SELECT u.c FROM u, t WHERE u.a = t.a)` gives `100, 100`. SQLite chooses the order of its
+  loops, and the engine does not copy that choice.
+- `GROUP BY` with no `ORDER BY`: `SELECT (SELECT a FROM v GROUP BY a), (SELECT a FROM u GROUP
+  BY a), (SELECT a FROM t GROUP BY a)` gives `NULL, 1, NULL`. SQLite gives the groups in the
+  order of the terms there, and the engine in the order of the first row of each group.
+With one row, and with `ORDER BY`, these forms give a value: `SELECT (SELECT v FROM p WHERE
+k = 9), (SELECT v FROM p ORDER BY 1 DESC), (SELECT a FROM x ORDER BY 1), (SELECT a FROM x
+ORDER BY 1 DESC)` gives `90, 90, NULL, 9` with the index `xa`.
+
+`LIMIT`: `SELECT (SELECT a FROM v LIMIT 1), (SELECT a FROM v ORDER BY 1 LIMIT 1),
+(SELECT a FROM v ORDER BY 1 DESC LIMIT 1), (SELECT a FROM v LIMIT 1 OFFSET 2),
+(SELECT a FROM v LIMIT 0), (SELECT a FROM v LIMIT 2)` gives `7, NULL, 9, 9, NULL, 7`, and
+`SELECT (SELECT a FROM t LIMIT 1)` gives 1. The engine has no `LIMIT`, so each one is the
+error "unsupported syntax" at the `LIMIT` here.
 
 ## own_aggregates
 
@@ -1776,6 +1908,18 @@ SQLite. The number of row combinations is the product of the row counts of the t
 the `FROM`, also when a `WHERE` keeps few of them: the engine reads each one. The
 statement is an error before it reads the first one when that number takes the count of
 the database above the limit. Each error of the syntax and of the names comes first.
+
+Three rules of ticket #201 for these limits. No measurement of SQLite is behind them.
+- A statement that is an error adds nothing to the count of row combinations: `run` in
+  `src/select.rs` sets the count back to the number of before the statement. Before the
+  ticket, a statement kept the count of its outer query and of the runs of its subqueries
+  that were before the error: `Limits::count` added each run before its rows were read, and
+  nothing took it back. That is from a read of the code of before the ticket, and the test
+  `statement_that_fails_adds_nothing_to_the_count_of_row_combinations` holds the new rule.
+- A `SELECT` without `FROM` reads no row combination of its own, and it adds the row
+  combinations of each run of its subqueries. That was so before the ticket too.
+- The limit of result rows counts the rows of the result of a statement, and not the rows
+  of a subquery: the section `Compute::subquery`.
 
 ## mod group
 

@@ -159,11 +159,14 @@ impl Groups {
     /// The result rows: one for each group that the `HAVING` keeps, in the order of the
     /// first row combination of each group. SQLite makes no promise about that order.
     /// `seen` is the set of a `DISTINCT`, which removes equal rows after the groups are made.
+    /// `presence` is for an `EXISTS`: a row then has no value, and the `HAVING` of each group
+    /// is computed and no item. Measurements: `docs/sqlite-measurements.md`, section `Plan::run`.
     pub(super) fn rows(
         self,
         compute: &mut Compute<'_, '_>,
         items: &[Item],
         mut seen: Option<HashSet<Vec<Key>>>,
+        presence: bool,
     ) -> Result<Vec<Vec<Cell>>, Error> {
         let mut result = Vec::new();
         for cells in self.rows {
@@ -178,7 +181,9 @@ impl Groups {
                 Some(having) => compute.needed(having)?.is_some_and(Num::truth),
                 None => true,
             };
-            if keep {
+            if keep && presence {
+                result.push(Vec::new());
+            } else if keep {
                 emit(compute, items, seen.as_mut(), &mut result)?;
             }
         }

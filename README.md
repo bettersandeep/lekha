@@ -543,13 +543,19 @@ An integer and a real number are equal by their exact numbers. When one side is 
 A list of one subquery, `x IN ((<select>))`, is `x IN (<select>)`, as in SQLite: the rows of the subquery are the list.
 
 `( <select> )` works as an operand in each expression of a `SELECT`, with `FROM` and without `FROM`.
-Its value is the first column of the row of the subquery, and NULL when the subquery has no row.
+Its value is the first column of the first row of the subquery, and NULL when the subquery has no row.
 The subquery has one result column: two or more are the error `sub-select returns 2 columns - expected 1`, as in SQLite, so a row value such as `(SELECT 1, 2)` is an error.
-A subquery as an operand whose result has two or more rows is the error `a subquery with more than one row is not supported`. SQLite gives the value of its first row.
+A subquery with two or more rows gives the value of its first row, as in SQLite, in these two forms:
+- With `ORDER BY`: the first row of the sort. When two rows are equal in the order and are not the same value, the integer 1 and the real number 1.0, the first row is not sure.
+- With no `ORDER BY` and no `GROUP BY`, on one table that has no primary key and no index: the first row in the order of the inserts that the `WHERE` keeps. `DISTINCT` changes nothing there. The subquery computes only the item of that row.
+
+Each other subquery with two or more rows is the error `a subquery with more than one row is not supported`, and SQLite gives the value of a first row: a table with an `INTEGER PRIMARY KEY` or with an index, two or more tables in the `FROM`, and `GROUP BY`, each one with no `ORDER BY`. SQLite reads those rows in an order of its own.
+`LIMIT` is an error, also in a subquery. SQLite gives a value.
 A text as the value of a subquery is the error `text in an expression is not supported`. SQLite gives the text.
 
 `EXISTS ( <select> )` gives 1 when the subquery has one row or more, and 0 when it has none. `NOT EXISTS` is the `NOT` of that.
 The subquery of an `EXISTS` can have each number of result columns, and a row with a text is a row.
+An `EXISTS` computes no item of its subquery, as in SQLite, so an error in an item is no error of the statement: `SELECT EXISTS(SELECT abs(-9223372036854775807 - 1) FROM t GROUP BY a)` gives 1 for a table with a row. It computes the `WHERE`, the arguments of the aggregate functions and the `HAVING` of each group.
 
 A name in a subquery that is an operand or an `EXISTS` is a column of the `FROM` of the subquery when one of its tables has it. If not, it is a column of the outer query, with the rules of the section "Column names".
 So a name that both have is the column of the subquery, `<table>.<column>` names the outer table, and an alias of the subquery hides an outer table with the same name: `SELECT (SELECT t.a FROM u AS t) FROM t` reads `u.a`. All three are as in SQLite.
@@ -560,7 +566,7 @@ A subquery in a subquery works when the inner one names only its own columns and
 A subquery in a subquery counts for the limit of 100 levels of nesting.
 Each error in a subquery is an error for the statement, and no `IN` around it removes it.
 The count of `Database::set_row_combination_limit` adds the row combinations of each run of a subquery: the whole product of its tables, also when an `EXISTS` stops at its first row.
-The limit of `Database::set_result_row_limit` holds for the rows of one run of a subquery too.
+The limit of `Database::set_result_row_limit` does not count the rows of a subquery: with a limit of 1,000, `SELECT 1 IN (SELECT a FROM big)` gives one row for each number of rows of `big`. The limit of row combinations is the bound of a subquery.
 
 These are errors, and SQLite gives a value for each one:
 - A subquery in the `VALUES` of an `INSERT` and in the `WHERE` of a `DELETE`, and a subquery in `FROM`.
@@ -568,7 +574,7 @@ These are errors, and SQLite gives a value for each one:
 - An aggregate function in a subquery whose argument names a column of the outer query and no column of the subquery, such as `SELECT (SELECT MAX(t.a) FROM u) FROM t`. SQLite computes it over the rows of the outer query.
 - A subquery that names a column of the outer query, next to an aggregate function of the outer query: `SELECT (SELECT COUNT(*) FROM u WHERE u.a = t.a), COUNT(*) FROM t`. With `GROUP BY`, such a subquery can name only the terms.
 
-The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod subquery`, `Parser::subselect`, `Rows`, `Parser::outer_column`, `Compute::subquery` and `own_aggregates`.
+The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections `mod subquery`, `Parser::subselect`, `Rows`, `Parser::outer_column`, `Compute::subquery`, `Plan::run`, `first` and `own_aggregates`.
 
 #### Size and speed
 
@@ -603,17 +609,19 @@ They are limits of this engine for a caller that runs the SQL of a stranger. SQL
 
 `Database::set_row_combination_limit` sets the highest number of row combinations that the `SELECT`s of the database read.
 A `SELECT` with `FROM` reads one row combination for each combination of one row of each table of its `FROM`, also when its `WHERE` keeps few of them. Three tables of 400 rows each are 64 million.
-The database counts them from the time when it is new: the count adds up over the statements of each `execute_script` call and over each `execute` call, and nothing sets it back.
+The database counts them from the time when it is new: the count adds up over the statements of each `execute_script` call and over each `execute` call, and no statement that works sets it back.
 A `SELECT` that takes the count above the limit is an error that names the limit, before it reads the first row: `too many row combinations: this SELECT reads 60000, the statements before it read 60000, and the limit is 100000`.
-That `SELECT` adds nothing to the count.
 The `SELECT` of an `INSERT ... SELECT` counts as each other `SELECT` does, for this limit and for the limit on the rows of a result.
-So does each run of a subquery: the section "Subqueries" says how many times a subquery runs.
-A `SELECT` without `FROM`, an `INSERT ... VALUES`, a `DELETE` and each `CREATE` and `DROP` read no row combination.
+Each run of a subquery counts for this limit as a `SELECT` does: the section "Subqueries" says how many times a subquery runs. A run of a subquery that takes the count above the limit is the same error, and the number after `the statements before it read` then has the row combinations that the statement counted before that run.
+A statement that is an error adds nothing to the count: the count goes back to the number of before the statement. That holds for each error, not only for this one, and also when the outer query or a subquery of the statement counted before the error. So the row combinations that such a statement read are not in the count.
+An `INSERT ... VALUES`, a `DELETE` and each `CREATE` and `DROP` read no row combination.
+A `SELECT` without `FROM` reads none of its own. It adds the row combinations of each run of its subqueries: `SELECT (SELECT COUNT(*) FROM t)` adds the rows of `t`.
 A `SELECT` with a table that has no row reads none too, so it is never this error.
 A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
 
 `Database::set_result_row_limit` sets the highest number of rows in the result of one `SELECT`.
 A `SELECT` with more rows is an error that names the limit, `the result has more than 1000 rows`, and it stops at the first row above the limit.
+The limit counts the rows of the result of the statement. It does not count the rows of a subquery.
 The limit holds for each `SELECT` of a script, not only for the last one.
 
 ### The page and the server

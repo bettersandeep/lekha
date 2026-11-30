@@ -448,15 +448,18 @@ fn subquery_as_an_operand_with_two_rows_or_a_text_is_an_error() {
     check_on(
         &mut tables(),
         &[
-            // SQLite gives the value of the first row: 1, 100, and 1 for each row of `t`.
-            ("SELECT (SELECT a FROM u)", rows),
-            ("SELECT (SELECT c FROM u)", rows),
-            ("SELECT a, (SELECT a FROM u) FROM t", rows),
-            ("SELECT (SELECT a FROM t ORDER BY 1)", rows),
-            ("SELECT (SELECT DISTINCT a FROM u)", rows),
+            // The value of the first row, as in SQLite: ticket #201, the section `first`.
+            ("SELECT (SELECT a FROM u)", "1"),
+            ("SELECT (SELECT c FROM u)", "100"),
+            ("SELECT a, (SELECT a FROM u) FROM t", "1,1 | 2,1 | NULL,1"),
+            ("SELECT (SELECT a FROM t ORDER BY 1)", "NULL"),
+            ("SELECT (SELECT DISTINCT a FROM u)", "1"),
+            // SQLite gives 1. The order of the groups is not sure here.
             ("SELECT (SELECT a FROM u GROUP BY a)", rows),
-            // One row for each row of `t` that needs the subquery, so the last one works.
-            ("SELECT a, (SELECT c FROM u WHERE u.a = t.a) FROM t", rows),
+            (
+                "SELECT a, (SELECT c FROM u WHERE u.a = t.a) FROM t",
+                "1,100 | 2,NULL | NULL,NULL",
+            ),
             (
                 "SELECT a, (SELECT c FROM u WHERE u.a = t.a) FROM t WHERE a = 2",
                 "2,NULL",
@@ -470,8 +473,8 @@ fn subquery_as_an_operand_with_two_rows_or_a_text_is_an_error() {
                 "SELECT (SELECT 9223372036854775807 + 1)",
                 "error: integer overflow",
             ),
-            // No `IN` removes the error of a subquery. SQLite gives 1.
-            ("SELECT 1 IN (1, (SELECT a FROM u))", rows),
+            // The first row of the subquery, as in SQLite.
+            ("SELECT 1 IN (1, (SELECT a FROM u))", "1"),
         ],
     );
 }
@@ -613,14 +616,391 @@ fn exists_does_not_compute_the_items_of_its_subquery() {
     ] {
         assert_eq!(run(&mut tables, &sql), overflow, "{sql}");
     }
-    // SQLite gives 1 for each one. Here the items of a subquery with `GROUP BY`, and of one
-    // with an aggregate function and no `FROM`, are computed.
+    // SQLite gives 1 for each one, and so does the engine since ticket #201: the items of a
+    // subquery with `GROUP BY`, and of one with an aggregate function and no `FROM`, are
+    // not computed.
     for sql in [
         format!("SELECT EXISTS(SELECT {lowest} FROM t GROUP BY a)"),
         "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2))".to_string(),
     ] {
-        assert_eq!(run(&mut tables, &sql), overflow, "{sql}");
+        assert_eq!(run(&mut tables, &sql), "1", "{sql}");
     }
+}
+
+// Ticket #201, the section `Plan::run` of `docs/sqlite-measurements.md`: an `EXISTS` computes
+// no item of a subquery with `GROUP BY`, `HAVING` or an aggregate function. It computes the
+// `WHERE`, the arguments of the aggregate functions and the `HAVING`.
+#[test]
+fn exists_computes_no_item_of_a_subquery_with_groups_or_an_aggregate_function() {
+    let lowest = "abs(-9223372036854775807 - 1)";
+    let mut tables = tables();
+    check_on(
+        &mut tables,
+        &[
+            (
+                &format!(
+                    "SELECT EXISTS(SELECT {lowest} FROM t GROUP BY a), \
+                     EXISTS(SELECT {lowest} FROM t GROUP BY a HAVING a > 5), \
+                     EXISTS(SELECT {lowest} FROM t GROUP BY a HAVING 0), \
+                     EXISTS(SELECT {lowest} FROM e GROUP BY a), \
+                     EXISTS(SELECT {lowest} FROM t WHERE a > 5 GROUP BY a)"
+                ),
+                "1,0,0,0,0",
+            ),
+            (
+                "SELECT EXISTS(SELECT abs(a - 9223372036854775807 - 2) FROM t GROUP BY a), \
+                 EXISTS(SELECT DISTINCT abs(a - 9223372036854775807 - 2) FROM t GROUP BY a \
+                 ORDER BY 1)",
+                "1,1",
+            ),
+            (
+                &format!(
+                    "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2)), \
+                     EXISTS(SELECT 1, abs(MAX(1) - 9223372036854775807 - 2)), \
+                     EXISTS(SELECT (SELECT {lowest}) FROM t GROUP BY a)"
+                ),
+                "1,1,1",
+            ),
+            // For each row of the outer query.
+            (
+                &format!(
+                    "SELECT a, EXISTS(SELECT {lowest} FROM u WHERE u.a = t.a GROUP BY c) FROM t"
+                ),
+                "1,1 | 2,0 | NULL,0",
+            ),
+            (
+                "SELECT a, EXISTS(SELECT abs(COUNT(*) + t.a - 9223372036854775807 - 3)) FROM t",
+                "1,1 | 2,1 | NULL,1",
+            ),
+        ],
+    );
+    // SQLite gives "integer overflow" for each one: the argument of an aggregate function,
+    // the `HAVING` and the `WHERE` are computed.
+    for sql in [
+        format!("SELECT EXISTS(SELECT SUM({lowest}))"),
+        format!("SELECT EXISTS(SELECT abs(SUM({lowest})))"),
+        format!("SELECT EXISTS(SELECT COUNT({lowest}))"),
+        format!("SELECT EXISTS(SELECT MIN({lowest}), 1)"),
+        format!("SELECT EXISTS(SELECT MAX((SELECT {lowest})))"),
+        format!("SELECT EXISTS(SELECT a FROM t GROUP BY a HAVING {lowest} > 0)"),
+        "SELECT EXISTS(SELECT a FROM t GROUP BY a HAVING abs(a - 9223372036854775807 - 2) > 0)"
+            .to_string(),
+        "SELECT EXISTS(SELECT a FROM t GROUP BY a HAVING a IS NULL OR \
+         abs(a - 9223372036854775807 - 2) > 0)"
+            .to_string(),
+        format!("SELECT EXISTS(SELECT a FROM t WHERE {lowest} > 0 GROUP BY a)"),
+    ] {
+        assert_eq!(run(&mut tables, &sql), "error: integer overflow", "{sql}");
+    }
+    // SQLite gives 0, 1 and 0: a `HAVING` with no `GROUP BY`. That is not built.
+    for sql in [
+        "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) HAVING 0)",
+        "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) HAVING 1)",
+        "SELECT EXISTS(SELECT abs(COUNT(*) - 9223372036854775807 - 2) FROM t HAVING 0)",
+    ] {
+        assert_eq!(
+            run(&mut tables, sql),
+            "error: unsupported syntax at Word(\"HAVING\")",
+            "{sql}"
+        );
+    }
+}
+
+// Ticket #201, the section `first` of `docs/sqlite-measurements.md`: a subquery as an operand
+// with two rows or more gives the value of its first row, when the first row is sure.
+#[test]
+fn subquery_as_an_operand_gives_the_value_of_its_first_row() {
+    let mut tables = tables();
+    check_on(
+        &mut tables,
+        &[
+            ("CREATE TABLE v(a INTEGER, b INTEGER)", ""),
+            (
+                "INSERT INTO v VALUES(7, 1),(3, 2),(9, 3),(3, 4),(NULL, 5),(1, 6)",
+                "",
+            ),
+            // One table with no primary key and no index: the order of the inserts.
+            (
+                "SELECT (SELECT a FROM v), (SELECT b FROM v), (SELECT a + b FROM v), \
+                 (SELECT a FROM u), (SELECT c FROM u)",
+                "7,1,8,1,100",
+            ),
+            (
+                "SELECT (SELECT a FROM v WHERE b > 1), (SELECT a FROM v WHERE a < 5), \
+                 (SELECT b FROM v WHERE a = 3), (SELECT b FROM v WHERE a IS NULL OR a = 1), \
+                 (SELECT a FROM v WHERE b IN (6, 3))",
+                "3,3,2,5,9",
+            ),
+            (
+                "SELECT (SELECT DISTINCT a FROM v), (SELECT DISTINCT a FROM v WHERE b > 1), \
+                 (SELECT ALL a FROM v WHERE b > 2), (SELECT DISTINCT a FROM u)",
+                "7,3,9,1",
+            ),
+            (
+                "SELECT (SELECT 1 FROM v), (SELECT NULL FROM v), (SELECT 1.5 FROM v), \
+                 (SELECT a FROM u WHERE a = 1)",
+                "1,NULL,1.5,1",
+            ),
+            // With `ORDER BY`: the first row of the sort.
+            (
+                "SELECT (SELECT a FROM v ORDER BY 1), (SELECT a FROM v ORDER BY 1 ASC), \
+                 (SELECT a FROM v ORDER BY 1 DESC), (SELECT b FROM v ORDER BY 1 DESC), \
+                 (SELECT a FROM v WHERE a > 1 ORDER BY 1), (SELECT a FROM t ORDER BY 1), \
+                 (SELECT a FROM t ORDER BY 1 DESC)",
+                "NULL,NULL,9,6,3,NULL,2",
+            ),
+            (
+                "SELECT (SELECT DISTINCT a FROM v ORDER BY 1), \
+                 (SELECT DISTINCT a FROM v ORDER BY 1 DESC), \
+                 (SELECT a FROM v GROUP BY a ORDER BY 1), \
+                 (SELECT a FROM v GROUP BY a ORDER BY 1 DESC), \
+                 (SELECT a FROM u GROUP BY a ORDER BY 1 DESC)",
+                "NULL,9,NULL,9,5",
+            ),
+            // Two tables with `ORDER BY`, and rows that are equal in the order.
+            (
+                "SELECT (SELECT t.a FROM t, u ORDER BY 1 DESC), \
+                 (SELECT t.a + u.a FROM t, u WHERE t.a = 2 ORDER BY 1), \
+                 (SELECT a FROM v WHERE a = 3 ORDER BY 1)",
+                "2,3,3",
+            ),
+            // For each row of the outer query, and in each place of an expression.
+            (
+                "SELECT a, (SELECT c FROM u WHERE u.a = t.a), (SELECT b FROM v WHERE v.a > t.a), \
+                 (SELECT b FROM v WHERE v.a > t.a ORDER BY 1 DESC), \
+                 (SELECT v.a + t.a FROM v WHERE v.b > 1) FROM t",
+                "1,100,1,4,4 | 2,NULL,1,4,5 | NULL,NULL,NULL,NULL,NULL",
+            ),
+            (
+                "SELECT 7 IN ((SELECT a FROM v), 2), \
+                 (SELECT a FROM v) + (SELECT b FROM v ORDER BY 1 DESC)",
+                "1,13",
+            ),
+            // The item of the first row only, and each item with `ORDER BY`, as in SQLite:
+            // the item of the second row, with `a = 3`, is an integer overflow.
+            (
+                "SELECT (SELECT abs(a - 9223372036854775807 - 4) FROM v)",
+                "9223372036854775804",
+            ),
+            (
+                "SELECT (SELECT abs(a - 9223372036854775807 - 4) FROM v ORDER BY 1)",
+                "error: integer overflow",
+            ),
+            // The rows are in the order of the inserts after a `DELETE` too.
+            ("DELETE FROM v WHERE b = 1 OR b = 6", ""),
+            ("INSERT INTO v VALUES(4, 7)", ""),
+            (
+                "SELECT (SELECT a FROM v), (SELECT b FROM v), (SELECT a FROM v WHERE a > 3)",
+                "3,2,9",
+            ),
+        ],
+    );
+}
+
+// The forms where the first row is not sure stay the error of ticket #119. SQLite gives a
+// value for each one: the section `first` of `docs/sqlite-measurements.md` has them.
+#[test]
+fn subquery_as_an_operand_with_a_first_row_that_is_not_sure_is_an_error() {
+    let rows = "error: a subquery with more than one row is not supported";
+    let mut tables = tables();
+    check_on(
+        &mut tables,
+        &[
+            ("CREATE TABLE p(k INTEGER PRIMARY KEY, v INTEGER)", ""),
+            ("INSERT INTO p VALUES(5, 50),(2, 20),(9, 90),(1, 10)", ""),
+            ("CREATE TABLE x(a INTEGER, b INTEGER)", ""),
+            (
+                "INSERT INTO x VALUES(7, 1),(3, 2),(9, 3),(3, 4),(NULL, 5),(1, 6)",
+                "",
+            ),
+            ("SELECT (SELECT a FROM x), (SELECT b FROM x)", "7,1"),
+            ("CREATE INDEX xa ON x(a)", ""),
+            ("CREATE TABLE mix(a INTEGER, x FLOAT)", ""),
+            ("INSERT INTO mix VALUES(1, 1.0),(1, 2.0),(2, 1.0)", ""),
+            // A table with a primary key: SQLite gives 10, 1 and 20, in the order of the key.
+            ("SELECT (SELECT v FROM p)", rows),
+            ("SELECT (SELECT k FROM p)", rows),
+            ("SELECT (SELECT v FROM p WHERE k > 1)", rows),
+            // A table with an index: SQLite gives NULL, 1, 3 and NULL, and it reads the index
+            // for some of them.
+            ("SELECT (SELECT a FROM x)", rows),
+            ("SELECT (SELECT b FROM x)", rows),
+            ("SELECT (SELECT a FROM x WHERE a > 1)", rows),
+            ("SELECT (SELECT DISTINCT a FROM x)", rows),
+            // Two tables: SQLite gives 100 for both.
+            ("SELECT (SELECT u.c FROM u, t)", rows),
+            ("SELECT (SELECT u.c FROM u, t WHERE u.a = t.a)", rows),
+            // `GROUP BY` with no `ORDER BY`: SQLite gives 1 and NULL.
+            ("SELECT (SELECT a FROM u GROUP BY a)", rows),
+            ("SELECT (SELECT a FROM t GROUP BY a)", rows),
+            // The integer 1 and the real number 1.0 are equal in the order: SQLite gives
+            // the integer 1.
+            (
+                "SELECT (SELECT CASE WHEN x = 1.0 AND a = 1 THEN a ELSE x END FROM mix \
+                 ORDER BY 1)",
+                rows,
+            ),
+            // One row, and `ORDER BY`, give a value for each of these tables.
+            (
+                "SELECT (SELECT v FROM p WHERE k = 9), (SELECT v FROM p ORDER BY 1 DESC), \
+                 (SELECT a FROM x ORDER BY 1), (SELECT a FROM x ORDER BY 1 DESC), \
+                 (SELECT x FROM mix ORDER BY 1), (SELECT x FROM mix ORDER BY 1 DESC), \
+                 (SELECT a FROM mix ORDER BY 1 DESC)",
+                "90,90,NULL,9,1.0,2.0,2",
+            ),
+            // `LIMIT` is not built. SQLite gives 1.
+            (
+                "SELECT (SELECT a FROM t LIMIT 1)",
+                "error: unsupported syntax at Word(\"LIMIT\")",
+            ),
+            // With no index, the table is in the order of its inserts again.
+            ("DROP INDEX xa", ""),
+            (
+                "SELECT (SELECT a FROM x), (SELECT b FROM x), (SELECT a FROM x WHERE a > 1)",
+                "7,1,7",
+            ),
+        ],
+    );
+}
+
+/// A database with a table `t` of 100 rows, with the values 0 to 99 in the column `a`.
+fn hundred_rows() -> Database {
+    let values: Vec<String> = (0..100).map(|value| format!("({value})")).collect();
+    let mut db = Database::new();
+    db.execute("CREATE TABLE t(a INTEGER)").unwrap();
+    db.execute(&format!("INSERT INTO t VALUES{}", values.join(",")))
+        .unwrap();
+    db
+}
+
+// Ticket #201: the limit of result rows counts the rows of the result of the statement, and
+// not the rows of a subquery.
+#[test]
+fn result_row_limit_does_not_count_the_rows_of_a_subquery() {
+    let mut db = hundred_rows();
+    db.set_result_row_limit(10);
+    for sql in [
+        "SELECT 1 IN (SELECT a FROM t)",
+        "SELECT 1 NOT IN (SELECT a FROM t)",
+        "SELECT 1 IN ((SELECT a FROM t))",
+        "SELECT (SELECT a FROM t ORDER BY 1 DESC)",
+        "SELECT 5 IN (SELECT a FROM t GROUP BY a)",
+        "SELECT (SELECT a FROM t GROUP BY a ORDER BY 1)",
+        "SELECT EXISTS(SELECT a FROM t GROUP BY a)",
+        "SELECT a FROM t WHERE a IN (SELECT a FROM t) AND a < 10",
+    ] {
+        let rows = db.execute(sql).map(|rows| rows.len());
+        let want = if sql.ends_with("a < 10") { 10 } else { 1 };
+        assert_eq!(rows.map_err(|error| error.to_string()), Ok(want), "{sql}");
+    }
+    assert_eq!(
+        db.execute("SELECT 1 IN (SELECT a FROM t)").unwrap(),
+        [[crate::Value::Integer(1)]]
+    );
+    // The rows of the result of the statement still count.
+    for sql in [
+        "SELECT a FROM t WHERE a IN (SELECT a FROM t)",
+        "SELECT a FROM t WHERE EXISTS(SELECT a FROM t)",
+        "SELECT a FROM t",
+    ] {
+        assert_eq!(
+            db.execute(sql).unwrap_err().to_string(),
+            "the result has more than 10 rows",
+            "{sql}"
+        );
+    }
+}
+
+/// The error of the limit of row combinations for a run that reads 10.
+fn too_many(before: u64, limit: u64) -> String {
+    format!(
+        "too many row combinations: this SELECT reads 10, the statements before it read \
+         {before}, and the limit is {limit}"
+    )
+}
+
+// Ticket #201: a statement that is an error adds nothing to the count of row combinations,
+// also when its subquery counted before the error.
+#[test]
+fn statement_that_fails_adds_nothing_to_the_count_of_row_combinations() {
+    let fits = "SELECT a FROM d";
+    for (fails, error) in [
+        // The outer query and one run of the subquery fit, and the second run does not.
+        (
+            "SELECT (SELECT COUNT(*) FROM d AS x WHERE x.a < d.a) FROM d",
+            too_many(20, 25),
+        ),
+        // Two subqueries of a `SELECT` without `FROM` fit, and the third one does not.
+        (
+            "SELECT (SELECT COUNT(*) FROM d), (SELECT MAX(a) FROM d), (SELECT MIN(a) FROM d)",
+            too_many(20, 25),
+        ),
+        // An error that is not the limit, after the subquery and the outer query counted.
+        (
+            "SELECT a + (SELECT MAX(a) FROM d) + 9223372036854775790 FROM d",
+            "integer overflow".to_string(),
+        ),
+        (
+            "INSERT INTO d SELECT a + (SELECT 9223372036854775807 FROM d WHERE a = 9) FROM d",
+            "integer overflow".to_string(),
+        ),
+    ] {
+        let mut db = ten_rows();
+        db.set_row_combination_limit(25);
+        assert_eq!(db.execute(fails).unwrap_err().to_string(), error, "{fails}");
+        // The count is 0: two statements of 10 fit, and the third one does not.
+        assert_eq!(db.execute(fits).unwrap().len(), 10, "{fails}");
+        assert_eq!(db.execute(fits).unwrap().len(), 10, "{fails}");
+        assert_eq!(
+            db.execute(fits).unwrap_err().to_string(),
+            too_many(20, 25),
+            "{fails}"
+        );
+    }
+    // In a script, the statements before the error keep their count.
+    let mut db = ten_rows();
+    db.set_row_combination_limit(25);
+    assert_eq!(
+        db.execute_script(&format!(
+            "{fits}; SELECT (SELECT MAX(a) FROM d) FROM d; {fits}"
+        ))
+        .unwrap_err()
+        .to_string(),
+        format!("statement 2: {}", too_many(20, 25))
+    );
+    assert_eq!(db.execute(fits).unwrap().len(), 10);
+    assert_eq!(db.execute(fits).unwrap_err().to_string(), too_many(20, 25));
+}
+
+// Ticket #201: a `SELECT` without `FROM` reads no row combination of its own, and it adds
+// the row combinations of each run of its subqueries.
+#[test]
+fn select_without_from_adds_the_row_combinations_of_its_subqueries() {
+    let mut db = ten_rows();
+    db.set_row_combination_limit(35);
+    assert_eq!(db.execute("SELECT 1, 2").unwrap().len(), 1);
+    assert_eq!(
+        db.execute("SELECT (SELECT COUNT(*) FROM d)").unwrap().len(),
+        1
+    );
+    assert_eq!(
+        db.execute("SELECT 1 IN (SELECT a FROM d), EXISTS(SELECT a FROM d)")
+            .unwrap()
+            .len(),
+        1
+    );
+    // The count is 30: one run of each of the three subqueries.
+    assert_eq!(
+        db.execute("SELECT (SELECT MAX(a) FROM d)")
+            .unwrap_err()
+            .to_string(),
+        too_many(30, 35)
+    );
+    assert_eq!(
+        db.execute("SELECT a FROM d").unwrap_err().to_string(),
+        too_many(30, 35)
+    );
+    assert_eq!(db.execute("SELECT 1, 2").unwrap().len(), 1);
 }
 
 #[test]

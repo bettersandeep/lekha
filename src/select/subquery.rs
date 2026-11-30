@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use super::aggregate::find;
 use super::compute::{Compute, truth_value};
 use super::rules::too_high;
-use super::tables::{Item, Key, Plan, key, resolve};
+use super::tables::{Item, Key, Need, Plan, key, resolve};
 use super::tree::{After, Expr, Id, Start};
 use super::value::{Cell, Num, text_in_expression};
 use super::{Error, MAX_DEPTH, MAX_EXPR_HEIGHT, Parser, too_deep};
@@ -211,7 +211,8 @@ impl<'a> Parser<'a> {
     }
 
     /// `( <select> )` as an operand. The parser is at `SELECT`, after the `(`.
-    /// Its value is the first column of the row of the subquery: `Compute::subquery` has it.
+    /// Its value is the first column of the first row of the subquery: `Compute::subquery`
+    /// has it.
     pub(super) fn operand_select(&mut self) -> Id {
         self.subquery(Form::Operand)
     }
@@ -358,7 +359,7 @@ impl<'t, 'a> Compute<'t, 'a> {
         if let Some(rows) = subquery.rows.get() {
             return Ok(rows);
         }
-        let rows = Rows::of(self.run(subquery, usize::MAX, false)?)?;
+        let rows = Rows::of(self.run(subquery, Need::Each)?)?;
         Ok(subquery.rows.get_or_init(|| rows))
     }
 
@@ -371,26 +372,21 @@ impl<'t, 'a> Compute<'t, 'a> {
         }
     }
 
-    /// Runs a subquery for the row of this query, and gives `enough` rows at most when the
-    /// subquery can stop early. Each run counts its row combinations for the limit of the
-    /// database. `presence` is for an `EXISTS`: `Plan::run` has its rule.
-    fn run(
-        &mut self,
-        subquery: &Subquery<'_>,
-        enough: usize,
-        presence: bool,
-    ) -> Result<Vec<Vec<Cell>>, Error> {
+    /// Runs a subquery for the row of this query. Each run counts its row combinations for
+    /// the limit of the database, and its rows do not count for the limit of result rows.
+    /// `need` says which rows the caller needs: `Plan::run` has the rules.
+    fn run(&mut self, subquery: &Subquery<'_>, need: Need) -> Result<Vec<Vec<Cell>>, Error> {
         let Some(limits) = self.limits.as_deref_mut() else {
             let error = "a subquery is not supported in this statement";
             return Err(Error(error.to_string()));
         };
-        subquery.plan.run(limits, &self.row, enough, presence)
+        subquery.plan.run(limits, &self.row, need)
     }
 
-    /// The value of the subquery `index` as an operand: the first column of its row, and NULL
-    /// when it has no row. `EXISTS` gives 1 when the subquery has one row or more, and 0 when
-    /// it has none, and computes no item of the subquery: `Plan::run` has that rule.
-    /// Two or more rows of an operand are an error here: SQLite gives the first.
+    /// The value of the subquery `index` as an operand: the first column of its first row, and
+    /// NULL when it has no row. `first` in the module `tables` has the rule of the first row.
+    /// `EXISTS` gives 1 when the subquery has one row or more, and 0 when it has none, and
+    /// computes no item of the subquery: `Plan::run` has that rule.
     /// A subquery that names no column of this query runs one time for a statement.
     /// Each error of the subquery stays: no `IN` around it removes it.
     /// Measurements: `docs/sqlite-measurements.md`, section `Compute::subquery`.
@@ -405,14 +401,10 @@ impl<'t, 'a> Compute<'t, 'a> {
             return Ok(*value);
         }
         let value = if exists {
-            let rows = self.run(subquery, 1, true)?;
+            let rows = self.run(subquery, Need::Presence)?;
             Some(Num::Int(i64::from(!rows.is_empty())))
         } else {
-            let rows = self.run(subquery, 2, false)?;
-            if rows.len() > 1 {
-                let error = "a subquery with more than one row is not supported";
-                return Err(Error(error.to_string()));
-            }
+            let rows = self.run(subquery, Need::First)?;
             match rows.first().and_then(|row| row.first()) {
                 None | Some(Cell::Null) => None,
                 Some(Cell::Int(integer)) => Some(Num::Int(*integer)),

@@ -6,6 +6,7 @@ has no git, so the test is skipped there. CI has git and runs it.
 Run: python3 -m unittest discover -s yantra -p 'test_*.py'
 """
 import contextlib
+import hashlib
 import io
 import itertools
 import json
@@ -673,6 +674,19 @@ compare info: 0 panics or broken answers of lekha come after a difference, so th
 compare: the numbers are equal to the baseline
 """
 COMPARE_BASE = {"expr": (284, 0), "select": (448, 1)}
+# The script of the check `full suite`, written out.
+FULLSUITE_SCRIPT = (
+    "cp -r /src /tmp/w && cd /tmp/w && SLT_DIR=/suite SLT_BASELINE=tests/slt/fullsuite.txt "
+    "cargo test --release --locked --offline --test slt -- --exact slt --nocapture"
+)
+# The form of the output of the harness with SLT_DIR, from tests/slt.rs. The numbers are HAND-MADE.
+SUITE_OUT = """running 1 test
+slt: a.test 3/4
+slt-unparsed: dir/b.test: line 2: record without SQL
+slt total: 3/4
+test slt ... ok
+"""
+SUITE_FILES = {"a.test": b"query I\nSELECT 1\n", "dir/b.test": b"statement ok\n"}
 FAKE_DOCKER = """#!/bin/sh
 echo "docker $*" >> "$YT_TEST_LOG"
 if [ "$1" = image ]; then exit "${YT_TEST_NO_IMAGE:-0}"; fi
@@ -758,6 +772,14 @@ class YtTest(unittest.TestCase):
         code, err, calls = self.yt("check", YT_TEST_FAIL="/compare/compare.py", YT_TEST_CODE="125")
         self.assertEqual((code, len(calls)), (125, 4))
         self.assertIn("Docker could not start the check `%s`" % name, err)
+
+    def test_fullsuite_runs_the_harness_on_the_files_of_the_state_directory(self):
+        box = "docker run --rm --network none --pull never -v %s:/src:ro " % self.clone
+        suite = os.path.join(runner.STATE, "slt-suite")
+        call = box + "-v %s:/suite:ro yantra-rust:1.96.1 sh -c %s" % (suite, FULLSUITE_SCRIPT)
+        self.assertEqual(self.yt("fullsuite"), (0, "", [call]))
+        self.assertEqual(runner.FULLSUITE_SCRIPT, FULLSUITE_SCRIPT)
+        self.assertIn("yt fullsuite", runner.YT_TEMPLATE.split("usage:")[1].split("\n")[0])
 
     def test_the_wrapper_does_not_depend_on_the_agent(self):
         """Not on its working directory, and not on its PATH."""
@@ -869,6 +891,7 @@ class YtTest(unittest.TestCase):
             ["compare", "3; id"],
             ["compare", "-1"],
             ["compare", "3", "4"],
+            ["fullsuite", "x"],
             ["sqlite"],
             ["sqlite", "/etc/passwd"],
             ["sqlite", "../outside.sql"],
@@ -2104,10 +2127,10 @@ class ChecksTest(unittest.TestCase):
         "yantra check: start: build of the crate site/wasm/\nok\n"
     )
 
-    def checks(self, fail=None, code=101, rust_out=RUST_OUT, compare_out=COMPARE_OUT):
+    def checks(self, fail=None, code=101, rust_out=RUST_OUT, compare_out=COMPARE_OUT, suite_out=SUITE_OUT, counts="a.test 3\ndir/b.test 0\n"):
         """fail: a part of the docker command line that fails, or a dict of such parts and their exit codes.
 
-        Return (the result of Run.checks, the docker calls, run).
+        counts: tests/slt/fullsuite.txt of the clone. Return (the result of Run.checks, the docker calls, run).
         """
         fails = fail if isinstance(fail, dict) else {fail: code} if fail else {}
         state = tempfile.TemporaryDirectory()
@@ -2118,8 +2141,12 @@ class ChecksTest(unittest.TestCase):
         os.makedirs(os.path.join(run.clone, "tests", "slt"))
         with open(os.path.join(run.clone, "tests", "slt", "baseline.txt"), "w", encoding="utf-8") as f:
             f.write("a.test 5\n")
+        with open(os.path.join(run.clone, "tests", "slt", "fullsuite.txt"), "w", encoding="utf-8") as f:
+            f.write(counts)
         run.old = 5
         run.compare_old = COMPARE_BASE
+        run.suite_manifest = suite(run.suite_dir)
+        run.fullsuite_old = {"a.test": 3, "dir/b.test": 0}
         calls = []
 
         def sh(cmd, cwd=None, timeout=300, env=None):
@@ -2130,6 +2157,8 @@ class ChecksTest(unittest.TestCase):
                     return exit_code, "the output\n", "the error\n"
             if "/compare/compare.py" in line:
                 return 0, compare_out, ""
+            if "SLT_DIR=/suite" in line:
+                return 0, suite_out, ""
             return 0, rust_out if runner.RUST_IMAGE in line else "ok\n", ""
 
         run.sh = sh
@@ -2381,7 +2410,7 @@ class ChecksTest(unittest.TestCase):
         box = ["docker", "run", "--rm", "--network", "none", "--pull", "never", "-v", run.clone + ":/src:ro"]
         build = box + ["-v", run.lekha_dir + ":/out", "yantra-rust:1.96.1", "sh", "-c", BUILD_SCRIPT]
         folders = ["-v", run.lekha_dir + ":/lekha:ro", "-v", run.compare_dir + ":/compare:ro", "-e", "SHOW=20"]
-        self.assertEqual([cmd for cmd, _ in calls[3:]], [build, box + folders + [COMPARE_IMAGE, "sh", "-c", COMPARE_SCRIPT]])
+        self.assertEqual([cmd for cmd, _ in calls[3:5]], [build, box + folders + [COMPARE_IMAGE, "sh", "-c", COMPARE_SCRIPT]])
         self.assertEqual({timeout for _, timeout in calls}, {runner.CHECK_LIMIT_S})
         self.assertNotIn("/src/ci/compare", " ".join(" ".join(cmd) for cmd, _ in calls))
         self.assertEqual(run.comparison, "Comparison with SQLite: agree 732 (main 732), wrong 1 (main 1), crash 0")
@@ -2427,6 +2456,126 @@ class ChecksTest(unittest.TestCase):
         # The next round fails at the scope, before the comparison.
         run.git = lambda *args: (0, "LICENSE\n", "")
         self.assertEqual((run.checks(["src/"])[0], run.comparison), ("scope", None))
+
+
+    def test_the_full_suite_runs_after_the_comparison_on_the_files_of_the_state_directory(self):
+        failed, calls, run = self.checks()
+        self.assertEqual((failed, run.new), (None, 5))
+        self.assertEqual(run.suite_dir, os.path.join(runner.STATE, "slt-suite"))
+        self.assertFalse(run.suite_dir.startswith(run.dir + os.sep))  # outside each run, and so outside each clone
+        box = ["docker", "run", "--rm", "--network", "none", "--pull", "never", "-v", run.clone + ":/src:ro"]
+        wanted = box + ["-v", run.suite_dir + ":/suite:ro", "yantra-rust:1.96.1", "sh", "-c", FULLSUITE_SCRIPT]
+        self.assertEqual((len(calls), calls[5]), (6, (wanted, runner.CHECK_LIMIT_S)))
+        self.assertEqual(runner.CHECK_LIMIT_S, 30 * 60)
+
+    def test_a_count_that_is_not_equal_to_the_clone_or_lower_than_main_gives_a_fix_round(self):
+        name = runner.FULLSUITE_CHECK
+        self.assertEqual(name, "full suite")
+        cases = (
+            # The count is higher than main, and the clone did not write it.
+            (SUITE_OUT.replace("a.test 3/4", "a.test 4/4"), "a.test 3\ndir/b.test 0\n", "a.test: 4 records pass, and tests/slt/fullsuite.txt says 3"),
+            # The clone wrote the lower count: equal to the clone, lower than main.
+            (SUITE_OUT.replace("a.test 3/4", "a.test 2/4"), "a.test 2\ndir/b.test 0\n", "a.test: the count went down from 3 on origin/main to 2"),
+            (SUITE_OUT.replace("slt: a.test 3/4\n", ""), "a.test 3\ndir/b.test 0\n", "the run has no count for a.test"),
+            (SUITE_OUT, "a.test 3\n", "tests/slt/fullsuite.txt has no line for dir/b.test"),
+            (SUITE_OUT.replace("a.test 3/4", "a.test 5/4"), "a.test 3\ndir/b.test 0\n", "the line is not a correct"),
+        )
+        for out, counts, reason in cases:
+            failed, calls, run = self.checks(suite_out=out, counts=counts)
+            self.assertEqual((failed[0], run.new), (name, None), reason)
+            self.assertTrue(failed[1].startswith(reason), failed[1])
+        # The harness fails, for example because a count is not equal to tests/slt/fullsuite.txt.
+        failed, calls, run = self.checks(fail="SLT_DIR=/suite", code=101)
+        self.assertEqual((failed, run.new), ((name, "The run of the whole suite exited with 101. Its output:\n\nthe output\nthe error\n"), None))
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            self.checks(fail="SLT_DIR=/suite", code=125)
+        self.assertIn("Docker could not start the check `full suite`", str(stop.exception))
+
+    def test_a_missing_file_or_a_wrong_sha256_in_the_state_directory_needs_a_human(self):
+        """The runner checks the files again before each use, also after make_clone checked them."""
+        failed, calls, run = self.checks()
+        self.assertIsNone(failed)
+        with open(os.path.join(run.suite_dir, "a.test"), "ab") as f:
+            f.write(b"\n")
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            run.checks(["src/"])
+        self.assertIn("the check `full suite` cannot run: the file a.test in ", str(stop.exception))
+        os.remove(os.path.join(run.suite_dir, "a.test"))
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            run.checks(["src/"])
+        self.assertIn("the check `full suite` cannot run: the file a.test is missing in ", str(stop.exception))
+
+
+def suite(folder):
+    """Write SUITE_FILES to folder. Return the text of their FULLSUITE.SHA256."""
+    lines = []
+    for path, data in sorted(SUITE_FILES.items()):
+        os.makedirs(os.path.dirname(os.path.join(folder, path)), exist_ok=True)
+        with open(os.path.join(folder, path), "wb") as f:
+            f.write(data)
+        lines.append("%s  %s\n" % (hashlib.sha256(data).hexdigest(), path))
+    return "".join(lines)
+
+
+class FullSuiteTest(unittest.TestCase):
+    """The counts of the whole suite, the rule of the runner, and the files in the state directory."""
+
+    def test_the_counts(self):
+        self.assertEqual(runner.parse_fullsuite(SUITE_OUT), {"a.test": 3, "dir/b.test": 0})  # unparsed is 0
+        self.assertEqual(runner.parse_counts("a.test 3\ndir/b.test 0\n"), {"a.test": 3, "dir/b.test": 0})
+        with open(os.path.join(HERE, "..", "tests", "slt", "fullsuite.txt"), encoding="utf-8") as f:
+            self.assertEqual(len(runner.parse_counts(f.read())), 618)  # the real file of the repo
+        for text in ("", "slt total: 3/4\n", "slt: a.test 5/4\n", "slt: a.test 1/2\nslt: a.test 1/2\n", "slt: a.test x/2\n", "slt-unparsed: a.test\n"):
+            with self.assertRaises(ValueError, msg=text):
+                runner.parse_fullsuite(text)
+        for text in ("", "a.test\n", "a.test x\n", "a.test -1\n", "a.test 1\na.test 1\n", "a.test  1\n", "a.test 1\n\n"):
+            with self.assertRaises(ValueError, msg=text):
+                runner.parse_counts(text)
+
+    def test_equal_to_the_clone_and_not_lower_than_main(self):
+        main = {"a.test": 3, "b.test": 0}
+        for measured in ({"a.test": 3, "b.test": 0}, {"a.test": 4, "b.test": 1}):
+            self.assertIsNone(runner.check_fullsuite(measured, dict(measured), main))
+        for measured, clone, reason in (
+            ({"a.test": 4, "b.test": 0}, {"a.test": 3, "b.test": 0}, "a.test: 4 records pass, and tests/slt/fullsuite.txt says 3"),
+            ({"a.test": 2, "b.test": 0}, {"a.test": 2, "b.test": 0}, "a.test: the count went down from 3 on origin/main to 2"),
+            ({"a.test": 3}, {"a.test": 3, "b.test": 0}, "the run has no count for b.test, which tests/slt/fullsuite.txt lists"),
+            ({"a.test": 3}, {"a.test": 3}, "the run has no count for b.test, which tests/slt/fullsuite.txt of origin/main lists"),
+            ({"a.test": 3, "b.test": 0, "c.test": 1}, {"a.test": 3, "b.test": 0}, "tests/slt/fullsuite.txt has no line for c.test"),
+        ):
+            with self.assertRaises(ValueError) as error:
+                runner.check_fullsuite(measured, clone, main)
+            self.assertEqual(str(error.exception), reason)
+
+    def test_the_files_must_be_the_files_of_the_manifest(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        manifest = suite(tmp.name)
+        self.assertIsNone(runner.check_suite(manifest, tmp.name))
+        # A wrong sha256.
+        with open(os.path.join(tmp.name, "dir", "b.test"), "ab") as f:
+            f.write(b"\n")
+        with self.assertRaises(ValueError) as error:
+            runner.check_suite(manifest, tmp.name)
+        self.assertIn("the file dir/b.test in %s has the sha256 " % tmp.name, str(error.exception))
+        # A missing file.
+        os.remove(os.path.join(tmp.name, "dir", "b.test"))
+        with self.assertRaises(ValueError) as error:
+            runner.check_suite(manifest, tmp.name)
+        self.assertEqual(str(error.exception), "the file dir/b.test is missing in %s" % tmp.name)
+        # A file more: the harness would read it.
+        suite(tmp.name)
+        with open(os.path.join(tmp.name, "c.test"), "wb") as f:
+            f.write(b"")
+        with self.assertRaises(ValueError) as error:
+            runner.check_suite(manifest, tmp.name)
+        self.assertIn("the file c.test in ", str(error.exception))
+        for text in ("", "abc  a.test\n", manifest + manifest.splitlines()[0] + "\n"):
+            with self.assertRaises(ValueError, msg=text):
+                runner.check_suite(text, tmp.name)
+        # The real file of the repo lists the 618 files.
+        with open(os.path.join(HERE, "..", "tests", "slt", "FULLSUITE.SHA256"), encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 618)
 
 
 class CompareTest(unittest.TestCase):
@@ -2512,11 +2661,17 @@ class CloneTest(unittest.TestCase):
                 return 0, "ci/compare/compare.py\nci/compare/gen.py\n", ""
             if args[0] == "show":
                 self.shown.append(args[1])
-                return 0, baseline if args[1].endswith("tests/compare/baseline.txt") else "the text of %s\n" % args[1], ""
+                texts = {
+                    "origin/main:tests/compare/baseline.txt": baseline,
+                    "origin/main:tests/slt/FULLSUITE.SHA256": self.manifest,
+                    "origin/main:tests/slt/fullsuite.txt": "a.test 3\ndir/b.test 0\n",
+                }
+                return 0, texts.get(args[1], "the text of %s\n" % args[1]), ""
             return 0, "", ""
 
         run.git = git
         run.must = lambda cmd, what, cwd=None, env=None: "x\n"
+        self.manifest = suite(run.suite_dir)
         return run
 
     def test_the_run_directory_gets_ci_compare_of_origin_main(self):
@@ -2529,6 +2684,24 @@ class CloneTest(unittest.TestCase):
         self.assertEqual(run.compare_old, {"expr": (284, 0), "select": (448, 1)})
         self.assertIn("origin/main:tests/compare/baseline.txt", self.shown)
         self.assertEqual([path for path in self.shown if not path.startswith("origin/main:")], [])
+
+    def test_the_run_reads_the_rule_of_the_full_suite_from_origin_main(self):
+        run = self.make("expr 284 0\n")
+        run.make_clone()
+        self.assertEqual((run.suite_manifest, run.fullsuite_old), (self.manifest, {"a.test": 3, "dir/b.test": 0}))
+        self.assertIn("origin/main:tests/slt/fullsuite.txt", self.shown)
+
+    def test_a_missing_file_or_a_wrong_sha256_of_the_whole_suite_needs_a_human(self):
+        run = self.make("expr 284 0\n")
+        with open(os.path.join(run.suite_dir, "a.test"), "ab") as f:
+            f.write(b"\n")
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            run.make_clone()
+        self.assertIn("the check `full suite` cannot run: the file a.test in ", str(stop.exception))
+        os.remove(os.path.join(run.suite_dir, "a.test"))
+        with self.assertRaises(runner.NeedsHuman) as stop:
+            run.make_clone()
+        self.assertIn("the check `full suite` cannot run: the file a.test is missing in ", str(stop.exception))
 
     def test_a_baseline_of_main_that_cannot_be_read_needs_a_human(self):
         with self.assertRaises(runner.NeedsHuman) as stop:

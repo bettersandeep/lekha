@@ -205,9 +205,11 @@ The number must not go down.
 `SLT_FAILURES=20 cargo test -- --nocapture` also prints the first 20 records that fail in each file.
 
 The database of each file has a limit of 2,000,000,000 row combinations, so that the run of each file ends.
-One query of `select5.test` reads 10 to the power 64 row combinations, and the limit makes it an error.
+One query of `select5.test` of the whole suite reads 10 to the power 64 row combinations, and the limit makes it an error.
 
-`tests/slt/` has 49 of the 622 files of SQLite's whole sqllogictest suite.
+`tests/slt/` has 47 of the 622 files of SQLite's whole sqllogictest suite.
+`select4.test` and `select5.test` are not in it: in the debug build of `cargo test` the two files run for more than 50 minutes.
+They run in the whole suite, with a release build.
 The whole suite is 1.1 GB, too large for the repo.
 `tests/slt/FULLSUITE.SHA256` lists the sha256 and the path of each of the 622 files.
 With `SLT_DIR=<folder>` the harness runs the files of that folder, and compares with the file that `SLT_BASELINE` names.
@@ -333,10 +335,6 @@ The sha256 of the file is `04709463ba885de6de7ea174c19eac41c878b75d11739713a277a
 The sha256 of the file is `e93b83d64d06f78aee0e690455b6c604e86ad9a339f77d927a782cefb6b0e1d5`.
 `tests/slt/select3.test` is the file `test/select3.test` from the same repository at the same commit.
 The sha256 of the file is `d5c321683bfe903c9be95ebe80a8d23da4d8f4a39193b2087dbc34cb4e137623`.
-`tests/slt/select4.test` is the file `test/select4.test` from the same repository at the same commit.
-The sha256 of the file is `155ff6bb9bbf7c2dcf1e5659bb1688dec5dab58126f8dc66d23dcae6df43f59e`.
-`tests/slt/select5.test` is the file `test/select5.test` from the same repository at the same commit.
-The sha256 of the file is `049a5d0bf90999c56db2d5880ef28febdc88906526f87069cc96af9f84c99869`.
 The licence of the files is in `tests/slt/COPYRIGHT.md`.
 The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 

@@ -1,10 +1,10 @@
 index/commute/10/slt_good_10.test 4161
 index/delete/1/slt_good_0.test 10907
-index/orderby_nosort/10/slt_good_14.test 32
+index/orderby_nosort/10/slt_good_14.test 10052
 index/random/1000/slt_good_4.test 1032
 index/view/10000/slt_good_0.test 10112
-random/aggregates/slt_good_0.test 7579
+random/aggregates/slt_good_0.test 9977
 random/expr/slt_good_0.test 10012
-random/groupby/slt_good_0.test 12
+random/groupby/slt_good_0.test 9963
 random/select/slt_good_0.test 10012
 select2.test 344

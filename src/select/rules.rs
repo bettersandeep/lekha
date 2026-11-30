@@ -53,7 +53,8 @@ impl Shape {
 
 /// Checks the rules of the expression `id`, and gives its first error in the order of the
 /// tokens. `no_aggregates` is true when an aggregate function is an error: in the `VALUES`
-/// of an `INSERT`, and in a `SELECT` with `FROM`. `Rules::aggregate` has the reason.
+/// of an `INSERT`, and in the `WHERE` of a `SELECT` and of a `DELETE`. `Rules::aggregate`
+/// has the reason.
 pub(super) fn check(tree: &Tree<'_>, id: Id, no_aggregates: bool) -> Result<(), Error> {
     let rules = Rules {
         tree,
@@ -123,6 +124,7 @@ impl Rules<'_, '_> {
                 name,
                 function,
                 args,
+                ..
             } => {
                 let aggregate = function.is_aggregate();
                 if aggregate {
@@ -245,8 +247,8 @@ impl Rules<'_, '_> {
     /// It is an error at the name, before each error of the arguments.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::call`.
     fn aggregate(&self, name: &str, in_aggregate: bool) -> Result<(), Error> {
-        // "An aggregate sees one value" is the rule of a SELECT without FROM only. With the
-        // rows of a table an aggregate function needs all rows, and that is not built.
+        // "An aggregate sees one value" is the rule of a SELECT without FROM only. In the
+        // items of a SELECT with FROM, the module `aggregate` computes it over all rows.
         // In the VALUES of an INSERT, SQLite 3.46.1 gives "misuse of aggregate function
         // COUNT()" for `INSERT INTO t VALUES(COUNT(*), 1)`, and the same for `MAX(1)`.
         // In a WHERE it gives "misuse of aggregate function MAX()" for

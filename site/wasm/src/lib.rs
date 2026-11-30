@@ -267,13 +267,13 @@ mod tests {
             between(page, "autocomplete=\"off\">", "</textarea>"),
             between(works, "<li><button type=\"button\">", "</button>")[..1]
         );
-        // SQLite 3.46.1 gives 5 for the first one, and the rows 1 and 2 for the second one.
+        // SQLite 3.46.1 gives 5 for the first one, and the row 2 for the second one.
         assert_eq!(
             examples(not_built),
             [
                 "SELECT abs(-5)",
-                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); \
-                 SELECT a FROM t ORDER BY a"
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
+                 UPDATE t SET a = 2; SELECT a FROM t"
             ]
         );
         for sql in examples(not_built) {

@@ -12,7 +12,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::aggregate::Aggregates;
 use super::index::{self, Index, NewKeys};
+use super::order;
 use super::value::{Cell, text_in_expression};
 use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Num, Parser, Start, is_keyword};
 use crate::lexer::{Token, string_text};
@@ -66,7 +68,7 @@ impl<'a> Source<'a> {
 }
 
 /// One item of the result columns of a `SELECT` with `FROM`.
-enum Item {
+pub(super) enum Item {
     /// `*` or `<table>.*`: the indexes of the columns in the row of all tables.
     Columns(Vec<usize>),
     /// An expression: its place in the tree of the parser.
@@ -289,7 +291,8 @@ impl<'a> Parser<'a> {
             } else {
                 // An item that is only a column is a copy of its value, so it can be a text.
                 // Parentheses are not in the tree, so `(x)` is such an item too.
-                let id = self.checked(true)?;
+                // An item can have aggregate functions: the module `aggregate` has them.
+                let id = self.checked(false)?;
                 items.push(match self.tree.get(id) {
                     Expr::Start(Start::Column { index, .. }) => Item::Columns(vec![*index]),
                     _ => Item::Expr(id),
@@ -751,7 +754,9 @@ pub(super) fn insert(
     add_rows(&mut tables[at], rows)
 }
 
-/// Runs `SELECT [ALL | DISTINCT] <items> FROM <tables> [WHERE <expr>]`.
+/// Runs `SELECT [ALL | DISTINCT] <items> FROM <tables> [WHERE <expr>]`, with the `GROUP BY`,
+/// `HAVING` and `ORDER BY` of the modules `group` and `order` after it, and with the
+/// aggregate functions of the module `aggregate` in the items.
 /// `from_at` is the index of the `FROM`. The result has one row for each combination of one
 /// row of each table, with the first table of the `FROM` as the outer loop.
 /// The `WHERE` keeps a row when it is true (section 2.2 of
@@ -792,32 +797,28 @@ pub(super) fn select_cells<'a>(
     let items_at = parser.pos;
     parser.pos = from_at + 1;
     let picked = parser.table_list(tables)?;
-    let where_at = if parser.keyword("WHERE") {
-        Some(parser.pos)
-    } else if parser.pos < end {
+    let rest_at = parser.pos;
+    if rest_at < end && !(parser.at("WHERE") || parser.at("GROUP") || parser.at("ORDER")) {
         return Err(parser.unexpected());
-    } else {
-        None
-    };
+    }
 
     // The trees of the items and of the `WHERE`. Each error that does not depend on a row
     // is an error here, so a table with no row has them too.
     parser.pos = items_at;
     let items = parser.items(from_at)?;
-    let filter = match where_at {
-        Some(at) => {
-            parser.pos = at;
-            let filter = parser.checked(true)?;
-            if parser.pos < end {
-                return Err(parser.unexpected());
-            }
-            Some(filter)
-        }
-        None => None,
+    parser.pos = rest_at;
+    let filter = if parser.keyword("WHERE") {
+        Some(parser.checked(true)?)
+    } else {
+        None
     };
+    // The modules `group` and `order` read their parts of the statement.
+    let grouping = parser.group_by()?;
+    let order = parser.order_by()?;
+    if parser.pos < end {
+        return Err(parser.unexpected());
+    }
 
-    // A table with no row makes the product 0, also when the product of the other tables
-    // does not fit the type. That SELECT reads no row combination, so no limit stops it.
     let width: usize = items
         .iter()
         .map(|item| match item {
@@ -826,20 +827,36 @@ pub(super) fn select_cells<'a>(
         })
         .sum();
     columns(width)?;
+    let order = order::terms(&order, width)?;
+    // With no `GROUP BY`, an aggregate function in an item makes the result one row.
+    let mut aggregates = match grouping {
+        None => Aggregates::of(&parser.tree, &items)?,
+        Some(_) => None,
+    };
+    let mut groups = match grouping {
+        Some(grouping) => {
+            let row_width = picked.iter().map(|table| table.columns.len()).sum();
+            Some(grouping.groups(&parser.tree, &items, row_width)?)
+        }
+        None => None,
+    };
     let mut result = Vec::new();
-    if picked.iter().any(|table| table.rows.is_empty()) {
-        return Ok(result);
+    let mut seen = distinct.then(HashSet::new);
+    let mut compute = Compute::new(&parser.tree);
+    compute.aggregates = Some(Vec::new());
+    // A table with no row makes the product 0, also when the product of the other tables
+    // does not fit the type. That SELECT reads no row combination, so no limit stops it.
+    let mut more = !picked.iter().any(|table| table.rows.is_empty());
+    if more {
+        // `None` is a product that does not fit the type. `Limits::count` has the rule for it.
+        let combinations = picked.iter().try_fold(1u64, |product, table| {
+            product.checked_mul(u64::try_from(table.rows.len()).ok()?)
+        });
+        limits.count(combinations)?;
     }
-    // `None` is a product that does not fit the type. `Limits::count` has the rule for it.
-    let combinations = picked.iter().try_fold(1u64, |product, table| {
-        product.checked_mul(u64::try_from(table.rows.len()).ok()?)
-    });
-    limits.count(combinations)?;
-    let mut seen = HashSet::new();
     // The index of the current row of each table. The last table changes fastest.
     let mut at = vec![0; picked.len()];
-    let mut compute = Compute::new(&parser.tree);
-    loop {
+    while more {
         compute.row.clear();
         for (table, index) in picked.iter().zip(&at) {
             compute.row.extend_from_slice(&table.rows[*index]);
@@ -849,31 +866,20 @@ pub(super) fn select_cells<'a>(
             None => true,
         };
         if keep {
-            let mut row = Vec::new();
-            for item in &items {
-                match item {
-                    Item::Columns(columns) => {
-                        row.extend(columns.iter().map(|index| compute.row[*index].clone()));
-                    }
-                    Item::Expr(id) => row.push(Cell::of(compute.needed(*id)?)),
-                }
-            }
-            // SQLite compares the text of two rows of a `DISTINCT`. That is not built.
-            if distinct && row.iter().any(|cell| matches!(cell, Cell::Text(_))) {
-                return Err(text_in_expression());
-            }
-            if !distinct || seen.insert(row.iter().map(key).collect::<Vec<_>>()) {
-                // The statement stops at the first row above the limit, so the result and
-                // the set of `DISTINCT` do not grow with the number of row combinations.
-                limits.result_rows(result.len() + 1)?;
-                result.push(row);
+            if let Some(aggregates) = &mut aggregates {
+                aggregates.add(&mut compute)?;
+            } else if let Some(groups) = &mut groups {
+                groups.add(&compute.row)?;
+            } else {
+                emit(&mut compute, &items, seen.as_mut(), limits, &mut result)?;
             }
         }
         // The next combination of rows, or the end after the last one.
         let mut table = at.len();
         loop {
             if table == 0 {
-                return Ok(result);
+                more = false;
+                break;
             }
             table -= 1;
             at[table] += 1;
@@ -883,6 +889,52 @@ pub(super) fn select_cells<'a>(
             at[table] = 0;
         }
     }
+    // The one row of the aggregate functions, also when the `WHERE` kept no row combination.
+    if let Some(aggregates) = &aggregates {
+        compute.row.clear();
+        compute.aggregates = Some(aggregates.values()?);
+        emit(&mut compute, &items, None, limits, &mut result)?;
+    }
+    if let Some(groups) = groups {
+        result = groups.rows(&mut compute, &items, seen, limits)?;
+    }
+    // The sort is after `DISTINCT`, `GROUP BY` and `HAVING`.
+    order::sort(&mut result, &order)?;
+    Ok(result)
+}
+
+/// Adds the row of the items for the row of `compute` to `result`.
+/// `seen` is the set of a `DISTINCT`: a row that an earlier row equals is not added.
+/// The statement stops at the first row above the limit, so the result and the set of
+/// `DISTINCT` do not grow with the number of row combinations.
+pub(super) fn emit(
+    compute: &mut Compute<'_, '_>,
+    items: &[Item],
+    seen: Option<&mut HashSet<Vec<Key>>>,
+    limits: &Limits,
+    result: &mut Vec<Vec<Cell>>,
+) -> Result<(), Error> {
+    let mut row = Vec::new();
+    for item in items {
+        match item {
+            Item::Columns(columns) => {
+                row.extend(columns.iter().map(|index| compute.row[*index].clone()));
+            }
+            Item::Expr(id) => row.push(Cell::of(compute.needed(*id)?)),
+        }
+    }
+    if let Some(seen) = seen {
+        // SQLite compares the text of two rows of a `DISTINCT`. That is not built.
+        if row.iter().any(|cell| matches!(cell, Cell::Text(_))) {
+            return Err(text_in_expression());
+        }
+        if !seen.insert(row.iter().map(key).collect()) {
+            return Ok(());
+        }
+    }
+    limits.result_rows(result.len() + 1)?;
+    result.push(row);
+    Ok(())
 }
 
 #[cfg(test)]

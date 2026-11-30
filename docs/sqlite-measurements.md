@@ -316,7 +316,7 @@ NULLIF(0 * - CAST(1 AS REAL), 0)` gives NULL three times.
 A comment in the body of `Rules::aggregate` in `src/select/rules.rs`, above the error for an aggregate function in a statement with a table:
 
 "An aggregate sees one value" is the rule of a SELECT without FROM only. With the
-rows of a table an aggregate function needs all rows, and that is not built.
+rows of a table, the module `aggregate` computes it in the items of a SELECT (ticket #108).
 In the VALUES of an INSERT, SQLite 3.46.1 gives "misuse of aggregate function
 COUNT()" for `INSERT INTO t VALUES(COUNT(*), 1)`, and the same for `MAX(1)`.
 In a WHERE it gives "misuse of aggregate function MAX()" for
@@ -1287,8 +1287,9 @@ row gives no row and no error of arithmetic. Measured on a table `emp(a)` with n
 `SELECT 9223372036854775807 + 1 FROM emp` and `SELECT * FROM t, emp` give no row, and
 `SELECT nosuch FROM emp` and `SELECT * FROM emp WHERE nosuch` give "no such column".
 
-An aggregate function is an error. SQLite gives one row for `SELECT COUNT(*) FROM t`, and
-`Parser::call` has the reason for the error.
+An aggregate function in an item makes the result one row: section `mod aggregate`. In the
+`WHERE` it is an error, as in SQLite. `GROUP BY` and `HAVING` are in the section `mod group`,
+and `ORDER BY` is in the section `mod order`.
 
 A column with a text value (ticket #114, part "Typed tables"). `select_cells` does the work
 of `select_from` and gives the rows as cells, also to the `SELECT` of an `INSERT`.
@@ -1312,6 +1313,191 @@ SQLite. The number of row combinations is the product of the row counts of the t
 the `FROM`, also when a `WHERE` keeps few of them: the engine reads each one. The
 statement is an error before it reads the first one when that number takes the count of
 the database above the limit. Each error of the syntax and of the names comes first.
+
+## mod group
+
+In `src/select/group.rs`: the module comment. Ticket #108, part "GROUP BY and HAVING".
+Measured on SQLite 3.46.1 with `yt sqlite`, on the tables of the section `mod aggregate`.
+
+- `SELECT a FROM t GROUP BY a` gives `1`, `3`. `SELECT a, b FROM t GROUP BY a, b` gives
+  `(1, 2)`, `(3, NULL)`, `(3, 4)`. `SELECT a + 1, 5 FROM t GROUP BY a` gives `(2, 5)`, `(4, 5)`.
+- `SELECT * FROM t GROUP BY a, b` gives the three rows of `t`.
+- With no row after the `WHERE` the result has no row: `SELECT a FROM emp GROUP BY a`,
+  `SELECT a FROM t WHERE 0 GROUP BY a` and `SELECT 5 FROM emp GROUP BY a` give no row.
+- `SELECT 5 FROM t GROUP BY a` gives two rows `5`.
+- `DISTINCT` is after the groups: `SELECT DISTINCT 5 FROM t GROUP BY a` gives one row `5`,
+  and `SELECT DISTINCT a / 3 FROM t GROUP BY a` gives `0`, `1`.
+- `HAVING`: `SELECT a FROM t GROUP BY a HAVING a > 1` gives `3`. `HAVING NULL`, `HAVING 0`
+  and `HAVING NOT NULL IS NULL` give no row.
+- A `HAVING` with no `GROUP BY`: `SELECT a FROM t HAVING a > 1`, `SELECT 1 FROM t HAVING 1`
+  and `SELECT 1 HAVING 1` give "HAVING clause on a non-aggregate query". An error here too.
+
+SQLite makes no promise about the order of the groups. Measured, it gives them in the order
+of the terms, NULL first: `SELECT b FROM t GROUP BY b` gives `NULL`, `2`, `4`. Here the
+order is the order of the first row combination of each group: `2`, `NULL`, `4`.
+
+Where SQLite gives a value and the engine gives an error:
+- A column that is no term: `SELECT b FROM t GROUP BY a` gives `2`, `NULL`,
+  `SELECT * FROM t GROUP BY a` gives `(1, 2)`, `(3, NULL)`, and
+  `SELECT a FROM t GROUP BY a HAVING b > 1` gives `1`. Here: "a column that is not in the
+  GROUP BY is not supported".
+- An aggregate function: `SELECT a, COUNT(*) FROM t GROUP BY a` gives `(1, 1)`, `(3, 2)`, and
+  `SELECT a FROM t GROUP BY a HAVING COUNT(*) > 1` gives `3`. Here: "an aggregate function
+  in a SELECT with GROUP BY is not supported".
+- No `FROM`: `SELECT 1 GROUP BY 1` gives 1.
+- A text value in a term: on `CREATE TABLE ot(s TEXT, a INTEGER)` with `('b', 1)`,
+  `('a', 2)`, `SELECT s FROM ot GROUP BY s` gives `a`, `b`. Here it is the error of the
+  section `Cell`.
+
+## Parser::group_by
+
+In `src/select/group.rs`. Measured on SQLite 3.46.1, on the tables of `mod aggregate`.
+
+A term is a column, with the rules of the section `resolve`:
+- `SELECT t.a FROM t GROUP BY t.a`, `SELECT a FROM t AS z GROUP BY z.a` and
+  `SELECT a FROM t GROUP BY t.a` give `1`, `3`. So does `SELECT a FROM t GROUP BY a, a`.
+- `SELECT a FROM t GROUP BY nosuch` gives "no such column: nosuch", and
+  `SELECT a FROM t, t AS u GROUP BY a` gives "ambiguous column name: a".
+
+Each other term is an error here, and SQLite gives `1`, `3` for each one:
+`SELECT a FROM t GROUP BY 1`, `SELECT a AS z FROM t GROUP BY z` and
+`SELECT a FROM t GROUP BY a + 1`.
+
+Errors of the syntax in SQLite, and errors here: `SELECT a FROM t GROUP BY`,
+`SELECT a FROM t GROUP a`, `SELECT a FROM t GROUP BY a,`, `SELECT a FROM t GROUP BY a HAVING`,
+`SELECT a FROM t GROUP BY a WHERE a > 1` and `SELECT a FROM t HAVING 1 GROUP BY a`.
+
+## Groups
+
+In `src/select/group.rs`. Measured on SQLite 3.46.1.
+
+How NULL, and an integer and a real number with the same value, count for a group:
+- `SELECT a FROM n GROUP BY a` gives one row `NULL`, and `SELECT b FROM t GROUP BY b` has
+  one row `NULL`: NULL is one group.
+- `SELECT x FROM f GROUP BY x` gives `NULL`, `1.5`, `2.5`.
+- On `CREATE TABLE g(a INTEGER, b INTEGER)` with the rows `(1, 1)`, `(1, 2)`, `(2, 3)`,
+  `(NULL, 4)`, `(NULL, 5)`:
+  `SELECT CASE WHEN b = 1 THEN a ELSE CAST(a AS REAL) END AS z FROM g GROUP BY z` gives
+  `NULL`, `1`, `2.0`, and the same with `b = 2` gives `NULL`, `1.0`, `2.0`.
+  So the integer 1 and the real number 1.0 are one group, and its value is the value of the
+  first row of the group.
+The rule here is the key of the section `Key`, and the entry of a group has the values of
+its first row combination. A term is a column here, and a column of a table holds no
+integer and real number with the same value (section `store`), so no query of this engine
+has such a group today.
+
+The engine keeps one entry for each group and no row combination: the test
+`groups_are_made_in_one_pass` makes 10 groups of 100,000 row combinations.
+
+## mod aggregate
+
+In `src/select/aggregate.rs`: the module comment. Ticket #108, part "Aggregates".
+Measured on SQLite 3.46.1 with `yt sqlite`, on these tables:
+`CREATE TABLE t(a INTEGER, b INTEGER)` with the rows `(1,2)`, `(3,NULL)`, `(3,4)`,
+`CREATE TABLE f(x FLOAT, y INTEGER)` with the rows `(1.5,1)`, `(2.5,2)`, `(NULL,3)`,
+`CREATE TABLE emp(a INTEGER)` with no row, and `CREATE TABLE n(a INTEGER)` with two NULLs.
+
+One row over the row combinations that the `WHERE` keeps:
+- `SELECT COUNT(*), COUNT(a), COUNT(b), SUM(a), MIN(a), MAX(a), AVG(a) FROM t` gives
+  `3, 3, 2, 7, 1, 3, 2.3333333333333335`.
+- `SELECT typeof(SUM(a)), typeof(AVG(a)), typeof(MIN(a)), typeof(COUNT(*)) FROM t` gives
+  `integer, real, integer, integer`.
+- `SELECT SUM(x), AVG(x), MIN(x), MAX(x), typeof(SUM(x)), typeof(AVG(x)) FROM f` gives
+  `4.0, 2.0, 1.5, 2.5, real, real`.
+- `SELECT COUNT(*) FROM t, t AS u` gives 9, and
+  `SELECT SUM(t.a + u.a) FROM t, t AS u WHERE t.a < u.a` gives 8.
+
+No row, and only NULL values:
+- `SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a), AVG(a) FROM emp` gives
+  `0, 0, NULL, NULL, NULL, NULL`, and so does the same list `FROM t WHERE 0`.
+- The same list `FROM n` gives `2, 0, NULL, NULL, NULL, NULL`, and `typeof(SUM(a))` is `null`.
+- `SELECT SUM(CAST(a AS REAL)), AVG(CAST(a AS REAL)) FROM emp` gives `NULL, NULL`.
+- `SELECT 5, COUNT(*) FROM emp` gives `5, 0`, `SELECT 5 + COUNT(*) FROM emp` gives 5, and
+  `SELECT 5 FROM emp` gives no row.
+
+`DISTINCT` and `ALL`:
+- `SELECT COUNT(DISTINCT a), SUM(DISTINCT a), AVG(DISTINCT a), MIN(DISTINCT a),
+  MAX(DISTINCT a), COUNT(ALL a), SUM(ALL a) FROM t` gives `2, 4, 2.0, 1, 3, 3, 7`.
+- `SELECT COUNT(DISTINCT b), SUM(DISTINCT b), COUNT(DISTINCT a) FROM t` gives `2, 6, 2`: a
+  NULL is no value of a `DISTINCT`.
+- `SELECT COUNT(DISTINCT a), SUM(DISTINCT a), AVG(DISTINCT a) FROM n` gives `0, NULL, NULL`.
+
+An expression around aggregate functions: `SELECT - COUNT(*) * 2 + MAX(a) FROM t` gives -3.
+
+An item that mixes an aggregate function and a column with no aggregate function. SQLite
+gives a value of one row, and that is an error here:
+- `SELECT a, COUNT(*) FROM t` gives `1, 3`, `SELECT a + COUNT(*) FROM t` gives 4,
+  `SELECT MAX(a), b FROM t` gives `3, NULL`, `SELECT *, COUNT(*) FROM t` gives `1, 2, 3`, and
+  `SELECT a, COUNT(*) FROM emp` gives `NULL, 0`.
+
+An aggregate function in the `WHERE`, and inside an aggregate function, is an error there:
+- `SELECT a FROM t WHERE MAX(a) > 0` gives "misuse of aggregate function MAX()", and
+  `SELECT COUNT(*) FROM t WHERE COUNT(*) > 0` gives "misuse of aggregate: COUNT()".
+- `SELECT MAX(COUNT(*)) FROM t` gives "misuse of aggregate function COUNT()", and
+  `SELECT SUM(MAX(a)) FROM t` gives "misuse of aggregate function MAX()".
+Here the text of the first two is "the aggregate function MAX is not supported in a statement
+with a table": section `Parser::call`.
+
+The first one of two equal values stays, for `MIN`, `MAX` and a `DISTINCT`. Measured on
+`CREATE TABLE m(a FLOAT, k INTEGER)` with the rows `(1.0, 1)`, `(9223372036854775807, 2)`,
+`(-9223372036854775807, 3)`, with `E1` as `CASE WHEN k = 1 THEN 1 ELSE CAST(1 AS REAL) END`
+and `E3` as the same with `k = 3`:
+- `SELECT typeof(MIN(E1)), typeof(MIN(E3)), typeof(MAX(E1)), typeof(MAX(E3)) FROM m` gives
+  `integer, real, integer, real`.
+- `SELECT typeof(SUM(DISTINCT E1)), typeof(SUM(DISTINCT E3)), COUNT(DISTINCT E1) FROM m`
+  gives `integer, real, 1`.
+- On `CREATE TABLE mix4(a INTEGER)` with `1`, `1.5`, `2`:
+  `SELECT SUM(a), typeof(SUM(a)), MIN(a), MAX(a) FROM mix4` gives `4.5, real, 1, 2`.
+"The first one" is the first row combination in the order of this engine. SQLite reads the
+rows of one table in the order of their inserts, and makes no promise for more tables.
+
+Where SQLite gives a value and the engine gives an error:
+- A column outside an aggregate function: the queries above.
+- `SELECT 9223372036854775807 + 1, MAX(a) FROM t` gives `9.223372036854776e+18, 3`, and
+  `SELECT MAX(a) + 9223372036854775807 FROM t` gives `9.223372036854776e+18`. Here both are
+  "integer overflow": section `Num`.
+- `SELECT COUNT() FROM t` gives 3, and `SELECT MAX(a, b) FROM t` gives three rows.
+- `SELECT COUNT(*) FROM t HAVING COUNT(*) > 1` gives 3. A `HAVING` with no `GROUP BY` is an
+  error here.
+- A text value in the argument: section `Cell`.
+- `SELECT total(a) FROM t` gives 7.0. The engine has no `total` and no `group_concat`.
+- Two errors in one statement. On `CREATE TABLE s(x TEXT, n INTEGER)` with the row
+  `('a', 9223372036854775807)`, `SELECT SUM(x) + SUM(n + 1) FROM s` and
+  `SELECT SUM(n + 1) + SUM(x) FROM s` give `9.223372036854776e+18`, and
+  `SELECT COALESCE(MAX(x), MIN(n + 1), 0) FROM s` gives `a`. Here the error is the one of
+  the left aggregate function: the text for the first and the third, "integer overflow" for
+  the second. The test `error_of_the_left_aggregate_function_comes_first` has them.
+SQLite gives an error too for `SELECT SUM() FROM t` and `SELECT SUM(a, b) FROM t` ("wrong
+number of arguments to function SUM()"), for `SELECT COUNT(*, 1) FROM t`, for
+`SELECT COUNT(DISTINCT *) FROM t` and for `SELECT SUM(a) FROM t WHERE nosuch`.
+
+## Sum
+
+In `src/select/aggregate.rs`. The sum of `SUM` and of `AVG`.
+The steps are those of `sumStep`, `sumFinalize`, `avgFinalize` and the three functions
+`kahanBabuskaNeumaier...` of `src/func.c` of SQLite 3.46.1. The measurements below, on
+SQLite 3.46.1, hold them, and the test `sum_and_avg_follow_the_types_of_sqlite` has each one.
+
+- `CREATE TABLE big(a INTEGER)` with `9223372036854775807` and `1`:
+  `SELECT SUM(a) FROM big` and `SELECT SUM(DISTINCT a) FROM big` give the error "integer
+  overflow". `SELECT AVG(a) FROM big` gives `4.611686018427388e+18`, and its type is `real`.
+  `SELECT SUM(a) FROM big WHERE a > 1` gives `9223372036854775807`, and
+  `SELECT SUM(a - 9223372036854775806) FROM big` gives `-9223372036854775804`.
+- The table `m` of the section `mod aggregate`: `SELECT SUM(a), SUM(a) = 1.0, SUM(a) = 0.0
+  FROM m` gives `1.0, 1, 0`, and `SELECT AVG(a) * 3 = 1.0, AVG(a) FROM m` gives
+  `1, 0.3333333333333333`. A sum with no correction term gives 0.0.
+- `CREATE TABLE mix(a INTEGER)` with `9007199254740993` and `0.5`:
+  `SELECT typeof(SUM(a)), CAST(SUM(a) AS INTEGER), CAST(AVG(a) * 2 AS INTEGER) FROM mix`
+  gives `real, 9007199254740994, 9007199254740994`. With the two rows in the other order
+  (`mix2`), `SELECT typeof(SUM(a)), CAST(SUM(a) AS INTEGER)` gives `real, 9007199254740994`.
+  A sum of the two nearest real numbers gives 9007199254740992.
+- `CREATE TABLE mix3(a INTEGER)` with `9223372036854775807` two times and then `0.5`:
+  `SELECT SUM(a) FROM mix3` gives `1.8446744073709552e+19`, and `SELECT AVG(a) FROM mix3`
+  gives `6.148914691236517e+18`. A real value after the overflow removes the error.
+
+A real sum depends on the order of its values. The order here is the order of the row
+combinations of the section `select_from`. A sum that is not a finite number is the error of
+the section `Num`. SQLite keeps an infinity.
 
 ## lex_from
 
@@ -1453,3 +1639,89 @@ The rules are measured on SQLite 3.46.1. The tests of this function have the mea
   below -4 or above 14: `0.0001` and `1.0e-05`, `999999999999999.0` and `1.0e+15`.
   The exponent has a sign and two digits or more: `1.0e+100`.
 - Each zero is `0.0`, also the negative zero: `CAST(0 * - CAST(1 AS REAL) AS TEXT)`.
+
+## mod order
+
+In `src/select/order.rs`: the module comment. Ticket #108, part "ORDER BY".
+Measured on SQLite 3.46.1 with `yt sqlite`, on `CREATE TABLE o(a INTEGER, b INTEGER)` with
+the rows `(2, 1)`, `(NULL, 2)`, `(1.5, 3)`, `(1, 4)`, `(3, 5)`, `(NULL, 6)`, `(2, 7)`, and on
+`CREATE TABLE emp(a INTEGER)` with no row.
+
+`Parser::order_by` reads `ORDER BY <n> [ASC | DESC] {, <n> [ASC | DESC]}` at the end of a
+`SELECT` with `FROM` and of a `SELECT` without `FROM`:
+- `SELECT 1 ORDER BY 1` gives 1, and `SELECT 3, 2 ORDER BY 2 DESC, 1` gives `3, 2`.
+- `SELECT a, b FROM o ORDER BY 1 ASC` gives the rows of `ORDER BY 1`: section `sort`.
+
+Each other form is an error here. SQLite gives a result for these:
+- A column name and an alias: `SELECT a FROM o ORDER BY a` and
+  `SELECT a AS z FROM o ORDER BY z` give `NULL, NULL, 1, 1.5, 2, 2, 3`.
+- Another expression. `ORDER BY +1` and `ORDER BY (1)` sort by the first column there.
+  `ORDER BY 1 + 1`, `ORDER BY 1.0`, `ORDER BY 9223372036854775807` and
+  `ORDER BY 9223372036854775808` give the rows in the order of the table: SQLite takes them
+  as a constant and not as the number of a column.
+- `SELECT a FROM o ORDER BY 1 COLLATE BINARY` gives the rows of `ORDER BY 1`, and
+  `SELECT a FROM o ORDER BY 1 NULLS LAST` gives `1, 1.5, 2, 2, 3, NULL, NULL`.
+- `SELECT a FROM o ORDER BY 1 LIMIT 1` gives `NULL`.
+Errors of the syntax in SQLite, and errors here: `SELECT a FROM o ORDER BY`,
+`SELECT a FROM o ORDER 1`, `SELECT a FROM o ORDER BY 1,`, `SELECT a FROM o ORDER BY 1 ASC DESC`,
+`SELECT a FROM o ORDER BY 1 WHERE a > 1`, `SELECT a FROM o ORDER BY 1 GROUP BY a` and
+`SELECT 1 FROM t ORDER BY 1 OFFSET 1`.
+
+## terms
+
+In `src/select/order.rs`. Measured on SQLite 3.46.1, on the tables of the section `mod order`.
+
+A number that is 0, negative or higher than the number of result columns is an error, also
+when the result has no row:
+- `SELECT a FROM o ORDER BY 0`, `SELECT a FROM o ORDER BY 2`, `SELECT a FROM o ORDER BY -1`,
+  `SELECT a FROM emp ORDER BY 2`, `SELECT a FROM emp ORDER BY 0`, `SELECT 1 ORDER BY 2`,
+  `SELECT 1 ORDER BY 0` and `SELECT COUNT(*) FROM o ORDER BY 2` give
+  "1st ORDER BY term out of range - should be between 1 and 1".
+- `SELECT a, b FROM o ORDER BY 1, 3` gives
+  "2nd ORDER BY term out of range - should be between 1 and 2".
+The text here has the number of the term and not `1st` or `2nd`: "ORDER BY term 2 out of
+range - should be between 1 and 2". The parser reads no `-` in a term, so `ORDER BY -1` is the
+error of a term that is not a number.
+
+## sort
+
+In `src/select/order.rs`. Measured on SQLite 3.46.1, on the tables of the section `mod order`.
+
+The order of NULL, of an integer and of a real number in one column. NULL is below each
+number, and `DESC` turns the order of its term:
+- `SELECT a, b FROM o ORDER BY 1` gives `(NULL, 2)`, `(NULL, 6)`, `(1, 4)`, `(1.5, 3)`,
+  `(2, 1)`, `(2, 7)`, `(3, 5)`.
+- `SELECT a, b FROM o ORDER BY 1 DESC` gives `(3, 5)`, `(2, 1)`, `(2, 7)`, `(1.5, 3)`,
+  `(1, 4)`, `(NULL, 2)`, `(NULL, 6)`.
+A later term decides for rows that are equal in each term before it:
+- `SELECT a, b FROM o ORDER BY 1, 2 DESC` gives `(NULL, 6)`, `(NULL, 2)`, `(1, 4)`,
+  `(1.5, 3)`, `(2, 7)`, `(2, 1)`, `(3, 5)`.
+- `SELECT a, b FROM o ORDER BY 1 DESC, 2 DESC` gives `(3, 5)`, `(2, 7)`, `(2, 1)`, `(1.5, 3)`,
+  `(1, 4)`, `(NULL, 6)`, `(NULL, 2)`.
+- `SELECT b, a FROM o ORDER BY 2, 1` gives `(2, NULL)`, `(6, NULL)`, `(4, 1)`, `(3, 1.5)`,
+  `(1, 2)`, `(7, 2)`, `(5, 3)`.
+- `SELECT a, b FROM o ORDER BY 1, 1 DESC` gives the rows of `ORDER BY 1`.
+
+An integer and a real number compare by their exact numbers. Measured on
+`CREATE TABLE ob(a INTEGER, b INTEGER)` with the rows `(9007199254740993, 1)`,
+`(9007199254740992.5, 2)`, `(9007199254740992, 3)`. The second row stores the integer
+9007199254740992, and the test of this engine inserts that integer:
+- `SELECT CASE WHEN b = 3 THEN CAST(a AS REAL) + 1 ELSE a END, b FROM ob ORDER BY 1` gives
+  `(9007199254740992, 2)`, `(9007199254740992.0, 3)`, `(9007199254740993, 1)`, and with
+  `ORDER BY 1 DESC` it gives `(9007199254740993, 1)`, `(9007199254740992, 2)`,
+  `(9007199254740992.0, 3)`.
+
+SQLite makes no promise about the order of two rows that are equal in each term. In the
+measurements above such rows have the order of the table, also with `DESC`. Here they keep
+the order that they had before the sort.
+
+The sort is after `DISTINCT`, `GROUP BY` and `HAVING`:
+- `SELECT DISTINCT a FROM o ORDER BY 1 DESC` and `SELECT a FROM o GROUP BY a ORDER BY 1 DESC`
+  give `3, 2, 1.5, 1, NULL`.
+- `SELECT a FROM o GROUP BY a HAVING a > 1 ORDER BY 1` gives `1.5, 2, 3`.
+- `SELECT COUNT(*), MAX(a) FROM o ORDER BY 1` gives `7, 3`.
+
+A text value in the column of a term is an error here. Measured on
+`CREATE TABLE ot(s TEXT, a INTEGER)` with the rows `('b', 1)`, `('a', 2)`:
+`SELECT s, a FROM ot ORDER BY 1` gives `(a, 2)`, `(b, 1)` there. A text value in a column
+that is no term is no error: `SELECT s, a FROM ot ORDER BY 2 DESC` gives `(a, 2)`, `(b, 1)`.

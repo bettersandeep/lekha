@@ -403,11 +403,12 @@ The next database starts as usual after the next empty line.
 The panic message of Rust also goes to standard error.
 A panic is never a pass in the comparison: it is a bug of the engine, also when SQLite gives an error for the same statement.
 
-The program works in a stream. It writes the result of a statement before it reads the next line, and it holds one line and one result in memory, not the whole input.
+The program works in a stream. It writes the result of a statement before it reads the next line, and it holds one input line and the rows of one result in memory, not the whole input.
+It writes a result row by row, so the text of a result is in memory one line at a time.
 
 The exit code is 0 when each line was read, also when statements were errors or panics.
 It is 1 when a line is not UTF-8 or the input cannot be read, with a message on standard error. The output then stops with no `end` line for the current database.
-It is also 1 when the output cannot be written.
+It is 3 when the output cannot be written, with a message on standard error. Code 1 is only for the input, and code 2 is only for the usage line.
 
 An example input, where the fifth line is empty:
 

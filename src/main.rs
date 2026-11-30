@@ -34,7 +34,7 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("lekha: {}", error.message());
-                    ExitCode::from(1)
+                    ExitCode::from(error.exit_code())
                 }
             }
         }
@@ -68,7 +68,20 @@ enum RunError {
     Write(io::Error),
 }
 
+/// The exit code for an input that is not UTF-8 or cannot be read. It has no other use.
+const EXIT_INPUT: u8 = 1;
+
+/// The exit code for an output that cannot be written. Code 2 is the usage error.
+const EXIT_OUTPUT: u8 = 3;
+
 impl RunError {
+    fn exit_code(&self) -> u8 {
+        match self {
+            RunError::Read(..) | RunError::NotUtf8(_) => EXIT_INPUT,
+            RunError::Write(_) => EXIT_OUTPUT,
+        }
+    }
+
     fn message(&self) -> String {
         match self {
             RunError::Read(line, error) => format!("cannot read line {line} of the input: {error}"),
@@ -116,21 +129,19 @@ where
         let Ok(sql) = std::str::from_utf8(&line) else {
             return Err(RunError::NotUtf8(line_number));
         };
-        text.clear();
-        if sql.bytes().all(|byte| byte == b' ') {
+        let written = if sql.bytes().all(|byte| byte == b' ') {
             if current.take().is_none() {
                 continue;
             }
-            text.push_str("end\n");
+            output.write_all(b"end\n")
         } else {
             let database = current.get_or_insert_with(|| Current {
                 execute: new_database(),
                 panicked: false,
             });
-            statement_text(&mut text, database, sql);
-        }
-        output
-            .write_all(text.as_bytes())
+            write_statement(&mut output, &mut text, database, sql)
+        };
+        written
             .and_then(|()| output.flush())
             .map_err(RunError::Write)?;
     }
@@ -140,22 +151,34 @@ where
     output.flush().map_err(RunError::Write)
 }
 
-/// Adds the header line and the row lines of one statement to `out`.
-fn statement_text<E>(out: &mut String, database: &mut Current<E>, sql: &str)
+/// Writes the header line and the row lines of one statement to `output`. `line` is the
+/// buffer for one output line. Each row is written before the next one is formatted, so the
+/// text of a large result is never in memory as a whole.
+fn write_statement<W, E>(
+    output: &mut W,
+    line: &mut String,
+    database: &mut Current<E>,
+    sql: &str,
+) -> io::Result<()>
 where
+    W: Write,
     E: FnMut(&str) -> Outcome,
 {
     if database.panicked {
-        out.push_str("error skipped after a panic\n");
-        return;
+        return output.write_all(b"error skipped after a panic\n");
     }
     // The database is not used again after a panic, so a state that the panic left half
     // changed is never read.
     let outcome = catch_unwind(AssertUnwindSafe(|| (database.execute)(sql)));
+    let out = line;
+    out.clear();
     match outcome {
         Ok(Ok(rows)) => {
             let _ = writeln!(out, "ok {}", rows.len());
-            for row in &rows {
+            // Each row is dropped after its line, so the rows and their text do not add up.
+            for row in rows {
+                output.write_all(out.as_bytes())?;
+                out.clear();
                 for (index, value) in row.iter().enumerate() {
                     if index > 0 {
                         out.push('\t');
@@ -184,6 +207,7 @@ where
             out.push('\n');
         }
     }
+    output.write_all(out.as_bytes())
 }
 
 /// Adds `text` to `out` with one space for each newline and each tab.
@@ -563,5 +587,71 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn exit_code_1_is_only_for_the_input() {
+        let read = RunError::Read(1, io::Error::other("the disk is gone"));
+        assert_eq!(read.exit_code(), 1);
+        assert_eq!(RunError::NotUtf8(1).exit_code(), 1);
+        // Not 0, not 1 of the input and not 2 of the usage line.
+        let write = RunError::Write(io::Error::other("the pipe is closed"));
+        assert_eq!(write.exit_code(), 3);
+    }
+
+    /// An output that keeps the size of each write.
+    struct Sizes(Vec<usize>, Vec<u8>);
+
+    impl Write for Sizes {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0.push(buffer.len());
+            self.1.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_row_of_a_result_is_written_alone() {
+        let rows = |_: &str| -> Outcome {
+            Ok((0..1000)
+                .map(|n| vec![Value::Integer(n), Value::Text("hi".to_string())])
+                .collect())
+        };
+        let mut output = Sizes(Vec::new(), Vec::new());
+        run(&b"x\n"[..], &mut output, || rows).expect("no error");
+        let expected: String = (0..1000).map(|n| format!("int {n}\ttext 6869\n")).collect();
+        assert_eq!(
+            String::from_utf8(output.1).expect("the output is UTF-8"),
+            format!("ok 1000\n{expected}end\n")
+        );
+        // The header, each row and `end` are separate writes. The longest is the line of
+        // row 999, `int 999\ttext 6869\n`, with 18 bytes.
+        assert_eq!(output.0.len(), 1002);
+        assert_eq!(output.0.iter().max(), Some(&18));
+    }
+
+    #[test]
+    fn an_output_that_fails_inside_the_rows_stops_the_run() {
+        /// Takes the header line and no more.
+        struct OneLine(usize);
+        impl Write for OneLine {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                if self.0 > 1 {
+                    return Err(io::Error::other("the pipe is closed"));
+                }
+                Ok(buffer.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let result = run(&b"SELECT 1\nSELECT 2\n"[..], OneLine(0), engine_database);
+        assert!(matches!(result, Err(RunError::Write(_))), "{result:?}");
     }
 }

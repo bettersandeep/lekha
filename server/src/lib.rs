@@ -873,7 +873,9 @@ mod tests {
             "<label for=\"sql\">",
             // The box holds a script, and has room for 6 lines.
             "<textarea id=\"sql\" rows=\"6\" ",
-            ">SELECT 7 / 2, -7 / 2, 7 % -2</textarea>",
+            // On load, the box holds the example that makes a table and reads it with WHERE.
+            ">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), \
+             (3, 30); SELECT a, b FROM t WHERE b &gt; 10</textarea>",
             // The hint is on its own line below the button, as on the project page.
             "<p><button id=\"run\" type=\"button\">Run</button></p>\n\
              <p class=\"hint\">Run also starts with Ctrl + Enter, or Cmd + Enter on a Mac.</p>\n",
@@ -927,9 +929,10 @@ mod tests {
         for sql in examples(works) {
             assert!(query_json(&sql).starts_with(r#"{"ok":true"#), "{sql}");
         }
-        // The two examples with a table. The rows are the answer of SQLite 3.46.1.
+        // The two examples with a table: the first one and the last one.
+        // The rows are the answer of SQLite 3.46.1.
         assert_eq!(
-            examples(works)[10..],
+            [&examples(works)[0], &examples(works)[11]],
             [
                 "CREATE TABLE t(a INTEGER, b INTEGER); \
                  INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
@@ -940,20 +943,25 @@ mod tests {
             ]
         );
         assert_eq!(
-            query_json(&examples(works)[10]),
+            query_json(&examples(works)[0]),
             r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
         );
         assert_eq!(
             query_json(&examples(works)[11]),
             r#"{"ok":true,"rows":[["1","10"],["1","20"],["2","10"],["2","20"]]}"#
         );
-        // SQLite 3.46.1 gives 5 for the first one and 3 for the second one.
+        // On load, the box holds the first example that works.
+        assert_eq!(
+            between(PAGE_HTML, "autocomplete=\"off\">", "</textarea>"),
+            between(works, "<li><button type=\"button\">", "</button>")[..1]
+        );
+        // SQLite 3.46.1 gives 5 for the first one, and the rows 1 and 2 for the second one.
         assert_eq!(
             examples(not_built),
             [
                 "SELECT abs(-5)",
-                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1), (2), (3); \
-                 SELECT COUNT(*) FROM t"
+                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); \
+                 SELECT a FROM t ORDER BY a"
             ]
         );
         for sql in examples(not_built) {
@@ -961,10 +969,7 @@ mod tests {
         }
         assert_eq!(
             query_json(&examples(not_built)[1]),
-            concat!(
-                r#"{"ok":false,"error":"statement 3: the aggregate function COUNT is not "#,
-                r#"supported in a statement with a table"}"#
-            )
+            r#"{"ok":false,"error":"statement 3: unsupported syntax at Word(\"ORDER\")"}"#
         );
     }
 

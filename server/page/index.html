@@ -18,7 +18,7 @@
 <section aria-labelledby="try">
 <h2 id="try">Try it</h2>
 <label for="sql">SQL script: one statement, or more with a ; between them</label>
-<textarea id="sql" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off">SELECT 7 / 2, -7 / 2, 7 % -2</textarea>
+<textarea id="sql" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b &gt; 10</textarea>
 <p><button id="run" type="button">Run</button></p>
 <p class="hint">Run also starts with Ctrl + Enter, or Cmd + Enter on a Mac.</p>
 <p class="hint">"Run" sends the script to this server with POST /query. The server runs it on a new database and shows the rows of the last statement. It keeps nothing after the answer, so a table lives for one run.</p>
@@ -26,6 +26,7 @@
 <div id="result" role="status" aria-labelledby="result-title"></div>
 <h3>Examples that work</h3>
 <ul class="examples">
+<li><button type="button">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b &gt; 10</button></li>
 <li><button type="button">SELECT 7 / 2, -7 / 2, 7 % -2</button></li>
 <li><button type="button">SELECT 1 / 0, 5 % 0</button></li>
 <li><button type="button">SELECT 1 = NULL, NULL IS NULL, 2 &lt;&gt; 3</button></li>
@@ -36,14 +37,13 @@
 <li><button type="button">SELECT COUNT(*), COUNT(NULL), MAX(42)</button></li>
 <li><button type="button">SELECT CAST(2 + 3 * 4 AS INTEGER) AS answer</button></li>
 <li><button type="button">SELECT AVG(7), CAST(7 AS REAL) / 2, CAST(1 AS REAL) / 3</button></li>
-<li><button type="button">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b &gt; 10</button></li>
 <li><button type="button">CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); SELECT a, b FROM t CROSS JOIN u</button></li>
 </ul>
 <h3>Examples that are not built yet</h3>
 <p class="hint">The engine gives an error for each input that it does not support. It never gives a guess.</p>
 <ul class="examples">
 <li><button type="button">SELECT abs(-5)</button></li>
-<li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1), (2), (3); SELECT COUNT(*) FROM t</button></li>
+<li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); SELECT a FROM t ORDER BY a</button></li>
 </ul>
 <h3>Without a browser</h3>
 <p class="hint">Send a SQL script as the body of POST /query. The answer is JSON, with the rows of the last statement.</p>

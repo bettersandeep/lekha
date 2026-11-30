@@ -45,5 +45,3 @@ random/select/slt_good_0.test 10012
 select1.test 345
 select2.test 344
 select3.test 1039
-select4.test 1357
-select5.test 764

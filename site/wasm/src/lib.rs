@@ -237,7 +237,7 @@ mod tests {
                 .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
                 .collect()
         };
-        assert_eq!(examples(works).len(), 15);
+        assert_eq!(examples(works).len(), 16);
         for sql in examples(works) {
             assert!(answer(sql.as_bytes()).starts_with(r#"{"ok":true"#), "{sql}");
         }
@@ -292,13 +292,15 @@ mod tests {
             between(page, "autocomplete=\"off\">", "</textarea>"),
             between(works, "<li><button type=\"button\">", "</button>")[..1]
         );
-        // SQLite 3.46.1 gives 4 for the first one, and the row 2 for the second one.
+        // SQLite 3.46.1 gives 4 for the first one, the row 2 for the second one, and no row
+        // and no error for the third one.
         assert_eq!(
             examples(not_built),
             [
                 "SELECT 1 << 2",
                 "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
-                 UPDATE t SET a = 2; SELECT a FROM t"
+                 UPDATE t SET a = 2; SELECT a FROM t",
+                "SAVEPOINT s"
             ]
         );
         for sql in examples(not_built) {
@@ -307,6 +309,26 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    /// The example of the page with a transaction. SQLite 3.46.1 gives the count 1: the
+    /// `ROLLBACK` undoes the two rows of the transaction. The section `mod transaction` of
+    /// `docs/sqlite-measurements.md` has the measurement.
+    #[test]
+    fn example_of_the_page_with_a_transaction() {
+        let page = include_str!("../../index.html");
+        let (works, _) = page
+            .split_once("<h3>Examples that are not built yet</h3>")
+            .unwrap();
+        let sql = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; \
+                   INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t";
+        let examples = between(works, "<li><button type=\"button\">", "</button>");
+        assert_eq!(examples.last(), Some(&sql));
+        assert_eq!(answer(sql.as_bytes()), r#"{"ok":true,"rows":[["1"]]}"#);
+        assert_eq!(
+            answer(b"SAVEPOINT s"),
+            r#"{"ok":false,"error":"unsupported syntax at Word(\"SAVEPOINT\")"}"#
+        );
     }
 
     // Each text is the answer of SQLite 3.46.1 for `SELECT CAST(<expr> AS TEXT)`.

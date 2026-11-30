@@ -41,12 +41,14 @@
 <li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); SELECT a FROM t ORDER BY 1</button></li>
 <li><button type="button">CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); SELECT a, b FROM t CROSS JOIN u</button></li>
 <li><button type="button">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10</button></li>
+<li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t</button></li>
 </ul>
 <h3>Examples that are not built yet</h3>
 <p class="hint">The engine gives an error for each input that it does not support. It never gives a guess.</p>
 <ul class="examples">
 <li><button type="button">SELECT 1 &lt;&lt; 2</button></li>
 <li><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); UPDATE t SET a = 2; SELECT a FROM t</button></li>
+<li><button type="button">SAVEPOINT s</button></li>
 </ul>
 <h3>Without a browser</h3>
 <p class="hint">Send a SQL script as the body of POST /query. The answer is JSON, with the rows of the last statement.</p>

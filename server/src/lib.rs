@@ -925,7 +925,7 @@ mod tests {
                 .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
                 .collect()
         };
-        assert_eq!(examples(works).len(), 15);
+        assert_eq!(examples(works).len(), 16);
         for sql in examples(works) {
             assert!(query_json(&sql).starts_with(r#"{"ok":true"#), "{sql}");
         }
@@ -980,13 +980,15 @@ mod tests {
             between(PAGE_HTML, "autocomplete=\"off\">", "</textarea>"),
             between(works, "<li><button type=\"button\">", "</button>")[..1]
         );
-        // SQLite 3.46.1 gives 4 for the first one, and the row 2 for the second one.
+        // SQLite 3.46.1 gives 4 for the first one, the row 2 for the second one, and no row
+        // and no error for the third one.
         assert_eq!(
             examples(not_built),
             [
                 "SELECT 1 << 2",
                 "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
-                 UPDATE t SET a = 2; SELECT a FROM t"
+                 UPDATE t SET a = 2; SELECT a FROM t",
+                "SAVEPOINT s"
             ]
         );
         for sql in examples(not_built) {
@@ -1010,6 +1012,25 @@ mod tests {
                 .collect()
         };
         assert_eq!(list(PAGE_HTML), list(site));
-        assert_eq!(list(site).len(), 17);
+        assert_eq!(list(site).len(), 19);
+    }
+
+    /// The example of the page with a transaction. SQLite 3.46.1 gives the count 1: the
+    /// `ROLLBACK` undoes the two rows of the transaction. The section `mod transaction` of
+    /// `docs/sqlite-measurements.md` has the measurement.
+    #[test]
+    fn page_example_with_a_transaction() {
+        let (works, _) = PAGE_HTML
+            .split_once("Examples that are not built yet")
+            .unwrap();
+        let sql = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; \
+                   INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t";
+        let examples = between(works, "<li><button type=\"button\">", "</button>");
+        assert_eq!(examples.last(), Some(&sql));
+        assert_eq!(query_json(sql), r#"{"ok":true,"rows":[["1"]]}"#);
+        assert_eq!(
+            query_json("SAVEPOINT s"),
+            r#"{"ok":false,"error":"unsupported syntax at Word(\"SAVEPOINT\")"}"#
+        );
     }
 }

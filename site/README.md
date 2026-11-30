@@ -15,6 +15,8 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
 - `test_make_journey.py`: the test of `make_journey.py`.
 - `test_build.py`: the test of `build.sh`.
   It uses no `git` program.
+- `test_site_text.py`: a test of texts in `site.js`.
+  It reads the file as text and does not run it.
 - `challenges.json`: the days of the hackathon.
   A person edits it.
 - `test_run_order.html`: the test of the order of the runs on the page.
@@ -63,13 +65,19 @@ A merge of a pull request is a commit with the subject `Merge pull request #<n> 
 The first line of its body is the title of the pull request.
 The pass count is the sum of the counts of all lines of `tests/slt/baseline.txt` at that commit, and 0 when the file is not there.
 The time is the commit time of the merge, in UTC.
+`files` is the number of lines of `tests/slt/baseline.txt` at that commit, and 0 when the file is not there.
+Each line is one test file of the measure.
+`measure_changed` is true when `files` is not the same as for the merge before it in the list.
+For the first merge of the list, it is true when `files` is more than 0.
+A merge that adds a test file makes the pass count higher when the engine passes some of its records already.
+That is not a gain of the engine, and `measure_changed` tells the page so.
 The same history gives the same file, byte for byte.
 
 ```
 {
  "generated_from_commit": "<commit>",
  "merges": [
-  {"pr": 3, "title": "<title>", "merged_at": "<YYYY-MM-DDTHH:MM:SSZ>", "passed": 0}
+  {"pr": 3, "title": "<title>", "merged_at": "<YYYY-MM-DDTHH:MM:SSZ>", "passed": 0, "files": 0, "measure_changed": false}
  ]
 }
 ```
@@ -91,12 +99,28 @@ The section has three parts:
 
 - A chart, as an inline SVG: one step for each merge, with the pass count as the height.
   A large full diamond is a merge that raised the score, and a small open circle is a merge that did not.
+  A full square is a merge with `measure_changed`: it added a test file to the measure, so more records are counted.
+  It is a square also when the pass count went up, and it does not count in the sentence that says how many merges raised the score.
+  The text below the chart explains the square.
   Each mark has the pull request, its title and its pass count as a `<title>` and as an `aria-label`.
+  For a square, that text also says that the merge added a test file to the measure.
   `site.js` draws the chart for the width of the page, and draws it again when the width changes.
 - A table with one row for each day of `challenges.json`.
   Its last column is the pass count after the newest pull request of that day that is in `journey.json`.
   A pull request that is not in `journey.json` is a link, and does not count.
 - A closed `<details>` element with the list of all merges.
+  The column "Change" names a merge with `measure_changed` as one that added a test file to the measure.
+
+A merge with `measure_changed` and fewer `files` than the merge before it took a test file out of the measure.
+The mark is the same square, and its text and the list say "took a test file out of the measure".
+When the list has such a merge, the text below the chart says that a square added a test file or took one out, and that the text of each square says which.
+
+A `journey.json` from before the fields `files` and `measure_changed` has none of them.
+The page still draws the chart: each merge is a diamond or a circle, and the text below the chart does not name the square.
+A file with only one of the two fields also gives the chart.
+Only `measure_changed: true` makes a merge a square.
+A merge without it is a diamond or a circle, also when it has `files`.
+A square with no `files`, or with no `files` for the merge before it, has the text "added a test file to the measure".
 
 When one of the two files does not load, or is not in this form, the section says "The history did not load."
 Each text of the two files goes into the page as text.

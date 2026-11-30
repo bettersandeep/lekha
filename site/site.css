@@ -218,6 +218,11 @@ td {
   fill: var(--back);
   stroke: var(--dim);
 }
+/* A merge that changed the test files of the measure is a full square. */
+.chart .measure {
+  fill: var(--text);
+  stroke: var(--back);
+}
 /* The area of one merge that the mouse can point at. */
 .chart .hit {
   fill: var(--dim);
@@ -251,6 +256,11 @@ td {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow-wrap: normal;
+}
+/* The change of a merge that changed the measure: a number and a text, so the lines can break. */
+.journey td.measure {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .journey .pr {
   white-space: nowrap;

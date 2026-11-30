@@ -194,7 +194,10 @@ It is not in `CHECKS`, because it needs two containers and more mounts than the 
 ### The whole suite
 
 After the comparison with SQLite, the runner runs one more check, `full suite`.
-It runs `tests/slt.rs` of the clone on the 622 files of SQLite's whole sqllogictest suite.
+It runs `tests/slt.rs` of the clone on 618 of the 622 files of SQLite's whole sqllogictest suite.
+Four files of the suite are not in the list: `random/expr/slt_good_1.test`, `random/expr/slt_good_2.test`, `random/select/slt_good_1.test` and `random/select/slt_good_2.test`.
+They are the files that no agent sees: the check of `.claude/skills/unseen-check/` and the main session keep them for that.
+A container that runs the code of an agent never gets them, so the runner refuses a suite folder that has them.
 `yt check` does not run it. `yt fullsuite` runs it.
 
 - The files are in the folder `slt-suite/` of the state directory, outside each clone, with their paths below `test/` of the source, for example `slt-suite/index/view/10/slt_good_0.test`.
@@ -537,7 +540,7 @@ The path can have only letters, digits and `_ @ % + = : . / -`.
 With white space, a quote or a different special character in the real path, the runner does not start: it exits with code 2 and writes nothing to GitHub.
 
 - `tick.log`: the output of each tick from launchd.
-- `slt-suite/`: the 622 files of the whole sqllogictest suite. See "The whole suite".
+- `slt-suite/`: 618 of the 622 files of the whole sqllogictest suite. See "The whole suite".
 - `runs/<branch>-<UTC time>/run.log`: each command of one run, with its exit code and output, and UTC times.
 - `runs/<branch>-<UTC time>/agent-prompt-<k>.md` and `agent-report-<k>.md`: the prompt and the report of agent start `<k>`.
 - `runs/<branch>-<UTC time>/input/`: the files that the agent can read, which are the output of a failed check and the open findings of a Qodo review.
@@ -570,7 +573,7 @@ The comparison with SQLite also mounts `lekha-bin/` and `compare/` of the run di
 | `yt check` | The build checks of the runner: format, clippy and the tests of the engine crate, of `server/` and of `site/wasm/`, the Python tests of `site/`, and the Python tests of `yantra/`. See "The build checks". Then the comparison with SQLite, as `yt compare 20`. |
 | `yt failures <n>` | The first `<n>` failing test records. `<n>` must be digits. |
 | `yt compare <n>` | The two containers of the comparison with SQLite, with `--show <n>`. `<n>` must be digits. See "The comparison with SQLite". |
-| `yt fullsuite` | The harness on the 622 files of the whole suite, with the counts of `tests/slt/fullsuite.txt` of the clone. See "The whole suite". |
+| `yt fullsuite` | The harness on 618 of the 622 files of the whole suite, with the counts of `tests/slt/fullsuite.txt` of the clone. See "The whole suite". |
 | `yt sqlite <file>` | Runs each line of `<file>` as one statement in the real SQLite, in one in-memory database. `<file>` must be a regular file inside the clone. |
 | `yt status` | `git status --porcelain` of the clone. |
 | `yt diff` | `git diff` of the clone. |

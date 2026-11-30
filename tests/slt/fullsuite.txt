@@ -355,7 +355,6 @@ random/aggregates/slt_good_97.test 9989
 random/aggregates/slt_good_98.test 9976
 random/aggregates/slt_good_99.test 9988
 random/expr/slt_good_0.test 10012
-random/expr/slt_good_1.test 10012
 random/expr/slt_good_10.test 10012
 random/expr/slt_good_100.test 10012
 random/expr/slt_good_101.test 10012
@@ -386,7 +385,6 @@ random/expr/slt_good_16.test 10012
 random/expr/slt_good_17.test 10012
 random/expr/slt_good_18.test 10012
 random/expr/slt_good_19.test 10012
-random/expr/slt_good_2.test 10012
 random/expr/slt_good_20.test 10012
 random/expr/slt_good_21.test 10012
 random/expr/slt_good_22.test 10012
@@ -489,7 +487,6 @@ random/groupby/slt_good_7.test 9912
 random/groupby/slt_good_8.test 9875
 random/groupby/slt_good_9.test 9661
 random/select/slt_good_0.test 10012
-random/select/slt_good_1.test 10012
 random/select/slt_good_10.test 10011
 random/select/slt_good_100.test 10012
 random/select/slt_good_101.test 10012
@@ -527,7 +524,6 @@ random/select/slt_good_16.test 10012
 random/select/slt_good_17.test 10012
 random/select/slt_good_18.test 10012
 random/select/slt_good_19.test 10011
-random/select/slt_good_2.test 10012
 random/select/slt_good_20.test 10012
 random/select/slt_good_21.test 10012
 random/select/slt_good_22.test 10010

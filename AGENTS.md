@@ -32,7 +32,7 @@ To see the first 20 failing test records with the SQL, the expected result and t
 SLT_FAILURES=20 cargo test --test slt -- --nocapture
 ```
 
-To run the harness on SQLite's whole sqllogictest suite, with the 622 files of `tests/slt/FULLSUITE.SHA256` in a folder outside the repo:
+To run the harness on SQLite's whole sqllogictest suite, with the 618 files of `tests/slt/FULLSUITE.SHA256` in a folder outside the repo:
 
 ```
 SLT_DIR=<folder> SLT_BASELINE=tests/slt/fullsuite.txt cargo test --release --test slt -- --exact slt --nocapture
@@ -100,7 +100,7 @@ The runner never merges.
 4. Build, lint and tests: `cargo fmt --check`, `cargo clippy` with warnings as errors, and `cargo test` pass.
 5. Score: the test prints the exact number that is in `tests/slt/baseline.txt`, and the number does not go down.
 6. Comparison: the Rust image builds `target/release/lekha`, and `ci/compare/compare.py` of the base branch compares it with SQLite, with `--check tests/compare/baseline.txt --show 20`. It exits with 0, and for each group `agree` is not lower and `wrong` is not higher than in `tests/compare/baseline.txt` of the base branch.
-7. Full suite: the harness of the change runs on the 622 files of SQLite's whole sqllogictest suite, which the runner keeps outside each clone and checks against `tests/slt/FULLSUITE.SHA256` of the base branch. Each count is equal to `tests/slt/fullsuite.txt` of the change and not lower than in `tests/slt/fullsuite.txt` of the base branch.
+7. Full suite: the harness of the change runs on 618 of the 622 files of SQLite's whole sqllogictest suite, which the runner keeps outside each clone and checks against `tests/slt/FULLSUITE.SHA256` of the base branch. Each count is equal to `tests/slt/fullsuite.txt` of the change and not lower than in `tests/slt/fullsuite.txt` of the base branch.
 8. Review: the Qodo review of the head commit is complete. The runner reads Qodo's review record, not the text of its comment.
 9. Findings: each open `action_required` and `remediation_recommended` finding is fixed. There are at most 2 fix rounds for one ticket: failed checks, findings of the local review and findings of the pull request review use the same 2 rounds. So the agent starts at most 3 times. Each commit is a commit by the runner.
 10. Open `informational` findings and `dismissed` findings are listed for the person. The runner does not fix them.

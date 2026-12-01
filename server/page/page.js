@@ -21,8 +21,16 @@ function isAnswer(value) {
   );
 }
 
+// The time of the engine from the header Server-Timing of POST /query: "engine;dur=0.412".
+// Returns the number as the server wrote it, with 3 decimals, or null when it is not there.
+function engineTime(header) {
+  const match = /(?:^|,)\s*engine;dur=(\d+\.\d{3})\s*(?:,|$)/.exec(header ?? "");
+  return match === null ? null : match[1];
+}
+
 // Sends the SQL to this server.
-// Returns { answer, ms } with an answer of POST /query,
+// Returns { answer, ms, engine } with an answer of POST /query, the milliseconds of the whole
+// request and the time of the engine (null when the header is missing),
 // or { reason } when the server did not answer.
 async function ask(text) {
   // The server refuses a body that is too long from the headers and closes the connection.
@@ -55,7 +63,7 @@ async function ask(text) {
       return { reason: "the response was not JSON" };
     }
     if (!isAnswer(answer)) return { reason: "the response was not in the expected form" };
-    return { answer, ms };
+    return { answer, ms, engine: engineTime(response.headers.get("Server-Timing")) };
   } catch (error) {
     const reason = late
       ? `no answer in ${TIMEOUT_MS / 1000} seconds`
@@ -75,24 +83,42 @@ function paragraph(className, text) {
   return p;
 }
 
-// Shows the answer of the engine: the rows as a table, or the error as text.
-function show(answer, ms) {
+// The line above the rows of a result: "1 row", or "<n> rows" for each other count, also "0 rows".
+// The same as site/site.js.
+function rowCount(n) {
+  return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;
+}
+
+// The line below an answer: who answered, the time of the engine, and the time of the whole
+// request. Without the header, only the time of the whole request.
+function timeNote(engine, ms) {
+  const took = engine === null ? "" : ` The engine took ${engine} ms.`;
+  return `Answered by the Raspberry Pi.${took} The whole request took ${ms} ms.`;
+}
+
+// Shows the answer of the engine: a line with the row count and the rows as a table,
+// or the error in a box of its own.
+function show(answer, ms, engine) {
   const parts = [];
   if (!answer.ok) {
     parts.push(paragraph("error", `Error: ${answer.error}`));
   } else {
-    const table = document.createElement("table");
-    for (const row of answer.rows) {
-      const tr = table.insertRow();
-      for (const value of row) {
-        const td = tr.insertCell();
-        td.textContent = value ?? "NULL";
-        if (value === null) td.className = "null";
+    parts.push(paragraph("count", rowCount(answer.rows.length)));
+    // A result with no row has no table, so the line "0 rows" is the whole answer.
+    if (answer.rows.length > 0) {
+      const table = document.createElement("table");
+      for (const row of answer.rows) {
+        const tr = table.insertRow();
+        for (const value of row) {
+          const td = tr.insertCell();
+          td.textContent = value ?? "NULL";
+          if (value === null) td.className = "null";
+        }
       }
+      parts.push(table);
     }
-    parts.push(table);
   }
-  parts.push(paragraph("hint source", `The request took ${ms} ms.`));
+  parts.push(paragraph("hint source", timeNote(engine, ms)));
   result.replaceChildren(...parts);
 }
 
@@ -107,7 +133,7 @@ async function run() {
     result.replaceChildren(paragraph("error", `The server did not answer: ${reply.reason}.`));
     return;
   }
-  show(reply.answer, reply.ms);
+  show(reply.answer, reply.ms, reply.engine);
 }
 
 document.getElementById("run").addEventListener("click", run);

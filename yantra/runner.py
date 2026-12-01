@@ -11,6 +11,8 @@ Standard library only. Exit codes of run and tick: 0 ready for a human,
 GitHub failed. yantra/README.md has the flow.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -55,6 +57,17 @@ LOCAL_REVIEW_LIMIT_S = 10 * 60
 LOCAL_REVIEW_FULL_TRIES = 3
 # The wait in seconds before the 2nd and the 3rd try with --full. A test sets them to 0.
 LOCAL_REVIEW_WAITS_S = (60, 120)
+# One Qodo local review at a time on this machine, across all lanes (#233): when two lanes ask for a local review of
+# this repo at the same time, Qodo ends the first one as `superseded`, not complete. Each lane has its own state
+# directory (YANTRA_STATE) and its own lock, so this lock is one file outside them, the same for each lane.
+# This is the one place of its path. yantra/README.md names it. The tests set it to a file in a temporary folder.
+REVIEW_LOCK = os.path.expanduser("~/.local/state/yantra-review.lock")
+# The longest wait for REVIEW_LOCK: two other lanes, each with one try at LOCAL_REVIEW_LIMIT_S, and a margin.
+REVIEW_LOCK_WAIT_S = 30 * 60
+REVIEW_LOCK_POLL_S = 2  # a run that waits tries the lock again after this number of seconds
+# After the kill of a command at its time limit: the longest wait for the end of its output. A child that left the
+# process group can keep a pipe open, and it must not hold the run, or REVIEW_LOCK.
+KILL_DRAIN_S = 30
 RUST_IMAGE = "yantra-rust:1.96.1"
 GUARD_IMAGE = "golang:1.23"
 GUARD_TOOLS = "command -v git && command -v sha256sum && command -v python3"  # what ci/guard.sh calls in GUARD_IMAGE
@@ -1256,11 +1269,73 @@ def sh(cmd, cwd=None, timeout=300, env=None):
             os.killpg(done.pid, signal.SIGKILL)
         except OSError:
             pass
-        done.communicate()
+        drain(done)
         if isinstance(stop, subprocess.TimeoutExpired):
             return 124, "", "timeout after %d seconds" % timeout
         raise
     return done.returncode, out, err
+
+
+def drain(done):
+    """After the kill of the process group of done: wait for the end of its output, at most KILL_DRAIN_S seconds.
+
+    A child that left the group (setsid) keeps the pipes open, and a wait with no limit would wait for its end (#233).
+    After the limit the runner closes its side of the pipes and goes on.
+    """
+    try:
+        done.communicate(timeout=KILL_DRAIN_S)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    for pipe in (done.stdout, done.stderr):
+        if pipe:
+            pipe.close()
+    try:
+        done.wait(timeout=KILL_DRAIN_S)  # the process itself got SIGKILL: this only collects it
+    except subprocess.TimeoutExpired:
+        pass
+
+
+@contextlib.contextmanager
+def review_lock(log, what):
+    """Hold REVIEW_LOCK, the lock of the Qodo local review of each lane of this machine, for the block (#233).
+
+    The lock is a flock on a file descriptor of this process. The descriptor is not inheritable (O_CLOEXEC, PEP 446),
+    and subprocess closes the others, so no process that the review starts holds the lock, and the system lets it go
+    when this process dies. The wait has the limit REVIEW_LOCK_WAIT_S, then NeedsHuman with the path of the file.
+    log: Run.log. A wait that is longer than 0 seconds goes to it, after `what`.
+    """
+    try:
+        os.makedirs(os.path.dirname(REVIEW_LOCK), exist_ok=True)
+        fd = os.open(REVIEW_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        raise NeedsHuman("the runner cannot open the lock file %s of the Qodo local review: %s" % (REVIEW_LOCK, error))
+    try:
+        started = time.monotonic()
+        waited = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:  # another lane reviews now
+                waited = True
+            except OSError as error:
+                raise NeedsHuman("the runner cannot take the lock file %s of the Qodo review: %s" % (REVIEW_LOCK, error))
+            left = REVIEW_LOCK_WAIT_S - (time.monotonic() - started)
+            if left <= 0:
+                note = (
+                    "the Qodo local review waited %g seconds for the lock file %s, and another lane still holds it. "
+                    "Two local reviews at the same time end the first one as `superseded`, so the review did not run."
+                    % (REVIEW_LOCK_WAIT_S, REVIEW_LOCK)
+                )
+                log("%s: %s" % (what, note))
+                raise NeedsHuman(note)
+            time.sleep(min(REVIEW_LOCK_POLL_S, left))
+        if waited:
+            log("%s: waited %.1f seconds for the lock file %s" % (what, time.monotonic() - started, REVIEW_LOCK))
+        yield
+    finally:
+        os.close(fd)  # this lets the lock go
 
 
 def gh_json(args):
@@ -1897,11 +1972,17 @@ class Run:
             tries += 1
             full_tries += full
             what = "local review %d, try %d, %s" % (number, tries, "with --full" if full else "without --full")
-            started = time.time()
-            code, out, err = self.sh(
-                local_review_command(self.issue["url"], context, full=full), cwd=copy, timeout=LOCAL_REVIEW_LIMIT_S, env=env
-            )
-            seconds = time.time() - started
+            # One review at a time across all lanes. The wait for the lock is not part of LOCAL_REVIEW_LIMIT_S or of the
+            # seconds of the try, and the waits between the tries are outside the lock.
+            with review_lock(self.log, what):
+                started = time.time()
+                code, out, err = self.sh(
+                    local_review_command(self.issue["url"], context, full=full),
+                    cwd=copy,
+                    timeout=LOCAL_REVIEW_LIMIT_S,
+                    env=env,
+                )
+                seconds = time.time() - started
             try:
                 # A result that is not complete runs again, with any exit code: it is never read, and only a
                 # complete result with exit code 0 lets the run go on. A complete result with another exit code is an error.

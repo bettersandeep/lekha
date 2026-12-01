@@ -354,6 +354,18 @@ After each agent start the runner kills each process that the agent left behind.
 - Qodo runs with the environment of the agent: the GitHub tokens of the runner are not in it.
 - The time limit is 10 minutes.
   One review took 8 to 51 seconds in the tests.
+  After the time limit, the runner kills the process group of the review and waits at most `KILL_DRAIN_S` (30) seconds for its output.
+  A child that left the group and keeps a pipe open cannot hold the run or the review lock.
+- One local review runs at a time on this Mac, across all lanes (ticket #233).
+  When two lanes ask Qodo for a local review of this repo at the same time, Qodo ends the first one as `superseded`, and its result is not complete.
+  - Before each try of `qodo review`, the runner takes an exclusive lock (`flock`) on the file `~/.local/state/yantra-review.lock`, and it lets the lock go when the try ends.
+    The path is `REVIEW_LOCK` in `runner.py`, its one place. It does not depend on `YANTRA_STATE`, so each lane uses the same file.
+  - Only the runner process holds the lock. `qodo review` and its children do not get the file descriptor, so when the runner dies, the system lets the lock go at once, also when the review still runs.
+  - The waits between the tries with `--full` are outside the lock, so another lane can review in them.
+  - The wait for the lock does not count toward the time limit of the review. When the runner waited, `run.log` has the line `local review <n>, try <k>, ...: waited <s> seconds for the lock file <path>`.
+  - The wait has the limit `REVIEW_LOCK_WAIT_S` (30 minutes: two other lanes, each with one try at its time limit, and a margin).
+    At the limit, the run ends `needs-human` with no commit, and the note names the lock file.
+  - The tests use a lock file in a temporary folder, never the one of the Mac, so a lane that runs cannot make a test wait.
 - The first review of a run has `--full`, so that no result of an older run of the ticket counts.
 - A result is not complete when `finding_state.complete` or `meta.coverage.complete` is not `true`.
   Such a result is never read: it is never clean, and none of its findings counts as open or as fixed.
@@ -641,6 +653,7 @@ A lock with a dead pid is taken over.
 A run releases only the lock that has its own pid.
 When the state directory is lost during a run, the run puts its lock back with the next log line.
 If a later tick took a new lock before that, the run leaves that lock and writes this to its log.
+That lock is one for each state directory. The Qodo local review has one more lock, `~/.local/state/yantra-review.lock`, for all of them: section "The local review".
 
 To start a ticket, put the label `agent-go` on it.
 

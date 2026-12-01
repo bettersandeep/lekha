@@ -14,7 +14,9 @@ from the checkout of the runner, not from the clone of a run.
 Inputs of the check of the test code, read only when the pull request changes test code:
 - GITHUB_EVENT_PATH: the JSON of the event. `pull_request.body` is the body of the pull request.
 - GUARD_TICKET_FILE: a JSON file `{"number": <n>, "body": <text>}` with the ticket. The runner writes it.
-  Without it the guard reads the issue with `gh api repos/$GITHUB_REPOSITORY/issues/<n>`, with GH_TOKEN.
+  Without it the guard reads the issue with `gh api repos/$GITHUB_REPOSITORY/issues/<n>`, with GH_TOKEN. That issue
+  counts only when its author_association is OWNER, MEMBER or COLLABORATOR.
+- GUARD_SKIP_TICKET=1: read no ticket, and list the changes. Only the fast signal of ci.yml sets it.
 """
 import ast
 import json
@@ -34,6 +36,11 @@ COUNT_FILES = (
 MAY_CHANGE = "Tests that may change:"
 # The rest of that line: names in backticks, with commas between them, and an optional full stop at the end.
 NAME_LIST = re.compile(r"\s*`[^`\s]+`(?:\s*,\s*`[^`\s]+`)*\s*\.?\s*")
+# The ticket of `Closes #<n>` counts only when its author has access to the repo (the field author_association of GitHub).
+TRUSTED_AUTHORS = ("OWNER", "MEMBER", "COLLABORATOR")
+# GUARD_SKIP_TICKET=1: the guard reads no ticket. Only the fast signal of ci.yml sets it, because that job runs the
+# guard.sh of the pull request and gets no token. guard.yml and the runner never set it.
+SKIP_TICKET = "GUARD_SKIP_TICKET"
 CLOSES = re.compile(r"(?<!\w)closes\s+#(\d+)\b", re.IGNORECASE)
 FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 
@@ -470,6 +477,7 @@ def changed_tests(path, read):
     base does not have, for example a new test class, are new code too. ValueError when the guard cannot read a file.
     A `#[cfg(test)] mod <name>;` of the base that is gone or changed in a file that is not all test code gives None too:
     without it the tests of the file that it declares stop running, and that file shows no change.
+    In Python, a new function after a base function of the same name replaces it, so it gives the base name too.
     """
     kind = language(path)
     base = read("base", path)
@@ -496,7 +504,22 @@ def changed_tests(path, read):
         changes.append((path, None, "outside"))
     if any(new_mods.get(name) != text for name, text in old_mods.items()):
         changes.append((path, None, "module"))
+    if kind == "python":
+        # A later `def` with the same name in the same class or module replaces the earlier one at run time. So a
+        # base function that the head has more times than the base has changed, also when its own text did not.
+        # (Rust: the compiler rejects two functions with one name in one scope.)
+        reported = {name for _, name, _ in changes}
+        for name in sorted(old_functions):
+            if "#" in name or name in reported:
+                continue
+            if count_names(new_functions, name) > count_names(old_functions, name):
+                changes.append((path, name, "shadowed"))
     return changes
+
+
+def count_names(functions, name):
+    """How many times a function of that name is in functions: as name, name#2, name#3 ..."""
+    return sum(1 for key in functions if key == name or key.startswith(name + "#"))
 
 
 def test_changes(paths, read):
@@ -533,6 +556,7 @@ def listing(changes):
         "outside": "a line of test code outside a function changed",
         "module": "a `#[cfg(test)] mod <name>;` of the base is gone or changed, so the tests of the file that it declares can stop",
         "failed": "it fails on the code of the candidate",
+        "shadowed": "a new function with the same name comes after it and replaces it at run time",
     }
     return "\n".join(
         "- `%s` in %s: %s" % (name, path, words[what]) if name else "- `%s`: %s" % (path, words[what]) for path, name, what in changes
@@ -587,6 +611,14 @@ def ticket_body(number):
     issue = json.loads(done.stdout.decode("utf-8", "replace"))
     if "pull_request" in issue:
         raise RuntimeError("#%d is a pull request, not a ticket" % number)
+    # Any GitHub user can open an issue. Only an issue of a person with access to the repo can allow a change of
+    # test code, and only such a person (or its author) can edit its body.
+    association = issue.get("author_association")
+    if association not in TRUSTED_AUTHORS:
+        raise RuntimeError(
+            "ticket #%d is by %s (author_association %s). Only a ticket of the owner, a member or a collaborator can "
+            "name tests that may change" % (number, (issue.get("user") or {}).get("login") or "an unknown user", association)
+        )
     return issue.get("body") or ""
 
 
@@ -602,6 +634,12 @@ def check_tests(changes, body, read_ticket):
         ]
     if len(numbers) > 1:
         return ["guard: this pull request changes test code, and its body closes more than one ticket: %s" % ", ".join("#%d" % n for n in numbers)]
+    if read_ticket is None:
+        print(
+            "guard: the ticket is not read here (%s=1). The guard of guard.yml checks these changes against ticket #%d:\n%s"
+            % (SKIP_TICKET, numbers[0], listing(changes))
+        )
+        return []
     try:
         names, errors = may_change(read_ticket(numbers[0]))
     except (OSError, ValueError, RuntimeError) as error:
@@ -624,14 +662,19 @@ def main(argv):
     base = argv[1]
     problems = []
     try:
-        for path, columns in COUNT_FILES:
-            problems += check_counts(path, columns, show(base, path), show("HEAD", path))
+        # The counts are compared with the merge base, not with the tip of the base branch. A count that the base
+        # branch raised after the fork is no change of this pull request, and git keeps it in the merge. A count line
+        # that both sides changed is a conflict, and its resolution is a new head that is judged again.
         fork = must_git("merge-base", base, "HEAD").strip()
+        for path, columns in COUNT_FILES:
+            problems += check_counts(path, columns, show(fork, path), show("HEAD", path))
         changed = must_git("-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", "%s...HEAD" % base)
         revs = {"base": fork, "head": "HEAD"}
         try:
             changes = test_changes([path for path in changed.split("\0") if path], lambda side, path: show(revs[side], path))
-            problems += check_tests(changes, pull_request_body() if changes else "", ticket_body)
+            # The fast signal of ci.yml runs the guard.sh of the pull request, so it gets no token, and it reads no ticket.
+            read_ticket = None if os.environ.get(SKIP_TICKET) == "1" else ticket_body
+            problems += check_tests(changes, pull_request_body() if changes else "", read_ticket)
         except ValueError as error:
             problems.append("guard: the guard cannot read the test code: %s" % error)
     except (OSError, RuntimeError) as error:

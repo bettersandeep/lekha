@@ -237,15 +237,19 @@ FULLSUITE_SCRIPT = (
 )
 # The check for a ticket that changes yantra/: the Python tests of yantra/ of origin/main on the yantra/ of the candidate.
 # A ticket can change the tests of yantra/ that judge it. The tests of origin/main are the tests before that change.
-# Where the code comes from at run time (rule 6 of AGENTS.md): the files test_*.py and testdata/ of yantra/ of origin/main,
-# which Run.main_tests writes to `main-tests/` of the run directory. The candidate gives each other file.
+# Where the code comes from at run time (rule 6 of AGENTS.md): the files test_*.py and the folders testdata/ of yantra/ of
+# origin/main, at each depth, and the __init__.py of each package below yantra/ that holds such a test, which Run.main_tests
+# writes to `main-tests/` of the run directory. The script removes each test_*.py and testdata/ of the candidate, at each
+# depth, so a test of a package runs from origin/main too. The candidate gives each other file.
 # -v: the summary of unittest then names each test that failed, with `FAIL: <test> (<module>.<class>.<test>)`.
 MAIN_TESTS_CHECK = "tests of yantra/ of origin/main"
 MAIN_TESTS_SCRIPT = (
-    COPY + "rm -rf yantra/testdata && rm -f yantra/test_*.py && cp -R /main/. yantra/ && "
+    COPY + "find yantra -type d -name testdata -prune -exec rm -rf {} + && "
+    "find yantra -type f -name 'test_*.py' -exec rm -f {} + && cp -R /main/. yantra/ && "
     "python3 -m unittest discover -s yantra -p 'test_*.py' -v"
 )
-UNITTEST_FAILED = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)", re.MULTILINE)
+# The first group has dots for a module of a package that did not import: `ERROR: pkg.test_x (unittest.loader._FailedTest.pkg.test_x)`.
+UNITTEST_FAILED = re.compile(r"^(?:FAIL|ERROR): ([\w.]+) \(([\w.]+)\)", re.MULTILINE)
 # `yt sqlite`: each line of the file is one statement for one in-memory database.
 SQLITE_PY = """import sqlite3, sys
 db = sqlite3.connect(":memory:", isolation_level=None)
@@ -482,16 +486,23 @@ def unittest_failures(text):
     name is `<class>.<test>`. It is None when a module did not import, or a setUpClass or setUpModule failed:
     then the path names the file. The output is that of a container that ran the candidate's code, so a line
     `FAIL:` can come from the candidate too. Such a line only adds a name that the ticket must have.
+    A test in a package below yantra/ has a longer identifier: `pkg.test_x.Case.test_y` is `Case.test_y` of yantra/pkg/test_x.py.
     """
+
+    def module_path(module):
+        return "yantra/%s.py" % module.replace(".", "/")
+
     failed = set()
     for method, test in UNITTEST_FAILED.findall(text):
         parts = test.split(".")
-        if test.startswith("unittest.loader.") and parts[-1] == method:  # the module did not import
-            failed.add(("yantra/%s.py" % method, None))
-        elif len(parts) == 3 and parts[-1] == method:
-            failed.add(("yantra/%s.py" % parts[0], "%s.%s" % (parts[1], method)))
-        else:
-            failed.add(("yantra/%s.py" % parts[0], None))
+        if test.startswith("unittest.loader.") and test.endswith("." + method):  # the module did not import
+            failed.add((module_path(method), None))
+        elif "." not in method and len(parts) >= 3 and parts[-1] == method:  # <module>.<class>.<test>
+            failed.add((module_path(".".join(parts[:-2])), "%s.%s" % (parts[-2], method)))
+        elif method in ("setUpModule", "tearDownModule"):  # `ERROR: setUpModule (<module>)`
+            failed.add((module_path(test), None))
+        else:  # `ERROR: setUpClass (<module>.<class>)`, and each other form: the file of the module
+            failed.add((module_path(".".join(parts[:-1]) or test), None))
     return sorted(failed, key=lambda one: (one[0], one[1] or ""))
 
 
@@ -2019,13 +2030,19 @@ class Run:
         folder = os.path.join(self.dir, "main-tests")
         shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(folder)
-        for path in self.must_git("ls-tree", "-r", "--name-only", "origin/main", "yantra/").splitlines():
-            inside = path[len("yantra/") :]
-            if re.fullmatch(r"test_[^/]*\.py", inside) or inside.startswith("testdata/"):
+        paths = [path[len("yantra/") :] for path in self.must_git("ls-tree", "-r", "--name-only", "origin/main", "yantra/").splitlines()]
+        tests = [inside for inside in paths if re.fullmatch(r"test_[^/]*\.py", inside.rsplit("/", 1)[-1])]
+        # A test in a package below yantra/ runs only with the __init__.py of each folder above it.
+        packages = set()
+        for inside in tests:
+            folders = inside.split("/")[:-1]
+            packages.update("/".join(folders[: depth + 1]) + "/__init__.py" for depth in range(len(folders)))
+        for inside in paths:
+            if inside in tests or inside in packages or "testdata" in inside.split("/")[:-1]:
                 target = os.path.join(folder, inside)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with open(target, "w", encoding="utf-8") as f:
-                    f.write(self.must_git("show", "origin/main:" + path))
+                    f.write(self.must_git("show", "origin/main:yantra/" + inside))
         mount = DOCKER + ["-v", self.clone + ":/src:ro", "-v", folder + ":/main:ro"]
         code, out, err = self.sh(mount + [PYTHON_IMAGE, "sh", "-c", MAIN_TESTS_SCRIPT], timeout=CHECK_LIMIT_S)
         self.docker_ran(MAIN_TESTS_CHECK, code, err)

@@ -216,11 +216,14 @@ The runner and `guard.yml` run the guard of the base branch on the files of the 
    - The counts: for each line of `tests/slt/baseline.txt`, `tests/slt/fullsuite.txt` and `tests/compare/baseline.txt` of the base branch, the head has the line, its `passed` or `agree` count is not lower, and its `wrong` count is not higher.
      The message names the file, the line and both numbers.
      A file or a line of the base that is missing in the head fails too.
+     The base side is the merge base of the head with the base branch, not its tip: a count that the base branch raised after the fork is no change of the pull request, and git keeps it in the merge. When both sides changed one line, the merge has a conflict, and its resolution is a new head that the guard judges again.
    - The test code: each change to a test of the merge base is named on the line `Tests that may change:` of the ticket of `Closes #<n>` in the body of the pull request. "The check of test code" below says what counts.
      A pull request that changes test code and has no `Closes #<n>`, or closes more than one ticket, fails.
      `Closes #<n>` in a code block or in inline code does not count, because GitHub does not act on it either.
    - The body comes from the event file of GitHub, `$GITHUB_EVENT_PATH`.
-     In CI the guard reads the ticket with `gh api repos/$GITHUB_REPOSITORY/issues/<n>` and the token of the job, which has `issues: read`.
+     In `guard.yml` the guard reads the ticket with `gh api repos/$GITHUB_REPOSITORY/issues/<n>` and the token of the job, which has `issues: read`.
+     The ticket counts only when its `author_association` is `OWNER`, `MEMBER` or `COLLABORATOR`: any GitHub user can open an issue that names each changed test.
+     The guard step of `ci.yml` runs the `guard.sh` of the pull request, so it gets no token. It sets `GUARD_SKIP_TICKET=1`: the guard then checks `Closes #<n>`, lists the changes, and reads no ticket. `guard.yml` and the runner never set it.
      The runner has no network in the guard container, so it writes the body (`Closes #<N>`) and the ticket to `guard-input/` of the run directory and mounts that folder read-only at `/guard-input`.
    - `guard.yml` runs again when the body of the pull request is edited.
    - When the base branch has no `ci/guard.py`, the guard of the base branch fails.
@@ -236,6 +239,7 @@ Rule 7 of `AGENTS.md` has the rule. `ci/guard.py` has the one implementation, fo
   A Rust file that its parent declares with `#[cfg(test)] mod <name>;`, on the base side or the head side, is test code as a whole.
 - A function of the test code of the base changes when its text in the head differs, or when it is gone.
   Its text runs from the comment lines directly above it, over its attributes or decorators, to its last line.
+  In Python, a new function with the same name after it, in the same class or module, replaces it at run time, so that changes it too.
   Python is read with `ast`. Rust is read with a small lexer that knows strings, raw strings, characters, lifetimes and nested comments.
   A file that the guard cannot read, for example with brackets that do not match, fails the check. A test reads each Rust and Python test file of the repo.
 - A changed line outside a function, that is not blank, names the path of its file.
@@ -251,11 +255,13 @@ Rule 7 of `AGENTS.md` has the rule. `ci/guard.py` has the one implementation, fo
 A ticket that changes `yantra/` can change the tests of `yantra/` that judge it.
 So for such a ticket, after the five build checks passed, the runner runs one more check, `tests of yantra/ of origin/main`.
 
-- The runner writes `test_*.py` and `testdata/` of `yantra/` of `origin/main` to `main-tests/` of the run directory.
+- The runner writes each `test_*.py` and each folder `testdata/` of `yantra/` of `origin/main`, at each depth, to `main-tests/` of the run directory.
+  For a test in a folder below `yantra/`, it writes the `__init__.py` of `origin/main` of each folder above the test too, because discovery needs them.
 - The Python container, `python:3.13-slim`, mounts the clone and `main-tests/`, each one read-only, with no network.
-  It copies the clone to `/tmp/w`, puts the files of `origin/main` in place of the test files and `testdata/` of the candidate, and runs `python3 -m unittest discover -s yantra -p 'test_*.py' -v`.
+  It copies the clone to `/tmp/w`, removes each `test_*.py` and each `testdata/` of the candidate at each depth, puts the files of `origin/main` in their place, and runs `python3 -m unittest discover -s yantra -p 'test_*.py' -v`.
 - Exit code 0 passes.
   With exit code 1, the runner reads the lines `FAIL: <test> (<module>.<class>.<test>)` and `ERROR: ...` of the summary.
+  A module of a package, `pkg.test_x`, is the file `yantra/pkg/test_x.py`.
   Each test that failed must be named on the line `Tests that may change:`, by `<class>.<test>` or `<test>`.
   A module that did not import, and a `setUpClass` that failed, need the path of the file, for example `yantra/test_runner.py`.
 - When a test is not named, the run stops at `needs-human` with the list.

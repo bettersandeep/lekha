@@ -229,6 +229,22 @@ class PythonTestCodeTest(unittest.TestCase):
         # A decorator on an existing class is such a line too.
         self.assertEqual(py(PY, PY.replace("class ParseTest", "@unittest.skip('x')\nclass ParseTest")), [("yantra/test_x.py", None, "outside")])
 
+    def test_a_later_function_with_the_same_name_replaces_the_test(self):
+        """Review finding 2: the test keeps its text, and a new `def` of the same name below it replaces it."""
+        head = PY + "\n    def test_one(self):\n        pass\n"
+        changes = py(PY, head)
+        self.assertEqual(changes, [("yantra/test_x.py", "ParseTest.test_one", "shadowed")])
+        self.assertEqual(guard.unnamed(changes, ["test_one"]), [])
+        self.assertIn("replaces it at run time", guard.listing(changes))
+        # The same for a helper of the module.
+        self.assertEqual(py(PY, PY + "\n\ndef helper(x):\n    return 0\n"), [("yantra/test_x.py", "helper", "shadowed")])
+        # A new `def` above it: the first one has the new text, so the test is changed, and named once.
+        above = PY.replace("    def test_one(self):", "    def test_one(self):\n        pass\n\n    def test_one(self):", 1)
+        self.assertEqual(py(PY, above), [("yantra/test_x.py", "ParseTest.test_one", "changed")])
+        # A base that has the name two times already, unchanged in the head: no change.
+        twice = PY + "\n    def test_one(self):\n        pass\n"
+        self.assertEqual(py(twice, twice), [])
+
     def test_new_tests_and_blank_lines_need_no_name(self):
         new_test = PY + "\n    def test_three(self):\n        pass\n"
         new_class = PY + "\n\nclass NewTest(unittest.TestCase):\n    LEVEL = 2\n\n    def test_new(self):\n        pass\n"
@@ -399,6 +415,52 @@ class PullRequestTest(unittest.TestCase):
     def test_no_change_of_test_code_reads_no_ticket(self):
         self.assertEqual(guard.check_tests([], "", lambda number: self.fail("read")), [])
 
+    def test_the_guard_step_of_ci_yml_gets_no_token(self):
+        """Review finding 1: ci.yml runs the guard.sh of the pull request, so that step gets no token and reads no ticket."""
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            ci = f.read()
+        for word in ("github.token", "secrets.", "GH_TOKEN", "issues:"):
+            self.assertNotIn(word, ci)
+        self.assertIn('GUARD_SKIP_TICKET: "1"', ci)
+        # The guard that counts reads the ticket: guard.yml and the runner never skip it.
+        with open(os.path.join(ROOT, ".github", "workflows", "guard.yml"), encoding="utf-8") as f:
+            self.assertNotIn(guard.SKIP_TICKET, f.read())
+        self.assertNotIn(guard.SKIP_TICKET, runner.GUARD_SCRIPT)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(guard.check_tests(self.CHANGES, "Closes #5", None), [])
+        self.assertIn("- `ParseTest.test_one` in yantra/test_x.py: its text changed", printed.getvalue())
+
+
+class TicketAuthorTest(unittest.TestCase):
+    """Review finding 3: only a ticket of a person with access to the repo can name tests that may change."""
+
+    def read(self, association):
+        issue = {"number": 5, "body": "Tests that may change: `test_one`\n", "user": {"login": "someone"}}
+        if association is not None:
+            issue["author_association"] = association
+        done = subprocess.CompletedProcess([], 0, json.dumps(issue).encode(), b"")
+        env = {"GITHUB_REPOSITORY": "owner/repo"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(guard.subprocess, "run", return_value=done) as run:
+            os.environ.pop("GUARD_TICKET_FILE", None)
+            body = guard.ticket_body(5)
+        self.assertEqual(run.call_args[0][0], ["gh", "api", "repos/owner/repo/issues/5"])
+        return body
+
+    def test_a_ticket_of_a_stranger_does_not_count(self):
+        for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", None):
+            with self.assertRaises(RuntimeError) as stop:
+                self.read(association)
+            self.assertIn("ticket #5 is by someone (author_association %s)" % association, str(stop.exception))
+        # check_tests turns it into a problem of the guard.
+        problems = guard.check_tests(PullRequestTest.CHANGES, "Closes #5", lambda number: self.read("NONE"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("Only a ticket of the owner, a member or a collaborator", problems[0])
+
+    def test_a_ticket_of_the_owner_a_member_or_a_collaborator_counts(self):
+        for association in ("OWNER", "MEMBER", "COLLABORATOR"):
+            self.assertEqual(self.read(association), "Tests that may change: `test_one`\n")
+
 
 # ---- ci/guard.sh in a pull request, with real git. ----
 
@@ -419,10 +481,11 @@ class GuardScriptTest(unittest.TestCase):
             with open(target, "w", encoding="utf-8") as f:
                 f.write(text)
 
-    def guard(self, base, head, body="Closes #5", ticket="Scope: `yantra/`\n"):
+    def guard(self, base, head, body="Closes #5", ticket="Scope: `yantra/`\n", later=None):
         """A repo with origin/main = base and a branch with head on it. Run ci/guard.sh as a pull request runs it.
 
-        base, head: path -> text, or None to remove the file. Return (exit code, stdout + stderr).
+        base, head: path -> text, or None to remove the file. later: files of a commit on main after the branch, which
+        origin/main then points to. Return (exit code, stdout + stderr).
         """
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -452,6 +515,13 @@ class GuardScriptTest(unittest.TestCase):
         self.write(head)
         self.git("add", "-A")
         self.git("commit", "-q", "--allow-empty", "-m", "head")
+        if later:
+            self.git("checkout", "-q", "main")
+            self.write(later)
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "later")
+            self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+            self.git("checkout", "-q", "work")
         event, ticket_file = os.path.join(tmp.name, "event.json"), os.path.join(tmp.name, "ticket.json")
         with open(event, "w", encoding="utf-8") as f:
             json.dump({"pull_request": {"body": body}}, f)
@@ -459,7 +529,9 @@ class GuardScriptTest(unittest.TestCase):
         with open(ticket_file, "w", encoding="utf-8") as f:
             json.dump({"number": number, "body": ticket}, f)
         env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="main", GITHUB_EVENT_PATH=event, GUARD_TICKET_FILE=ticket_file, **self.ENV)
-        done = subprocess.run(["sh", "ci/guard.sh"], cwd=self.repo, capture_output=True, encoding="utf-8", env=env)
+        env.pop(guard.SKIP_TICKET, None)
+        env.update(getattr(self, "extra_env", {}))
+        done =subprocess.run(["sh", "ci/guard.sh"], cwd=self.repo, capture_output=True, encoding="utf-8", env=env)
         return done.returncode, done.stdout + done.stderr
 
     @needs_tools
@@ -469,6 +541,31 @@ class GuardScriptTest(unittest.TestCase):
         self.assertIn("guard: tests/slt/fullsuite.txt, line 1 `a.test`: passed is 4 in the head and 5 on the base branch", out)
         code, out = self.guard({}, {"tests/slt/fullsuite.txt": "a.test 6\nb.test 2\n"})
         self.assertEqual((code, out.strip().splitlines()[-1]), (0, "guard: ok"), out)
+
+    @needs_tools
+    def test_the_counts_are_compared_with_the_merge_base(self):
+        """Review finding 7: a count that main raised after the fork is no change of the pull request."""
+        raised = {"tests/slt/fullsuite.txt": "a.test 9\nb.test 2\n"}
+        code, out = self.guard({}, {"yantra/notes.txt": "x\n"}, later=raised)
+        self.assertEqual((code, out.strip().splitlines()[-1]), (0, "guard: ok"), out)
+        # A count that the pull request lowers below the merge base still fails.
+        code, out = self.guard({}, {"tests/slt/fullsuite.txt": "a.test 4\nb.test 2\n"}, later=raised)
+        self.assertEqual(code, 1, out)
+        self.assertIn("guard: tests/slt/fullsuite.txt, line 1 `a.test`: passed is 4 in the head and 5 on the base branch", out)
+
+    @needs_tools
+    def test_the_fast_signal_reads_no_ticket(self):
+        """Review finding 1: with GUARD_SKIP_TICKET=1 (ci.yml only) the guard lists the changes and reads no ticket."""
+        base = {"yantra/test_x.py": PY}
+        head = {"yantra/test_x.py": PY.replace("x + 1", "x + 2")}
+        self.extra_env = {guard.SKIP_TICKET: "1", "GUARD_TICKET_FILE": "/nonexistent/ticket.json"}
+        code, out = self.guard(base, head)
+        self.assertEqual((code, out.strip().splitlines()[-1]), (0, "guard: ok"), out)
+        self.assertIn("The guard of guard.yml checks these changes against ticket #5", out)
+        # The rule "no `Closes #<n>`" still holds there.
+        code, out = self.guard(base, head, body="No ticket here.")
+        self.assertEqual(code, 1, out)
+        self.assertIn("its body has no `Closes #<n>`", out)
 
     @needs_tools
     def test_a_higher_wrong_count_fails_the_guard(self):
@@ -648,7 +745,9 @@ FAILED (failures=1)
 class MainTestsTest(unittest.TestCase):
     """Run.main_tests: the tests of yantra/ of origin/main on the yantra/ of the candidate. git and docker are stand-ins."""
 
-    def run_for(self, body, code, out):
+    LISTING = "yantra/README.md\nyantra/runner.py\nyantra/test_runner.py\nyantra/testdata/a.json\n"
+
+    def run_for(self, body, code, out, listing=LISTING):
         run, state = new_run(body)
         self.addCleanup(state.cleanup)
         self.calls = []
@@ -656,7 +755,7 @@ class MainTestsTest(unittest.TestCase):
         def git(*args):
             if args[0] == "ls-tree":
                 self.assertEqual(args[-2:], ("origin/main", "yantra/"))
-                return 0, "yantra/README.md\nyantra/runner.py\nyantra/test_runner.py\nyantra/testdata/a.json\n", ""
+                return 0, listing, ""
             if args[0] == "show":
                 return 0, "main: %s\n" % args[1], ""
             raise AssertionError(args)
@@ -677,8 +776,52 @@ class MainTestsTest(unittest.TestCase):
             self.assertEqual(f.read(), "main: origin/main:yantra/test_runner.py\n")
         box = ["docker", "run", "--rm", "--network", "none", "--pull", "never", "-v", run.clone + ":/src:ro", "-v", folder + ":/main:ro"]
         self.assertEqual(self.calls, [(box + [runner.PYTHON_IMAGE, "sh", "-c", runner.MAIN_TESTS_SCRIPT], runner.CHECK_LIMIT_S)])
-        self.assertIn("rm -rf yantra/testdata && rm -f yantra/test_*.py && cp -R /main/. yantra/", runner.MAIN_TESTS_SCRIPT)
+        self.assertIn("cp -R /main/. yantra/", runner.MAIN_TESTS_SCRIPT)
         self.assertFalse(folder.startswith(run.clone + os.sep))  # the agent cannot write there
+
+    def test_the_tests_of_a_package_below_yantra_come_from_origin_main_too(self):
+        """Review finding 6: a test file in a folder below yantra/, its testdata/, and the __init__.py of its folders."""
+        listing = self.LISTING + "yantra/pkg/__init__.py\nyantra/pkg/code.py\nyantra/pkg/sub/__init__.py\nyantra/pkg/sub/test_deep.py\nyantra/pkg/testdata/b.json\nyantra/other/__init__.py\n"
+        run = self.run_for(test_runner.GOOD_BODY, 0, "OK\n", listing)
+        self.assertIsNone(run.main_tests())
+        folder = os.path.join(run.dir, "main-tests")
+        found = sorted(os.path.relpath(os.path.join(top, name), folder) for top, _, names in os.walk(folder) for name in names)
+        wanted = ["pkg/__init__.py", "pkg/sub/__init__.py", "pkg/sub/test_deep.py", "pkg/testdata/b.json", "test_runner.py", "testdata/a.json"]
+        self.assertEqual(found, [path.replace("/", os.sep) for path in wanted])
+
+    @unittest.skipIf(shutil.which("find") is None, "this test needs find")
+    def test_the_script_puts_the_files_of_origin_main_in_place_of_those_of_the_candidate(self):
+        """Review finding 6: the script, run by sh, removes the test files and testdata/ of the candidate at each depth."""
+        self.assertTrue(runner.MAIN_TESTS_SCRIPT.startswith(runner.COPY))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work, main = os.path.join(tmp.name, "w"), os.path.join(tmp.name, "main")
+        files = {
+            os.path.join(work, "yantra", "runner.py"): "candidate",
+            os.path.join(work, "yantra", "test_runner.py"): "weakened",
+            os.path.join(work, "yantra", "test_new.py"): "new of the candidate",
+            os.path.join(work, "yantra", "testdata", "x.json"): "candidate",
+            os.path.join(work, "yantra", "pkg", "__init__.py"): "candidate",
+            os.path.join(work, "yantra", "pkg", "test_deep.py"): "weakened",
+            os.path.join(work, "yantra", "pkg", "testdata", "y.json"): "candidate",
+            os.path.join(main, "test_runner.py"): "main",
+            os.path.join(main, "pkg", "__init__.py"): "main",
+            os.path.join(main, "pkg", "test_deep.py"): "main",
+        }
+        for path, text in files.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        script = runner.MAIN_TESTS_SCRIPT[len(runner.COPY) :].replace("/main/.", main + "/.")
+        script = script.replace("python3 -m unittest discover -s yantra -p 'test_*.py' -v", "true")
+        subprocess.run(["sh", "-c", script], cwd=work, check=True, capture_output=True)
+        found = {}
+        for top, _, names in os.walk(os.path.join(work, "yantra")):
+            for name in names:
+                with open(os.path.join(top, name), encoding="utf-8") as f:
+                    found[os.path.relpath(os.path.join(top, name), work).replace(os.sep, "/")] = f.read()
+        wanted = {"yantra/runner.py": "candidate", "yantra/test_runner.py": "main", "yantra/pkg/__init__.py": "main", "yantra/pkg/test_deep.py": "main"}
+        self.assertEqual(found, wanted)
 
     def test_a_runner_ticket_that_weakens_a_test_of_yantra_stops(self):
         run = self.run_for(test_runner.GOOD_BODY, 1, FAILED_OUTPUT)
@@ -698,6 +841,26 @@ class MainTestsTest(unittest.TestCase):
         with self.assertRaises(runner.NeedsHuman):
             run.main_tests()
         run = self.run_for(test_runner.GOOD_BODY + "Tests that may change: `yantra/test_runner.py`\n", 1, out)
+        self.assertIsNone(run.main_tests())
+
+    def test_a_test_in_a_package_gets_its_class_and_test_name(self):
+        """Review finding 4: an identifier with more than three parts names a test of a file in a package."""
+        out = (
+            "FAIL: test_x (pkg.test_example.Case.test_x)\n"
+            "ERROR: setUpClass (pkg.test_other.Slow)\n"
+            "ERROR: setUpModule (pkg.test_mod)\n"
+            "ERROR: pkg.test_broken (unittest.loader._FailedTest.pkg.test_broken)\n"
+            "ERROR: setUpClass (test_runner.Slow)\n"
+        )
+        wanted = [
+            ("yantra/pkg/test_broken.py", None),
+            ("yantra/pkg/test_example.py", "Case.test_x"),
+            ("yantra/pkg/test_mod.py", None),
+            ("yantra/pkg/test_other.py", None),
+            ("yantra/test_runner.py", None),
+        ]
+        self.assertEqual(runner.unittest_failures(out), wanted)
+        run = self.run_for(test_runner.GOOD_BODY + "Tests that may change: `Case.test_x`\n", 1, "FAIL: test_x (pkg.test_example.Case.test_x)\n")
         self.assertIsNone(run.main_tests())
 
     def test_an_output_that_names_no_test_needs_a_human(self):

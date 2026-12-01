@@ -111,6 +111,16 @@ def fixture(name):
         return f.read()
 
 
+# The tests of this file use a review lock in a temporary folder, never runner.REVIEW_LOCK of the machine (#233),
+# so a lane that runs a Qodo review cannot make a test wait.
+def setUpModule():
+    runner.REVIEW_LOCK = os.path.join(tempfile.mkdtemp(prefix="yantra-test-lock-"), "review.lock")
+
+
+def tearDownModule():
+    shutil.rmtree(os.path.dirname(runner.REVIEW_LOCK), ignore_errors=True)
+
+
 class TicketTest(unittest.TestCase):
     def errors(self, **change):
         return runner.validate_ticket(issue(**change))[0]

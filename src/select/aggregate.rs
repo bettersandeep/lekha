@@ -10,8 +10,9 @@
 
 use std::collections::HashSet;
 
+use super::compute::zero;
 use super::tables::{Key, key};
-use super::tree::{Expr, Function, Id, Start, Tree};
+use super::tree::{After, Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Num, finite, order, overflow};
 use super::{Compute, Error};
 
@@ -26,6 +27,8 @@ pub(super) struct Found {
 /// The aggregate functions and the columns come in the order of the statement, from the
 /// left: `Aggregates::add` computes the arguments in that order, so the error of a
 /// statement with two errors is the one of the left argument, as for each other expression.
+/// An `AND` with the literal 0 and `IN ()` are literals of SQLite's parser: no operand of them
+/// is walked. Measurements: `docs/sqlite-measurements.md`, section `Parser::and`.
 pub(super) fn find(tree: &Tree<'_>, id: Id) -> Found {
     find_outside(tree, id, &|_| false)
 }
@@ -50,6 +53,15 @@ pub(super) fn find_outside(tree: &Tree<'_>, id: Id, covered: &dyn Fn(Id) -> bool
             Expr::Start(Start::Column { index, .. }) => found.columns.push(*index),
             // A subquery reads the columns of this query that it names.
             Expr::Start(Start::Subquery { outer, .. }) => found.columns.extend(outer),
+            // A literal of SQLite's parser: `find` has the rule.
+            Expr::After {
+                rest: After::EmptyIn { .. },
+                ..
+            } => {}
+            Expr::After {
+                rest: After::And(_),
+                ..
+            } if zero(tree, id) => {}
             _ => {
                 // `todo` gives its last entry first, so the parts go in from the right.
                 let from = todo.len();

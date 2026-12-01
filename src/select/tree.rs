@@ -278,9 +278,12 @@ pub(super) enum Start<'a> {
     /// column. `parts` are the expressions that the parser read before it and that are in no
     /// other expression. `rules` gives `error` after the errors of the parts, so a statement
     /// with two errors gives the first one in the order of the tokens.
+    /// `name` is true for a name that is no column. The parser reads on after it, and it is no
+    /// error in an operand that SQLite's parser drops: `rules` has the rule.
     Broken {
         parts: Vec<Id>,
         error: String,
+        name: bool,
     },
 }
 

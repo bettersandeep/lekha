@@ -57,6 +57,7 @@ pub(super) fn check(tree: &Tree<'_>, id: Id, no_aggregates: bool) -> Result<usiz
     let rules = Rules {
         tree,
         no_aggregates,
+        names: true,
     };
     rules.shape(id, false).map(|shape| shape.height)
 }
@@ -68,31 +69,102 @@ pub(super) fn too_high() -> Error {
     ))
 }
 
+#[derive(Clone, Copy)]
 struct Rules<'t, 'a> {
     tree: &'t Tree<'a>,
     no_aggregates: bool,
+    /// True when a name that is no column is an error. `dropped` sets it to false.
+    names: bool,
 }
 
 impl Rules<'_, '_> {
     /// The shape of the expression `id`.
     /// `in_aggregate` is true for an expression in the argument of an aggregate function.
     fn shape(&self, id: Id, in_aggregate: bool) -> Result<Shape, Error> {
-        // The operators above the left operand that is in work, from the top down.
+        // The operators above the left operand that is in work, from the top down, each with
+        // its left operand.
         let mut chain = Vec::new();
-        let mut expr = self.tree.get(id);
+        let mut at = id;
         let mut shape = loop {
-            match expr {
+            match self.tree.get(at) {
                 Expr::After { left, rest } => {
-                    chain.push(rest);
-                    expr = self.tree.get(*left);
+                    chain.push((rest, *left));
+                    at = *left;
                 }
-                Expr::Start(start) => break self.start(start, in_aggregate)?,
+                Expr::Start(start) => break self.start(start, in_aggregate),
             }
         };
-        while let Some(rest) = chain.pop() {
-            shape = self.after(rest, shape, in_aggregate)?;
+        while let Some((rest, left)) = chain.pop() {
+            shape = self.after(rest, left, shape, in_aggregate);
         }
-        Ok(shape)
+        shape
+    }
+
+    /// The shape of `left AND right`, where `left_id` has the shape `left`. An `AND` with the
+    /// integer literal 0 as an operand is the literal 0 for SQLite's parser, with height 1, and
+    /// a name that is no column is no error in its operands (`dropped`).
+    /// Measurements: `docs/sqlite-measurements.md`, sections `Parser::and` and `Shape`.
+    fn and(
+        &self,
+        left_id: Id,
+        left: Result<Shape, Error>,
+        right_id: Id,
+        in_aggregate: bool,
+    ) -> Result<Shape, Error> {
+        let right = self.shape(right_id, in_aggregate);
+        let zero = |shape: &Result<Shape, Error>| shape.as_ref().is_ok_and(|shape| shape.zero);
+        if zero(&left) || zero(&right) {
+            let left = self.dropped(left, left_id, in_aggregate)?;
+            let right = self.dropped(right, right_id, in_aggregate)?;
+            return Ok(Shape {
+                height: 1,
+                zero: true,
+                constant: left.constant && right.constant,
+            });
+        }
+        let (left, right) = (left?, right?);
+        Shape::above(
+            left.height.max(right.height),
+            left.constant && right.constant,
+        )
+    }
+
+    /// The shape of `left IN ()`, or of `left NOT IN ()` when `not` is true, where `left_id` has
+    /// the shape `left`: the literal 0 or 1, with height 1. SQLite's parser drops the left
+    /// operand (`dropped`). Measurements: `docs/sqlite-measurements.md`, `Parser::in_list`.
+    fn empty_in(
+        &self,
+        left_id: Id,
+        left: Result<Shape, Error>,
+        not: bool,
+        in_aggregate: bool,
+    ) -> Result<Shape, Error> {
+        let left = self.dropped(left, left_id, in_aggregate)?;
+        Ok(Shape {
+            height: 1,
+            zero: !not,
+            constant: left.constant,
+        })
+    }
+
+    /// The shape of the operand `id` of an `AND` with the literal 0, or of `IN ()`, whose
+    /// shape is `shape`. SQLite's parser drops that operand before it reads the names, so a
+    /// name that is no column is no error in it. Each other error of it stays an error.
+    /// Measurements: `docs/sqlite-measurements.md`, section `Parser::and`.
+    fn dropped(
+        &self,
+        shape: Result<Shape, Error>,
+        id: Id,
+        in_aggregate: bool,
+    ) -> Result<Shape, Error> {
+        match shape {
+            Err(_) if self.names => Rules {
+                names: false,
+                ..*self
+            }
+            .shape(id, in_aggregate),
+            shape => shape,
+        }
     }
 
     /// The shape of an expression that does not start with an operand.
@@ -177,7 +249,9 @@ impl Rules<'_, '_> {
                 }
                 Shape::above(below, constant)
             }
-            Start::Broken { parts, error } => {
+            // A name that is no column, in an operand that SQLite's parser drops: `dropped`.
+            Start::Broken { name: true, .. } if !self.names => Ok(Shape::leaf(false)),
+            Start::Broken { parts, error, .. } => {
                 for part in parts {
                     self.shape(*part, in_aggregate)?;
                 }
@@ -186,41 +260,40 @@ impl Rules<'_, '_> {
         }
     }
 
-    /// The shape of an operator after its left operand, which has the shape `left`.
-    fn after(&self, rest: &After<'_>, left: Shape, in_aggregate: bool) -> Result<Shape, Error> {
+    /// The shape of an operator after its left operand `left_id`, which has the shape `left`.
+    /// The error of the left operand is before the errors of the right one.
+    fn after(
+        &self,
+        rest: &After<'_>,
+        left_id: Id,
+        left: Result<Shape, Error>,
+        in_aggregate: bool,
+    ) -> Result<Shape, Error> {
         match rest {
+            After::And(right) => self.and(left_id, left, *right, in_aggregate),
+            After::EmptyIn { not } => self.empty_in(left_id, left, *not, in_aggregate),
             After::Arithmetic(_, right) | After::Comparison(_, right) | After::Or(right) => {
+                let left = left?;
                 let right = self.shape(*right, in_aggregate)?;
                 Shape::above(
                     left.height.max(right.height),
                     left.constant && right.constant,
                 )
             }
-            // An `AND` with the integer literal 0 as an operand is the literal 0 for SQLite's
-            // parser, with height 1.
-            // Measurements: `docs/sqlite-measurements.md`, sections `Parser::and` and `Shape`.
-            After::And(right) => {
-                let right = self.shape(*right, in_aggregate)?;
-                let constant = left.constant && right.constant;
-                if left.zero || right.zero {
-                    Ok(Shape {
-                        height: 1,
-                        zero: true,
-                        constant,
-                    })
-                } else {
-                    Shape::above(left.height.max(right.height), constant)
-                }
+            After::IsNull { .. } | After::Not => {
+                let left = left?;
+                Shape::above(left.height, left.constant)
             }
-            After::IsNull { .. } | After::Not => Shape::above(left.height, left.constant),
             // The height is the height of the left operand plus 1.
             // Measurements: `docs/sqlite-measurements.md`, section `Parser::between`.
             After::Between { low, high } => {
+                let left = left?;
                 let low = self.shape(*low, in_aggregate)?;
                 let high = self.shape(*high, in_aggregate)?;
                 Shape::above(left.height, left.constant && low.constant && high.constant)
             }
             After::In { list } => {
+                let left = left?;
                 // The height of the highest element.
                 let mut below = 0;
                 let mut constant = true;
@@ -243,13 +316,7 @@ impl Rules<'_, '_> {
             }
             // The height of the highest of the left operand and the subquery, plus 1.
             // Measurements: `docs/sqlite-measurements.md`, section `Parser::subselect`.
-            After::InSelect { height, .. } => Shape::above(left.height.max(*height), false),
-            // An empty list makes the literal 0 for `IN` and the literal 1 for `NOT IN`.
-            After::EmptyIn { not } => Ok(Shape {
-                height: 1,
-                zero: !not,
-                constant: left.constant,
-            }),
+            After::InSelect { height, .. } => Shape::above(left?.height.max(*height), false),
         }
     }
 

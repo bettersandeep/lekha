@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use super::aggregate::find;
 use super::compute::{Compute, truth_value};
 use super::rules::too_high;
-use super::tables::{Key, Need, Plan, key, resolve};
+use super::tables::{Key, Need, Plan, key, lookup, resolve};
 use super::tree::{After, Expr, Id, Start};
 use super::value::{Cell, Num, text_in_expression};
 use super::{Error, MAX_DEPTH, MAX_EXPR_HEIGHT, Parser, too_deep};
@@ -301,7 +301,7 @@ impl<'a> Parser<'a> {
     /// A name in a subquery that is no column of the `FROM` of the subquery: a column of
     /// the `FROM` of the query around it, with the rules of `resolve`. A name that is no
     /// column there is an error, also when a query two levels out has it. SQLite gives a
-    /// value for that one.
+    /// value for that one. Such a name is `Parser::no_column`, and an ambiguous name stops.
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::outer_column`.
     pub(super) fn outer_column(&mut self, table: Option<&str>, column: &str) -> Id {
         match resolve(&self.outer, table, column) {
@@ -313,6 +313,9 @@ impl<'a> Parser<'a> {
                     index,
                     with_table: table.is_some(),
                 })
+            }
+            Err(error) if matches!(lookup(&self.outer, table, column), Ok(None)) => {
+                self.no_column(error)
             }
             Err(error) => self.stop(Vec::new(), error),
         }

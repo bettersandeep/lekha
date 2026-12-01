@@ -396,10 +396,10 @@ fn and_and_or_compute_both_operands_outside_a_condition() {
             ("SELECT a, a = 1 OR {R} FROM t", OVERFLOW),
             ("SELECT a, a <> 1 AND {R} FROM t", OVERFLOW),
             ("SELECT a, (a = 1 OR {R}) + 0 FROM t", OVERFLOW),
-            // SQLite gives `2` and the three rows. In a `WHERE` it computes the right operand
-            // only when the result depends on it. Both are computed here.
-            ("SELECT a FROM t WHERE a <> 1 AND {R}", OVERFLOW),
-            ("SELECT a FROM t WHERE a = 1 OR {R}", OVERFLOW),
+            // In a `WHERE` SQLite computes the right operand only when the result depends on
+            // it. Since ticket #219 the engine does too, for a table with no index.
+            ("SELECT a FROM t WHERE a <> 1 AND {R}", "2"),
+            ("SELECT a FROM t WHERE a = 1 OR {R}", "1 | 2 | NULL"),
             // The overflow is a real number in SQLite, and the other operand decides.
             (
                 "SELECT 1 OR 9223372036854775807 + 1, 9223372036854775807 + 1 OR 1, \
@@ -412,11 +412,9 @@ fn and_and_or_compute_both_operands_outside_a_condition() {
                 "SELECT 1 OR (SELECT a FROM u GROUP BY a)",
                 "error: a subquery with more than one row is not supported",
             ),
-            // SQLite gives 0 for each row: its parser drops the name with the operand.
-            (
-                "SELECT a, 0 AND nosuch FROM t",
-                "error: no such column: nosuch",
-            ),
+            // SQLite gives 0 for each row: its parser drops the name with the operand. Since
+            // ticket #219 the engine does too.
+            ("SELECT a, 0 AND nosuch FROM t", "1,0 | 2,0 | NULL,0"),
         ],
     );
 }
@@ -624,10 +622,12 @@ fn in_of_a_where_with_a_column_computes_each_element() {
                 "1 | 1",
             ),
             ("SELECT a FROM w WHERE COALESCE(a, {E})", "1 | 1"),
-            // SQLite gives `5` and `1`: it reads no index there. This engine does not know
-            // which columns SQLite reads with an index, so it gives an error.
+            // SQLite gives `5`: it reads no index there. This engine does not know which
+            // columns of a table with an index or a key SQLite reads with it, so it gives an
+            // error.
             ("SELECT v FROM p WHERE v IN (5, {E})", OVERFLOW),
-            ("SELECT a FROM t WHERE a IN (1, {R})", OVERFLOW),
+            // A table with no index: since ticket #219 the value of SQLite.
+            ("SELECT a FROM t WHERE a IN (1, {R})", "1"),
             ("DELETE FROM w WHERE a IN (1, {E})", OVERFLOW),
             ("SELECT COUNT(*) FROM w", "2"),
         ],
@@ -676,4 +676,339 @@ fn subquery_that_is_not_computed_does_not_count() {
             "{sql}: {error}"
         );
     }
+}
+
+/// The tables of `tables`, with `e(a, b)` with no row and `s(c)` with the row 1.
+fn tables_219() -> Vec<super::super::Table> {
+    let mut tables = tables();
+    check_on(
+        &mut tables,
+        &[
+            ("CREATE TABLE e(a INTEGER, b INTEGER)", ""),
+            ("CREATE TABLE s(c INTEGER)", ""),
+            ("INSERT INTO s VALUES(1)", ""),
+        ],
+    );
+    tables
+}
+
+// Ticket #219: the three statements of the ticket that were errors give the value of SQLite,
+// and the two that are errors in SQLite stay errors.
+#[test]
+fn statements_of_ticket_219() {
+    check_with(
+        &mut tables_219(),
+        &[
+            ("SELECT a FROM t WHERE a <> 1 AND {R}", "2"),
+            ("SELECT 0 AND nosuch", "0"),
+            ("SELECT 1 BETWEEN 2 AND 9223372036854775807 + 1", "0"),
+            ("SELECT 1 OR {E}", OVERFLOW),
+            ("SELECT 1 IN (1, 2, {E})", OVERFLOW),
+        ],
+    );
+}
+
+// Ticket #219: a `WHERE` on one table with no index computes its terms in the order of SQLite.
+// Each term is a condition that stops where SQLite stops, and a term with no column is
+// computed one time before the rows.
+#[test]
+fn where_of_a_table_with_no_index_stops_where_sqlite_stops() {
+    check_with(
+        &mut tables_219(),
+        &[
+            ("SELECT a FROM t WHERE {R} AND a <> 1", OVERFLOW),
+            ("SELECT a FROM t WHERE {R} OR a = 1", OVERFLOW),
+            ("SELECT a FROM t WHERE a <> 1 AND a <> 2 AND {R}", ""),
+            ("SELECT a FROM t WHERE a <> 1 AND ({R} OR a = 5)", "2"),
+            ("SELECT a FROM t WHERE (a <> 1 AND {R}) OR a = 7", "2"),
+            ("SELECT a FROM t WHERE a = 7 OR (a <> 1 AND {R})", "2"),
+            ("SELECT a FROM t WHERE NOT (a = 1 OR {R})", ""),
+            ("SELECT a FROM t WHERE NOT (a = 1) AND {R}", "2"),
+            ("SELECT a FROM t WHERE a BETWEEN 2 AND {R}", "2"),
+            ("SELECT a FROM t WHERE a NOT BETWEEN 2 AND {R}", "1"),
+            ("SELECT a FROM t WHERE a BETWEEN {R} AND 0", OVERFLOW),
+            ("SELECT a FROM t WHERE b BETWEEN 15 AND {R}", "2 | NULL"),
+            ("SELECT a FROM t WHERE a NOT IN (1, {R})", "2"),
+            ("SELECT a FROM t WHERE a IN ({R}, 1)", OVERFLOW),
+            ("SELECT a FROM t WHERE a <> 1 AND a IN (2, {R})", "2"),
+            ("SELECT a FROM t WHERE a IN (1, 2, {R})", "1 | 2"),
+            // A constant list of three or more: each element is computed.
+            ("SELECT a FROM t WHERE a IN (1, 2, {E})", OVERFLOW),
+            ("SELECT a FROM t WHERE a IN (1, {E})", OVERFLOW),
+            // A term with no column is computed before the rows, also for no row.
+            ("SELECT a FROM t WHERE a = 5 AND {E}", OVERFLOW),
+            ("SELECT a FROM e WHERE {E}", OVERFLOW),
+            ("SELECT a FROM e WHERE a = 5 AND {E}", OVERFLOW),
+            ("SELECT COUNT(*) FROM t WHERE a = 5 AND {E}", OVERFLOW),
+            ("SELECT a FROM t WHERE {R} AND 1 = 2", ""),
+            ("SELECT a FROM t WHERE {R} AND 1 - 1", ""),
+            ("SELECT a FROM t WHERE {R} AND NULL", ""),
+            ("SELECT a FROM t WHERE 1 OR {E}", "1 | 2 | NULL"),
+            ("SELECT a FROM t WHERE a = 1 OR {E}", OVERFLOW),
+            ("SELECT a FROM e WHERE 1 = 2 AND {E}", ""),
+            // A constant `abs` in a term with a column is computed with that term.
+            ("SELECT a FROM t WHERE a = 5 AND b = {E}", ""),
+            ("SELECT a FROM t WHERE a = 5 AND b + {E} > 0", ""),
+            ("SELECT a FROM t WHERE a = 5 AND (b = 1 OR {E})", ""),
+            ("SELECT a FROM t WHERE a = 5 AND b BETWEEN 1 AND {E}", ""),
+            ("SELECT a FROM t WHERE a = 5 AND b IN (1, {E})", ""),
+            ("SELECT a FROM t WHERE a = 5 AND b IN (1, 2, {E})", ""),
+            (
+                "SELECT a FROM t WHERE a = 5 AND CASE WHEN b > 0 THEN 1 ELSE {E} END",
+                "",
+            ),
+            ("SELECT a FROM t WHERE a = 5 AND COALESCE(b, {E})", ""),
+            // An overflow is a real number in SQLite. A term that is false after it decides.
+            (
+                "SELECT a FROM t WHERE 9223372036854775807 + b > 0 AND a = 5",
+                "",
+            ),
+            (
+                "SELECT a FROM t WHERE a BETWEEN 9223372036854775807 + b AND 0",
+                "",
+            ),
+            (
+                "SELECT a FROM t WHERE a = 5 AND 9223372036854775807 + b > 0",
+                "",
+            ),
+            // SQLite gives `2` for these two, and the engine does not compute the real number.
+            (
+                "SELECT a FROM t WHERE a <> 1 AND 9223372036854775807 + 1 > 0",
+                OVERFLOW,
+            ),
+            (
+                "SELECT a FROM t WHERE a BETWEEN 2 AND 9223372036854775807 + b",
+                OVERFLOW,
+            ),
+            // The rest of the statement does not change the order.
+            ("SELECT COUNT(*) FROM t WHERE a <> 1 AND {R}", "1"),
+            ("SELECT a FROM t WHERE a <> 1 AND {R} ORDER BY b", "2"),
+            ("SELECT a FROM t WHERE a <> 1 AND {R} LIMIT 5", "2"),
+            ("SELECT DISTINCT a FROM t WHERE a <> 1 AND {R}", "2"),
+            (
+                "SELECT x.a FROM t AS x WHERE x.a <> 1 AND abs(-9223372036854775807 - (x.b = 10))",
+                "2",
+            ),
+            (
+                "SELECT a, (SELECT COUNT(*) FROM t AS y WHERE y.a <> 1 AND \
+                 abs(-9223372036854775807 - (y.b = 10))) FROM t",
+                "1,1 | 2,1 | NULL,1",
+            ),
+            // SQLite gives `2` for each of these. The engine does not know its order there:
+            // two tables, a subquery, and a `HAVING`. It computes each operand.
+            ("SELECT t.a FROM t, s WHERE t.a <> 1 AND {R}", OVERFLOW),
+            (
+                "SELECT a FROM t WHERE a <> 1 AND {R} AND (SELECT 1)",
+                OVERFLOW,
+            ),
+            (
+                "SELECT a FROM t GROUP BY a HAVING a <> 1 AND \
+                 abs(-9223372036854775807 - (a = 1))",
+                OVERFLOW,
+            ),
+            // In a `SELECT`, SQLite puts the constant of `a = 1`, `b = 10`, `a = 9` and `a = 2`
+            // in place of that column in the other terms, and computes a term with no column
+            // left before the rows. The engine computes each operand there. SQLite gives
+            // "integer overflow" for the first two and `2` for the third.
+            ("SELECT a FROM t WHERE a = 1 AND {R} AND b = 10", OVERFLOW),
+            ("SELECT a FROM t WHERE a <> 1 AND {R} AND a = 9", OVERFLOW),
+            ("SELECT a FROM t WHERE a > 1 AND a = 2 AND {R}", OVERFLOW),
+            // A `DELETE` on a table with no index follows the same order, and it puts no
+            // constant in place of a column.
+            ("DELETE FROM t WHERE a <> 1 AND {R} AND a = 9", ""),
+            (
+                "DELETE FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))",
+                "",
+            ),
+            (
+                "DELETE FROM t WHERE abs(-9223372036854775807 - (a = 7)) AND a = 7",
+                "",
+            ),
+            ("DELETE FROM t WHERE {R} AND a = 9", OVERFLOW),
+            ("DELETE FROM e WHERE {E}", OVERFLOW),
+            ("DELETE FROM t WHERE a = 9 AND {E}", OVERFLOW),
+            ("SELECT COUNT(*) FROM t", "3"),
+        ],
+    );
+}
+
+// Ticket #219: a condition of a `CASE` and a term of a `WHERE` go on after an operand whose
+// value is a real number in SQLite, and an operand after it that decides gives the decision.
+#[test]
+fn condition_goes_on_after_an_overflow() {
+    check(&[
+        (
+            "SELECT CASE WHEN 9223372036854775807 + 1 > 0 AND 1 = 2 THEN 1 ELSE 2 END",
+            "2",
+        ),
+        (
+            "SELECT CASE WHEN 9223372036854775807 + 1 < 0 OR 1 = 1 THEN 1 ELSE 2 END",
+            "1",
+        ),
+    ]);
+}
+
+// Ticket #219: outside a condition SQLite computes each operand of `BETWEEN`. A comparison
+// that is 0 decides, so an overflow in the other bound is no error.
+#[test]
+fn between_outside_a_condition_computes_each_operand() {
+    check_with(
+        &mut tables_219(),
+        &[
+            ("SELECT 3 BETWEEN 9223372036854775807 + 1 AND 2", "0"),
+            ("SELECT 1 NOT BETWEEN 2 AND 9223372036854775807 + 1", "1"),
+            ("SELECT 3 NOT BETWEEN 9223372036854775807 + 1 AND 2", "1"),
+            (
+                "SELECT 1 BETWEEN 2 AND (-9223372036854775807 - 1) / -1",
+                "0",
+            ),
+            (
+                "SELECT 1 BETWEEN (-9223372036854775807 - 1) / -1 AND 0",
+                "0",
+            ),
+            ("SELECT 1 BETWEEN 2 AND 9223372036854775807 * 2", "0"),
+            ("SELECT 1 BETWEEN 2 AND 1 / 0", "0"),
+            ("SELECT 1 IN (1, 1 / 0)", "1"),
+            ("SELECT 1 OR 1 % 0", "1"),
+            ("SELECT 1 BETWEEN 2 AND {E}", OVERFLOW),
+            ("SELECT 3 BETWEEN {E} AND 2", OVERFLOW),
+            (
+                "SELECT a, a BETWEEN 5 AND 9223372036854775807 + b FROM t WHERE a IS NOT NULL",
+                "1,0 | 2,0",
+            ),
+            (
+                "SELECT a, a NOT BETWEEN 5 AND 9223372036854775807 + b FROM t \
+                 WHERE a IS NOT NULL",
+                "1,1 | 2,1",
+            ),
+            (
+                "SELECT a, a BETWEEN 9223372036854775807 + b AND 0 FROM t WHERE a IS NOT NULL",
+                "1,0 | 2,0",
+            ),
+            ("SELECT a, a BETWEEN 2 AND {R} FROM t", OVERFLOW),
+            ("SELECT a, a BETWEEN {R} AND 0 FROM t", OVERFLOW),
+            // SQLite gives `1, 0, 0, 0, NULL, NULL`: the result needs the real number there.
+            ("SELECT 1 BETWEEN 0 AND 9223372036854775807 + 1", OVERFLOW),
+            ("SELECT 1 BETWEEN 9223372036854775807 + 1 AND 2", OVERFLOW),
+            ("SELECT 9223372036854775807 + 1 BETWEEN 2 AND 3", OVERFLOW),
+            (
+                "SELECT 1 AND 9223372036854775807 + 1 BETWEEN 2 AND 3",
+                OVERFLOW,
+            ),
+            (
+                "SELECT NULL BETWEEN 2 AND 9223372036854775807 + 1",
+                OVERFLOW,
+            ),
+            (
+                "SELECT 1 BETWEEN NULL AND 9223372036854775807 + 1",
+                OVERFLOW,
+            ),
+        ],
+    );
+}
+
+// Ticket #219: SQLite's parser drops the operands of an `AND` with the literal 0 and the left
+// operand of `IN ()` before it reads the names, so a name that is no column there is no error.
+#[test]
+fn name_in_an_operand_that_sqlite_drops_is_no_error() {
+    let unsupported = "error: unsupported syntax at Word(\"nosuch\")";
+    let no_column = "error: no such column: nosuch";
+    check_with(
+        &mut tables_219(),
+        &[
+            ("SELECT nosuch AND 0", "0"),
+            ("SELECT 0 AND nosuch.x", "0"),
+            ("SELECT 0 AND t.a", "0"),
+            ("SELECT (0 AND nosuch) + 1", "1"),
+            ("SELECT 0 AND (1 AND nosuch)", "0"),
+            ("SELECT nosuch AND (1 AND 0)", "0"),
+            ("SELECT 0 AND nosuch AND nosuch2", "0"),
+            ("SELECT nosuch IN ()", "0"),
+            ("SELECT nosuch NOT IN ()", "1"),
+            ("SELECT CASE WHEN 0 AND nosuch THEN 1 ELSE 2 END", "2"),
+            ("SELECT COALESCE(NULL, 0 AND nosuch)", "0"),
+            ("SELECT 1 IN (1, 0 AND nosuch)", "1"),
+            ("SELECT (SELECT 0 AND nosuch)", "0"),
+            ("SELECT 1 LIMIT 0 AND nosuch", ""),
+            ("SELECT a FROM t LIMIT 0 AND nosuch", ""),
+            ("SELECT a FROM t LIMIT 1 OFFSET 0 AND nosuch", "1"),
+            // A dropped aggregate function makes no aggregate query.
+            ("SELECT 0 AND COUNT(*) FROM t", "0 | 0 | 0"),
+            ("SELECT nosuch IN () AND COUNT(*) FROM t", "0 | 0 | 0"),
+            ("SELECT 0 AND SUM(nosuch) FROM t", "0 | 0 | 0"),
+            // SQLite gives "no such column: nosuch" for these. With no `FROM` the error here
+            // is the one of a token that the grammar does not permit.
+            ("SELECT 1 AND nosuch", unsupported),
+            ("SELECT 1 OR nosuch", unsupported),
+            ("SELECT 1 IN (1, nosuch)", unsupported),
+            ("SELECT 1 BETWEEN 2 AND nosuch", unsupported),
+            ("SELECT 0 AND nosuch, nosuch", unsupported),
+            // SQLite gives "incomplete input".
+            ("SELECT 0 AND (", "error: unexpected end of the statement"),
+            (
+                "SELECT 0 AND nosuch +",
+                "error: unexpected end of the statement",
+            ),
+            // SQLite gives 0: its parser drops the call too. Only a name is no error here.
+            (
+                "SELECT 0 AND (nosuch + abs(1, 2))",
+                "error: wrong number of arguments to function abs",
+            ),
+            (
+                "SELECT 0 AND nosuch(1)",
+                "error: unsupported syntax at Word(\"nosuch\")",
+            ),
+            // With `FROM`.
+            ("SELECT a, nosuch AND 0 FROM t", "1,0 | 2,0 | NULL,0"),
+            ("SELECT a, nosuch IN () FROM t", "1,0 | 2,0 | NULL,0"),
+            ("SELECT a, 0 AND t.nosuch FROM t", "1,0 | 2,0 | NULL,0"),
+            ("SELECT a, 0 AND x.a FROM t", "1,0 | 2,0 | NULL,0"),
+            ("SELECT a FROM t WHERE 0 AND nosuch", ""),
+            ("SELECT a FROM t WHERE nosuch AND 0", ""),
+            ("SELECT a FROM t WHERE a = 1 OR (0 AND nosuch)", "1"),
+            ("SELECT COUNT(*) FROM t WHERE 0 AND nosuch", "0"),
+            ("SELECT 0 AND nosuch FROM e", ""),
+            (
+                "SELECT a, (SELECT 0 AND nosuch FROM e) FROM t",
+                "1,NULL | 2,NULL | NULL,NULL",
+            ),
+            ("SELECT a FROM t GROUP BY a HAVING 0 AND nosuch", ""),
+            ("SELECT a FROM t WHERE a = 1 OR nosuch", no_column),
+            ("SELECT a FROM t WHERE a <> 1 AND nosuch", no_column),
+            ("SELECT a, 1 AND nosuch FROM t", no_column),
+            // The `AND` is the literal 0, so it is the number of a result column, and 0 is out
+            // of range. SQLite gives "1st ORDER BY term out of range - should be between 1
+            // and 1", and the same for `GROUP BY`.
+            (
+                "SELECT a FROM t ORDER BY 0 AND nosuch",
+                "error: ORDER BY term 1 out of range - should be between 1 and 1",
+            ),
+            (
+                "SELECT a FROM t ORDER BY 0 AND a",
+                "error: ORDER BY term 1 out of range - should be between 1 and 1",
+            ),
+            (
+                "SELECT a FROM t ORDER BY -(0 AND a)",
+                "error: ORDER BY term 1 out of range - should be between 1 and 1",
+            ),
+            (
+                "SELECT 1 ORDER BY 0 AND nosuch",
+                "error: ORDER BY term 1 out of range - should be between 1 and 1",
+            ),
+            (
+                "SELECT a FROM t GROUP BY 0 AND nosuch",
+                "error: GROUP BY term 1 out of range - should be between 1 and 1",
+            ),
+            (
+                "SELECT a FROM t GROUP BY 0 AND a",
+                "error: GROUP BY term 1 out of range - should be between 1 and 1",
+            ),
+            // In a `DELETE` and in the `VALUES` of an `INSERT`.
+            ("DELETE FROM t WHERE 0 AND nosuch", ""),
+            ("DELETE FROM t WHERE a = 9 AND (0 AND nosuch)", ""),
+            ("SELECT COUNT(*) FROM t", "3"),
+            ("INSERT INTO e VALUES (0 AND nosuch, 1)", ""),
+            ("SELECT a, b FROM e", "0,1"),
+        ],
+    );
 }

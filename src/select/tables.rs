@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::aggregate;
+use super::compute;
 use super::group::Grouping;
 use super::index::{self, Index, NewKeys};
 use super::limit::{Cut, Limit};
@@ -1255,6 +1256,21 @@ impl<'a> Plan<'a> {
             });
             compute.count(combinations)?;
         }
+        // The terms of the `WHERE` that each row computes, in the order of SQLite, when the
+        // engine knows that order: `compute::where_terms`. The terms with no column are computed
+        // one time before the rows, also for a table with no row, as SQLite does.
+        let where_terms = match (self.filter, &picked[..]) {
+            (Some(filter), [table]) if no_index(table) => compute::where_terms(tree, filter, true),
+            _ => None,
+        };
+        let mut each = where_terms.as_ref().map(|(terms, _)| &terms[..]);
+        if let Some((terms, first)) = &where_terms {
+            match compute.before_rows(&terms[..*first])? {
+                Some(false) => more = false,
+                Some(true) => each = Some(&terms[*first..]),
+                None => {}
+            }
+        }
         // The index of the current row of each table. The last table changes fastest.
         let mut at = vec![0; picked.len()];
         while more && !rows.full() {
@@ -1266,9 +1282,10 @@ impl<'a> Plan<'a> {
                 };
                 compute.row.extend_from_slice(&table.rows[index]);
             }
-            let keep = match self.filter {
-                Some(filter) => compute.holds(filter)?,
-                None => true,
+            let keep = match (each, self.filter) {
+                (Some(terms), _) => compute.keeps(terms)?,
+                (None, Some(filter)) => compute.holds(filter)?,
+                (None, None) => true,
             };
             if keep {
                 if let Some(groups) = &mut groups {
@@ -1347,6 +1364,13 @@ impl<'a> Plan<'a> {
 /// Measurements: `docs/sqlite-measurements.md`, section `first`.
 fn insert_order(picked: &[&Table]) -> bool {
     matches!(picked, [table] if table.primary_key.is_none() && table.indexes.is_empty())
+}
+
+/// True when SQLite reads the table with no index: it has no index and no `INTEGER PRIMARY
+/// KEY`. A `WHERE` on that one table computes its terms in the order of
+/// `compute::where_terms`. Measurements: `docs/sqlite-measurements.md`, section `where_terms`.
+pub(super) fn no_index(table: &Table) -> bool {
+    table.primary_key.is_none() && table.indexes.is_empty()
 }
 
 /// True when the engine and SQLite 3.46.1 read the row combinations of these tables in the

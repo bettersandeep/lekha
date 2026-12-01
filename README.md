@@ -699,7 +699,7 @@ A transaction holds the changes of the tables in memory. There is no file.
 An open transaction keeps an undo log in memory: for each change since the `BEGIN`, what undoes it. `COMMIT` and `END` drop the log, and `ROLLBACK` applies it in reverse order. An `INSERT` keeps the number of rows before it and no key: its undo takes the primary key values and the keys of the unique indexes from the rows that it removes. A `DELETE` moves its rows into the log with their places, `DROP TABLE` and `DROP INDEX` move the table or the index into the log with its place, and `CREATE TABLE` and `CREATE INDEX` keep what removes them. Nothing is copied. SQLite does the same with pages: for a database in memory it keeps the original of each page that the transaction changes, in its rollback journal in memory (section `mod transaction` of `docs/sqlite-measurements.md`).
 The rule for the code: each code path that changes stored data records its undo entry while a transaction is open. A future `UPDATE` (#158) follows the same rule.
 The log holds each row that a `DELETE` removed and each table and index that a `DROP` removed until the transaction ends: `COMMIT` and `END` free them, `ROLLBACK` puts them back in the tables, and a `Database` that goes away frees them with it. So a `DELETE FROM t` on a table of a million rows inside a transaction keeps the million rows in memory until then.
-The two limits (section "The two limits") do not count the log: they count row combinations and the rows of a result, not memory. A `DELETE`, a `DROP` and an `INSERT ... VALUES` read no row combination, so no limit bounds the size of the log. An `INSERT ... SELECT` adds to the count of row combinations as each `SELECT` does, and its entry in the log is one number of rows, whatever it inserts.
+The limit of row combinations and the limit of result rows (section "The limits") do not count the log: they count row combinations and the rows of a result, not memory. A `DELETE`, a `DROP` and an `INSERT ... VALUES` read no row combination, so these two limits do not bound the size of the log. An `INSERT ... SELECT` adds to the count of row combinations as each `SELECT` does, and its entry in the log is one number of rows, whatever it inserts. The work limit counts each entry that a statement writes into the log, one unit for each row of an `INSERT` and of a `DELETE`, and each entry that a `ROLLBACK` applies, so it bounds the log (section "The work limit").
 Before a `ROLLBACK` changes a table, it checks each entry of the log against the tables, in the order in which it applies them. An entry that does not fit is an error that names it, `the undo log does not fit the tables at entry 2 of 5: ...`: the `ROLLBACK` then changes nothing and the transaction stays open. No statement makes such a log. The check compares the places and the numbers of tables, rows, columns and indexes, so a code path that forgets to record its entry gives this error when the numbers no longer match, not tables that are half rolled back. A forgotten entry whose numbers still match is not found by the check.
 
 - `BEGIN [DEFERRED | IMMEDIATE | EXCLUSIVE] [TRANSACTION]` starts a transaction. In SQLite the three kinds differ in when the transaction starts to read and to write the database file, and so in its locks. A `Database` here has no file and no lock, so the three are one kind. The keywords are case-insensitive.
@@ -717,10 +717,15 @@ The type error above is `datatype mismatch` there and `text in a column of the t
 A text in an `INTEGER` column is an error here and a value in SQLite (section "INSERT"), so `INSERT INTO t VALUES(1), (2), ('x'), (4), (5)` on `t(a INTEGER)` adds five rows inside a transaction there and none here.
 SQLite 3.46.1 keeps the first two rows of `INSERT INTO s VALUES(1), (2), ('x'), (4), (5)` inside a transaction when `s` is a `STRICT` table, and gives `cannot store TEXT value in INTEGER column s.a`. The engine has no `STRICT` table, so it has no such case.
 
-### The two limits
+### The limits
 
-A `Database` can have two limits on its `SELECT`s. A new `Database` has none.
+A `Database` can have three limits: on the row combinations of its `SELECT`s, on the rows of a result, and on its work. A new `Database` has none, and `Database::limits` gives the limits of a database.
 They are limits of this engine for a caller that runs the SQL of a stranger. SQLite has no such limit.
+The count of row combinations and the count of work start when the database is new. Each adds up over the statements of each `execute_script` call and over each `execute` call, and no statement that works sets it back.
+A statement that is an error adds nothing to either count, and inside a transaction it changes nothing and the transaction stays open (section "Transactions"). A `ROLLBACK` gives back no count.
+`lekha::public` has the limits of the page and the server (section "The page and the server").
+
+#### The limit of row combinations
 
 `Database::set_row_combination_limit` sets the highest number of row combinations that the `SELECT`s of the database read.
 A `SELECT` with `FROM` reads one row combination for each combination of one row of each table of its `FROM`, also when its `WHERE` keeps few of them. Three tables of 400 rows each are 64 million.
@@ -730,21 +735,70 @@ The `SELECT` of an `INSERT ... SELECT` counts as each other `SELECT` does, for t
 Each run of a subquery counts for this limit as a `SELECT` does: the section "Subqueries" says how many times a subquery runs. A run of a subquery that takes the count above the limit is the same error, and the number after `the statements before it read` then has the row combinations that the statement counted before that run.
 A statement that is an error adds nothing to the count: the count goes back to the number of before the statement. That holds for each error, not only for this one, and also when the outer query or a subquery of the statement counted before the error. So the row combinations that such a statement read are not in the count.
 An `INSERT ... VALUES`, a `DELETE`, each `CREATE` and `DROP`, and `BEGIN`, `COMMIT`, `END` and `ROLLBACK` read no row combination.
-The two limits count the statements inside a transaction as they count them outside one. A `ROLLBACK` undoes the changes of the tables and gives back none of the row combinations that were counted. This is a rule of this engine: SQLite has no such limit.
+The limits count the statements inside a transaction as they count them outside one. A `ROLLBACK` undoes the changes of the tables and gives back none of the row combinations that were counted. This is a rule of this engine: SQLite has no such limit.
 A `SELECT` without `FROM` reads none of its own. It adds the row combinations of each run of its subqueries: `SELECT (SELECT COUNT(*) FROM t)` adds the rows of `t`.
 A `SELECT` with a table that has no row reads none too, so it is never this error.
 A number of row combinations that does not fit 64 bits is above each limit, and the error text then has `reads more than 18446744073709551615`.
+
+#### The limit of result rows
 
 `Database::set_result_row_limit` sets the highest number of rows in the result of one `SELECT`.
 A `SELECT` with more rows is an error that names the limit, `the result has more than 1000 rows`, and with no `LIMIT` it stops at the first row above the limit.
 The limit counts the rows of the result of the statement, after its `LIMIT` and `OFFSET`. It does not count the rows of a subquery.
 A `SELECT` with a `LIMIT` holds no more result rows than this limit and the rows of its `LIMIT` and `OFFSET`, in the forms of the section "LIMIT and OFFSET" where the order of the rows is sure. In the other forms it can hold each row before the cut, and the limit of row combinations is the bound there.
 The limit holds for each `SELECT` of a script, not only for the last one.
+It also holds for the `SELECT` of an `INSERT ... SELECT`, so one such `INSERT` adds no more rows than the limit.
+
+#### The work limit
+
+`Database::set_work_limit` sets the highest number of units of work of the statements of the database. The limit of row combinations bounds only the `SELECT`s, and this limit bounds each statement.
+One unit is one row that a statement reads or writes:
+
+- A `SELECT`: each row combination, as the limit of row combinations counts it, also for each run of a subquery and for the `SELECT` of an `INSERT ... SELECT`. Then each row that a `GROUP BY` groups, each row that a `DISTINCT` checks, and each row that an `ORDER BY` sorts, also in a subquery. An aggregate function with no `GROUP BY` adds nothing.
+- An `INSERT`: each row that it writes, and one more for each unique index of the table, whose key it writes. In a transaction, each row one more time for the entry of the undo log.
+- A `DELETE`: each row of the table, which it reads for its `WHERE`. When it removes a row: each row of the table one more time, which goes or moves; each row that stays one more time for the primary key and for each unique index, whose keys it makes again; and in a transaction, each removed row one more time for the undo log, and one more for the primary key and for each unique index, whose keys the undo puts back.
+- A `CREATE UNIQUE INDEX`: each row of the table. A `CREATE INDEX` reads no row: the engine keeps no key for an index that is not unique.
+- A `CREATE TABLE`, a `CREATE INDEX`, a `DROP TABLE` and a `DROP INDEX`: one unit in a transaction, for the entry of the undo log, and none outside one.
+- A `ROLLBACK`: each entry that it applies, with one unit for each row that the undo of an `INSERT` removes and for each row that the undo of a `DELETE` puts back. `BEGIN`, `COMMIT` and `END` need none.
+
+A statement counts its units before it does that work, so a statement that takes the count above the limit is an error that names the limit, and it changes nothing: `too much work: this statement needs 1000 units of work or more, the statements before it did 499010, and the work limit is 500000`.
+The first number is the work of the statement up to the place where it stopped, so the statement can need more. A `SELECT` counts its row combinations before it reads a row, and the rows of a group, a `DISTINCT` or a sort one by one.
+When a `SELECT` is above the limit of row combinations and the work limit, the error is the one of the limit of row combinations.
+A `ROLLBACK` above the limit is the same error: it changes nothing, and the transaction stays open.
+A number of units that does not fit 64 bits is above each limit, and the error text then has `needs more than 18446744073709551615 units of work`.
+A unit is a row and not a time: the units do not count the size of an expression. So a `SELECT` of 100,000 row combinations with a long `WHERE` needs the same units as one with a short `WHERE`, and it takes longer (section "The page and the server").
 
 ### The page and the server
 
-The live page and the server run each request as one script on a new database: `execute_script`, with a limit of 100,000 row combinations for the whole request and of 1,000 rows for an answer.
+The live page and the server run each request as one script on a new database: `execute_script`, with a limit of 100,000 row combinations and of 500,000 units of work for the whole request, and of 1,000 rows for the result of a `SELECT`.
 The SQL of a request has 2,000 bytes at most.
+Both take each of these limits from one place, the module `lekha::public` of the engine crate (`src/public.rs`), so they cannot differ, and a test of each checks that its database has them.
+
+The work limit comes from a measurement of ticket #218, on 1 Dec 2026, with the engine built with the settings of a release build (`opt-level = 3`, no debug assertions and no overflow checks), in the Docker VM of the machine of the run. For each kind of script that the ticket names, it tried the scripts of at most 2,000 bytes with a table of 1,000 to 58,000 rows and kept the slowest one with no work limit. The limit of 1,000 result rows counts the rows of the `SELECT` of an `INSERT`, so these scripts make a table with one `INSERT ... SELECT` for each 1,000 rows, and 2,000 bytes hold 47 of them. `src/public/measure.rs` has the scripts, and the ignored test `measurement` in `src/public/tests.rs` prints the times: `cargo test --release --lib -- --ignored --nocapture measurement`. The times are the fastest of 3 runs, from the start of the script to the drop of the database. In the table, "as often as fits" is the statement again and again up to 2,000 bytes.
+
+| Script | Bytes | No work limit | 500,000 units |
+|---|---|---|---|
+| 20 unique indexes on a table of 16,000 rows, then `DELETE` of one row as often as fits | 1,998 | 774.0 ms | 36.2 ms, error at statement 42 |
+| 30 unique indexes on an empty table, then 22 `INSERT ... SELECT` of 1,000 rows | 1,981 | 223.8 ms | 134.2 ms, error at statement 51 |
+| `SELECT DISTINCT MAX(...) ... GROUP BY ... ORDER BY ... LIMIT 1` of 100,000 row combinations | 231 | 82.4 ms | 83.8 ms |
+| `DELETE` with a `WHERE` of `a+a+...` up to 2,000 bytes, on 22,000 rows | 1,999 | 78.0 ms | 77.3 ms |
+| `GROUP BY` of 100,000 rows | 214 | 53.0 ms | 52.8 ms |
+| `CREATE UNIQUE INDEX` and `DROP INDEX` as often as fits, on 22,000 rows | 1,977 | 45.1 ms | 39.1 ms, error at statement 68 |
+| `DISTINCT` of 100,000 rows | 197 | 32.9 ms | 32.3 ms |
+| `DELETE` that removes no row, as often as fits, on 28,000 rows | 1,979 | 25.4 ms | 13.6 ms, error at statement 49 |
+| `DELETE` of one row as often as fits, on 25,000 rows | 1,985 | 25.3 ms | 8.5 ms, error at statement 39 |
+| `ORDER BY` of 100,000 rows | 188 | 20.3 ms | 20.5 ms |
+| `BEGIN`, `DELETE` of one row and `ROLLBACK` as often as fits, on 25,000 rows | 1,975 | 17.8 ms | 8.6 ms, error at statement 56 |
+| nested subqueries: 9 levels, each one run for each row around it, 100,000 row combinations | 441 | 12.6 ms | 12.6 ms |
+| `BEGIN`, `DELETE FROM t` and `ROLLBACK` as often as fits, on 25,000 rows | 1,986 | 11.3 ms | 3.1 ms, error at statement 44 |
+| 47 `INSERT ... SELECT` of 1,000 rows: the largest table | 1,981 | 4.6 ms | 4.2 ms |
+| `CREATE INDEX` and `DROP INDEX` as often as fits, on 46,000 rows | 1,979 | 3.9 ms | 4.0 ms |
+| `BEGIN` and `COMMIT` as often as fits, on 46,000 rows | 1,995 | 3.5 ms | 3.6 ms |
+
+The same build makes a table of 100,000 rows with one `INSERT ... SELECT` in 16.8 ms, on a database with no limit of result rows.
+With 1,000,000 units, the `INSERT` into the table with 30 unique indexes took 201.7 ms, so the limit is 500,000. The key of a unique index is the slowest unit, about 0.28 microseconds.
+A unit does not count the size of an expression, so the work limit does not bound one kind of script: `SELECT COUNT(*) FROM d v,d w,d x,d y,d z WHERE v.a+v.a+...` up to 2,000 bytes reads 100,000 row combinations, 100,000 units, and took 341.4 ms with no work limit and 340 to 351 ms with each work limit that the measurement tried. The limit of row combinations allows it, as before this ticket.
+The Raspberry Pi is slower than the machine of the measurement.
 There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
 A transaction can cover statements of the script, and a transaction that is still open at the end of the request ends with its database.
 Each answer of `POST /query` of the server has the header `Server-Timing: engine;dur=<milliseconds with 3 decimals>`: the time of the engine from the start of the script to the end of its last statement, without the read of the request and the write of the answer. It is there for an answer that works and for one that is an error. With CORS on, `Access-Control-Expose-Headers: Server-Timing` lets the project page read it. The body does not change.
@@ -765,7 +819,7 @@ The input:
 - The input is lines of UTF-8 text. A line ends with a newline, and the last line needs none.
 - A line with text is one SQL statement. It runs with `Database::execute` on the current database. The command line does not split, change or join statements, so a `;` is the error of `execute`.
 - An empty line, or a line with only spaces, ends the current database. The next statement runs on a new database. Each input starts with a new database.
-- Each new database has two limits: `set_row_combination_limit(50_000_000)` and `set_result_row_limit(100_000)`. So a generated query cannot run without end. "The two limits" has their rules.
+- Each new database has two limits: `set_row_combination_limit(50_000_000)` and `set_result_row_limit(100_000)`. So a generated query cannot run without end. "The limits" has their rules. It has no work limit.
 
 The output:
 
@@ -991,7 +1045,7 @@ A script is one statement, or more with a `;` between them, and the answer is th
 The server keeps nothing after a request.
 `GET /` of the server is a home page where a visitor types a script and sees the answer of that server, with the time of the engine and of the whole request.
 Each answer of `POST /query` has the header `Server-Timing`. The section "The page and the server" says what it holds.
-`server/README.md` has the routes, the page, the two limits on the `SELECT`s of a script, the other limits and how to run it.
+`server/README.md` has the routes, the page, the limits of the engine for a script, the other limits and how to run it.
 
 ### The live page
 
@@ -1003,7 +1057,7 @@ The list "Examples that work" has 10 examples, each with a short name: tables, `
 The list "Not built yet" has three scripts that give an error today. A result says how many rows it has.
 The button "Run" runs the script in the engine in the browser, on a new database.
 The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi 5 with 8 GB in the project owner's home.
-The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.
+The two have the same limits, from `lekha::public`: 100,000 row combinations and 500,000 units of work for one run, and 1,000 rows for the result of a `SELECT`. Nothing is kept after a run.
 The result then says that the answer came from the Raspberry Pi, the time of the engine from the header `Server-Timing`, and how many milliseconds the whole request took. Without the header, it says only the time of the whole request.
 After "Run", the result has the time of the engine in the browser in the same form.
 The score line leads with SQLite's whole test suite, from `tests/slt/fullsuite.txt`, and then gives the test files of this repo. It calls them records, and says what a record is.

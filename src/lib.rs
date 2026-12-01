@@ -5,6 +5,7 @@
 use std::fmt;
 
 mod lexer;
+pub mod public;
 mod select;
 
 /// The version of this build.
@@ -135,6 +136,17 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The limits of a database: `Database::limits` gives them. `None` is no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Limits {
+    /// `Database::set_row_combination_limit`.
+    pub row_combinations: Option<u64>,
+    /// `Database::set_result_row_limit`.
+    pub result_rows: Option<usize>,
+    /// `Database::set_work_limit`.
+    pub work: Option<u64>,
+}
+
 /// One database in memory. Its tables live in this value, and nothing is written to a file.
 #[derive(Default)]
 pub struct Database {
@@ -191,9 +203,32 @@ impl Database {
     /// table of its `FROM`, and so does each run of a subquery. The count adds up over each call.
     /// A run above the limit is an error before it reads a row. A statement that is an error
     /// adds nothing, and a `ROLLBACK` gives back nothing. A limit of this engine for the SQL of
-    /// a stranger, not of SQLite: `README.md`, section "The two limits", has each rule.
+    /// a stranger, not of SQLite: `README.md`, section "The limits", has each rule.
     pub fn set_row_combination_limit(&mut self, limit: u64) {
         self.limits.combination_limit = Some(limit);
+    }
+
+    /// Sets the highest number of units of work of the statements of this database. A new
+    /// database has no limit. One unit is one row that a statement reads or writes: a row
+    /// combination of a `SELECT` or of a run of a subquery, a row that `INSERT` writes, a row
+    /// that `DELETE` or `CREATE UNIQUE INDEX` reads, a row that `ORDER BY`, `GROUP BY` or
+    /// `DISTINCT` sorts or groups, and an entry that the undo log of a transaction writes or that
+    /// `ROLLBACK` applies. The count adds up over each call, as the count of row combinations
+    /// does. A statement that takes it above the limit is an error that names the limit, and it
+    /// changes nothing. A `ROLLBACK` gives back no work. A limit of this engine for the SQL of a
+    /// stranger, not of SQLite: `README.md`, section "The limits", has the units of each
+    /// statement.
+    pub fn set_work_limit(&mut self, limit: u64) {
+        self.limits.work_limit = Some(limit);
+    }
+
+    /// The limits of this database. A limit that is not set is `None`.
+    pub fn limits(&self) -> Limits {
+        Limits {
+            row_combinations: self.limits.combination_limit,
+            result_rows: self.limits.result_row_limit,
+            work: self.limits.work_limit,
+        }
     }
 
     /// Sets the highest number of rows in the result of one `SELECT` of this database.
@@ -208,6 +243,9 @@ impl Database {
         self.limits.result_row_limit = Some(limit);
     }
 }
+
+#[cfg(test)]
+mod work_tests;
 
 #[cfg(test)]
 mod tests {

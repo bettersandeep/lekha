@@ -77,6 +77,14 @@ impl<'t, 'a> Compute<'t, 'a> {
         }
     }
 
+    /// Counts units of work of the statement: `Limits::work` has the rules.
+    pub(super) fn work(&mut self, units: Option<u64>) -> Result<(), Error> {
+        match &mut self.limits {
+            Some(limits) => limits.work(units),
+            None => Ok(()),
+        }
+    }
+
     /// The error for a result of `rows` rows that is above the limit of the database.
     /// The limit is for the result of a statement. The rows of a subquery are no result of
     /// a statement, so no number of them is this error: the limit of row combinations is

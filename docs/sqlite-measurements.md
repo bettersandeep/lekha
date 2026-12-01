@@ -2186,7 +2186,9 @@ SQLite gives an error too for `DELETE FROM t x`, `DELETE t`, `DELETE FROM t WHER
 `DELETE FROM t WHERE a = 1 ORDER BY a` ("ORDER BY without LIMIT on DELETE").
 
 The engine does not count the rows that a `DELETE` reads for the limit on the row
-combinations. That limit is for the `SELECT`s of a database (`README.md`, "The two limits").
+combinations. That limit is for the `SELECT`s of a database (`README.md`, "The limits"). The
+work limit counts them (ticket #218). It is a limit of this engine, so no measurement of SQLite
+is behind it.
 
 ## kept
 
@@ -2651,8 +2653,9 @@ function, in a `CASE`, in the `WHERE` and in a row of a `DISTINCT` (section `Key
 gives a value there. The error is for a row that has a text in the column: a row with NULL
 there, and a table with no row, give no such error.
 
-`limits` has the two limits of the database. They are limits of this engine and not of
-SQLite. The number of row combinations is the product of the row counts of the tables of
+`limits` has the limits of the database. They are limits of this engine and not of
+SQLite, and so is the work limit of ticket #218 (`README.md`, section "The limits"). The
+number of row combinations is the product of the row counts of the tables of
 the `FROM`, also when a `WHERE` keeps few of them: the engine reads each one. The
 statement is an error before it reads the first one when that number takes the count of
 the database above the limit. Each error of the syntax and of the names comes first.

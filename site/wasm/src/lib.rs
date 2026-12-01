@@ -9,14 +9,15 @@
 
 use lekha::{Database, Value};
 
-/// The longest SQL that `run` accepts, in bytes. `site.js` has the same limit.
-const MAX_SQL: usize = 2000;
-/// The row combinations that all `SELECT`s of one run read together, at most.
-/// `server/src/lib.rs` has the same limit, so the page and the server give the same answer.
-const MAX_COMBINATIONS: u64 = 100_000;
-/// The rows of the result of one `SELECT`, at most. So an answer has no more rows.
-/// `server/src/lib.rs` has the same limit.
-const MAX_ROWS: usize = 1000;
+/// The longest SQL that `run` accepts, in bytes, from the engine crate. `site.js` has the same
+/// number, and a test checks it.
+const MAX_SQL: usize = lekha::public::MAX_SCRIPT_BYTES;
+
+/// The new database of one run, with the limits of `lekha::public::LIMITS`: the server of
+/// `server/` has the same ones, so the page and the server give the same answer.
+fn database() -> Database {
+    lekha::public::database()
+}
 
 /// Gives the page `len` bytes of memory, for the SQL.
 #[unsafe(no_mangle)]
@@ -59,10 +60,7 @@ fn answer(sql: &[u8]) -> String {
     let Ok(sql) = std::str::from_utf8(sql) else {
         return error("The SQL is not UTF-8.");
     };
-    let mut database = Database::new();
-    database.set_row_combination_limit(MAX_COMBINATIONS);
-    database.set_result_row_limit(MAX_ROWS);
-    let rows = match database.execute_script(sql) {
+    let rows = match database().execute_script(sql) {
         Ok(rows) => rows,
         Err(e) => return error(&e.to_string()),
     };
@@ -191,6 +189,50 @@ mod tests {
         // 100,000 row combinations in one SELECT work.
         let most = format!("{}SELECT 1 FROM d, d, d, d, d WHERE 0", table("d", 10));
         assert_eq!(answer(most.as_bytes()), r#"{"ok":true,"rows":[]}"#);
+    }
+
+    /// The page takes each limit from the engine crate, and so does the server of `server/`.
+    /// `site.js` checks the length of the SQL with the same number.
+    #[test]
+    fn database_of_a_run_has_the_limits_of_the_engine_crate() {
+        let limits = database().limits();
+        assert_eq!(limits, lekha::public::LIMITS);
+        assert!(limits.row_combinations.is_some());
+        assert!(limits.result_rows.is_some());
+        assert!(limits.work.is_some());
+        assert_eq!(MAX_SQL, lekha::public::MAX_SCRIPT_BYTES);
+        let site = include_str!("../../site.js");
+        assert!(site.contains(&format!("\nconst MAX_SQL = {MAX_SQL}; ")));
+    }
+
+    /// One run has one budget of work for all its statements, also for `DELETE`s that read
+    /// no row combination. A run takes 2,000 bytes at most, so the table has as many rows as
+    /// the 2,000 bytes allow.
+    #[test]
+    fn run_above_the_work_limit_is_an_error_that_names_it() {
+        let Some(limit) = lekha::public::LIMITS.work else {
+            panic!("no work limit");
+        };
+        // `k` has 1,000 rows, and each `INSERT` adds them to `t`.
+        let mut sql = format!(
+            "{}CREATE TABLE k(a INTEGER); INSERT INTO k SELECT 1 FROM d, d, d; \
+             CREATE TABLE t(a INTEGER); ",
+            table("d", 10)
+        );
+        let insert = "INSERT INTO t SELECT a FROM k; ";
+        let delete = "BEGIN; DELETE FROM t; ROLLBACK; ";
+        while sql.len() + insert.len() + 20 * delete.len() <= MAX_SQL {
+            sql.push_str(insert);
+        }
+        while sql.len() + delete.len() <= MAX_SQL {
+            sql.push_str(delete);
+        }
+        let answer = answer(sql.trim_end().as_bytes());
+        assert!(answer.contains(": too much work: "), "{answer}");
+        assert!(
+            answer.ends_with(&format!(r#"and the work limit is {limit}"}}"#)),
+            "{answer}"
+        );
     }
 
     #[test]

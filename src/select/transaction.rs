@@ -4,15 +4,15 @@
 //! `BEGIN` starts an empty undo log, `COMMIT` drops it, and `ROLLBACK` checks it and applies it
 //! in reverse order: the tables of the `BEGIN` come back, or nothing changes. `Undo` has the
 //! rule for each code path that changes stored data. A statement that is an error changes
-//! nothing, inside a transaction too, and the transaction stays open. The two limits of the
-//! database are not in the log, so a `ROLLBACK` gives back no count.
+//! nothing, inside a transaction too, and the transaction stays open. The counts of the limits
+//! of the database are not in the log, so a `ROLLBACK` gives back no count, and its undo is work.
 //! `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are errors here.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod transaction`.
 
-use super::Parser;
 use super::index::Index;
 use super::tables::Table;
 use super::value::Cell;
+use super::{Limits, Parser};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -30,7 +30,10 @@ pub struct Transaction {
 /// `Transaction::record` while a transaction is open, after the change and only when the
 /// statement is done, so a statement that is an error records nothing. The entry moves what
 /// the change removed into the log, with no copy, or says how to remove what the change
-/// added. A future `UPDATE` (ticket #158) follows the same rule.
+/// added. Before the change, the statement counts the units of work of the entry with
+/// `Limits::logged`: one for each row of the entry, and for a `DELETE` also one for each key
+/// that its undo puts back. `fit` gives the `ROLLBACK` that applies it one unit for each row.
+/// A future `UPDATE` (ticket #158) follows the same rules.
 ///
 /// `ROLLBACK` applies the entries in reverse order, so the tables before each entry are the
 /// tables just after its change: each place in a list is right at that time. Before it
@@ -92,6 +95,7 @@ pub(super) fn is_transaction(first: &str) -> bool {
 /// Measurements: `docs/sqlite-measurements.md`, section `mod transaction`.
 pub(super) fn run(
     tables: &mut Vec<Table>,
+    limits: &mut Limits,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -124,9 +128,11 @@ pub(super) fn run(
         return Err(Error(format!("cannot {what} - no transaction is active")));
     };
     // A log that does not fit is an error before any change: the tables and the log stay as
-    // they are, and the transaction stays open.
+    // they are, and the transaction stays open. So is a log whose undo takes the count of
+    // work above the work limit: `fits` gives the units, and a `ROLLBACK` gives back no work.
     if !commit {
-        fits(tables, log)?;
+        let units = fits(tables, log)?;
+        limits.work(Some(units))?;
     }
     let log = transaction.log.take().unwrap_or_default();
     if !commit {
@@ -160,35 +166,41 @@ impl Shape {
 /// table as the entries before would change it, so an entry is checked against the tables
 /// just before its undo. When each entry fits, `apply` reads no place that is not there.
 /// Otherwise the error names the first entry that does not fit, in that order.
-fn fits(tables: &[Table], log: &[Undo]) -> Result<(), Error> {
+/// It gives the units of work of the undo: `fit` has them.
+fn fits(tables: &[Table], log: &[Undo]) -> Result<u64, Error> {
     let mut shapes: Vec<Shape> = tables.iter().map(Shape::of).collect();
+    let mut units: u64 = 0;
     for (at, undo) in log.iter().enumerate().rev() {
-        if !fit(&mut shapes, undo) {
+        let Some(entries) = fit(&mut shapes, undo) else {
             return Err(Error(format!(
                 "the undo log does not fit the tables at entry {} of {}: {}",
                 at + 1,
                 log.len(),
                 name(undo)
             )));
-        }
+        };
+        units = units.saturating_add(u64::try_from(entries).unwrap_or(u64::MAX));
     }
-    Ok(())
+    Ok(units)
 }
 
-/// True when the entry fits the shapes. Then the shapes become those after its undo.
-fn fit(shapes: &mut Vec<Shape>, undo: &Undo) -> bool {
+/// The units of work of the undo of the entry, when it fits the shapes, and `None` when it
+/// does not. Then the shapes become those after its undo. An entry of an `INSERT` is one unit
+/// for each row that its undo removes, an entry of a `DELETE` one for each row that it puts
+/// back, and each other entry one unit. The statement that wrote the entry counted these
+/// units too, and for a `DELETE` also the keys that the undo puts back: `Limits::logged`.
+fn fit(shapes: &mut Vec<Shape>, undo: &Undo) -> Option<usize> {
     match undo {
         Undo::Insert { table, rows } => match shapes.get_mut(*table) {
             Some(shape) if *rows <= shape.rows => {
+                let removed = shape.rows - *rows;
                 shape.rows = *rows;
-                true
+                Some(removed)
             }
-            _ => false,
+            _ => None,
         },
         Undo::Delete { table, removed } => {
-            let Some(shape) = shapes.get_mut(*table) else {
-                return false;
-            };
+            let shape = shapes.get_mut(*table)?;
             // The places go up, the last one is a place of the table after the undo, and each
             // row has one cell for each column.
             let total = shape.rows + removed.len();
@@ -196,29 +208,29 @@ fn fit(shapes: &mut Vec<Shape>, undo: &Undo) -> bool {
             let inside = removed.last().is_none_or(|(at, _)| *at < total);
             let wide = removed.iter().all(|(_, row)| row.len() == shape.columns);
             shape.rows = total;
-            ascending && inside && wide
+            (ascending && inside && wide).then_some(removed.len())
         }
-        Undo::CreateTable => shapes.pop().is_some(),
+        Undo::CreateTable => shapes.pop().map(|_| 1),
         Undo::DropTable { at, table } => {
             if *at > shapes.len() {
-                return false;
+                return None;
             }
             shapes.insert(*at, Shape::of(table));
-            true
+            Some(1)
         }
         Undo::CreateIndex { table } => match shapes.get_mut(*table) {
             Some(shape) if shape.indexes > 0 => {
                 shape.indexes -= 1;
-                true
+                Some(1)
             }
-            _ => false,
+            _ => None,
         },
         Undo::DropIndex { table, at, index } => match shapes.get_mut(*table) {
             Some(shape) if *at <= shape.indexes && index.fits(shape.columns) => {
                 shape.indexes += 1;
-                true
+                Some(1)
             }
-            _ => false,
+            _ => None,
         },
     }
 }

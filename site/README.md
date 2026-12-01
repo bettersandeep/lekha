@@ -181,12 +181,13 @@ Nothing is kept after a run: a table lives for one run, so a script that reads a
 The script stops at the first statement that is an error. When the script has more than one statement, the error text starts with the number of that statement, from 1: `statement 2: no such column: b`.
 A text with no statement, and an empty statement between two `;`, are errors.
 
-One run has two limits. The server of `server/` has the same two numbers, so "Run" and "Ask the Pi" give the same answer for the same script.
+One run has three limits. `wasm/` and the server of `server/` take them from one place, `lekha::public` in `src/public.rs` of the engine crate, so "Run" and "Ask the Pi" give the same answer for the same script. A test of `wasm/` checks that the database of a run has them, and that `MAX_SQL` of `site.js` is the size limit of `lekha::public`.
 
 - 100,000 row combinations for all `SELECT`s of the script together. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables: 3 tables of 10 rows each are 1,000. A `SELECT` that takes the count above the limit is an error before it reads a row.
 - 1,000 rows for the result of a `SELECT`. A result with more rows is an error, also for a `SELECT` that is not the last statement.
+- 500,000 units of work for all statements of the script together: the work limit. One unit is one row that a statement reads or writes, also in a `DELETE`, a `CREATE UNIQUE INDEX`, a sort, a `GROUP BY`, a `DISTINCT`, the undo log of a transaction and a `ROLLBACK`. A statement that takes the count above the limit is an error that changes nothing. `README.md` of the repo, section "The work limit", has the units of each statement.
 
-The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other `SELECT` does.
+The `SELECT` of an `INSERT ... SELECT` counts for the three limits, as each other `SELECT` does.
 
 A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
 An error is a box with a thick left border in the colour of an error, so it does not look like a result.
@@ -225,7 +226,7 @@ It depends only on the engine, by path.
 It exports three functions by hand: `alloc`, `dealloc` and `run`.
 The `unsafe` code for the shared memory is only in `wasm/src/lib.rs`.
 `run` takes a SQL script of 2,000 bytes at most and returns JSON: `{"ok":true,"rows":[["3",null]]}` or `{"ok":false,"error":"..."}`.
-It calls `Database::execute_script` on a new database, with the two limits above.
+It calls `Database::execute_script` on a new database, with the three limits above.
 Each value is a string, so a large integer keeps each digit, a text value of a table is that text, and NULL is `null`.
 A panic of the engine is a trap in WebAssembly.
 `site.js` catches the trap, shows an error, and makes a new instance for the next run.

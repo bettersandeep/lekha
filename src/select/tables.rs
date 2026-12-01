@@ -23,7 +23,7 @@ use super::subquery;
 use super::transaction::{Transaction, Undo};
 use super::tree::Tree;
 use super::value::{Cell, Num, text_in_expression};
-use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, is_keyword};
+use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, is_keyword, units};
 use crate::lexer::{Token, string_text};
 use crate::{Error, Value};
 
@@ -53,6 +53,16 @@ pub struct Table {
     pub(super) rows: Vec<Vec<Cell>>,
     /// The indexes of the table, in the order of their `CREATE INDEX`.
     pub(super) indexes: Vec<Index>,
+}
+
+impl Table {
+    /// The number of unique indexes of the table: each one keeps a key for each row.
+    pub(super) fn unique_indexes(&self) -> usize {
+        self.indexes
+            .iter()
+            .filter(|index| index.is_unique())
+            .count()
+    }
 }
 
 /// One table of a `FROM`.
@@ -676,6 +686,7 @@ pub(super) fn add_rows(
 /// Measurements: `docs/sqlite-measurements.md`, section `create`.
 pub(super) fn create(
     tables: &mut Vec<Table>,
+    limits: &mut Limits,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -742,6 +753,8 @@ pub(super) fn create(
     if index::find(tables, name).is_some() {
         return Err(Error(format!("there is already an index named {name}")));
     }
+    // The work: the entry of the undo log, in an open transaction.
+    limits.work(units(Some(Limits::logged(transaction, 1))))?;
     tables.push(Table {
         name: name.to_string(),
         columns,
@@ -886,6 +899,15 @@ pub(super) fn insert(
             })
             .collect(),
     };
+    // The work, before the table gets a row: one unit for each row and for each key of a
+    // unique index that the statement writes, and one for each row of the entry of the undo
+    // log. The `SELECT` counted the row combinations that it read.
+    let keys = 1 + table.unique_indexes();
+    let work = rows
+        .len()
+        .checked_mul(keys)
+        .and_then(|work| work.checked_add(Limits::logged(transaction, rows.len())));
+    limits.work(units(work))?;
     add_rows(&mut tables[at], at, rows, transaction)
 }
 
@@ -1310,6 +1332,10 @@ impl<'a> Plan<'a> {
             };
             if keep {
                 if let Some(groups) = &mut groups {
+                    // A `GROUP BY` groups each row: one unit of work.
+                    if by {
+                        compute.work(Some(1))?;
+                    }
                     groups.add(&mut compute)?;
                 } else if presence {
                     rows.present();
@@ -1354,6 +1380,10 @@ impl<'a> Plan<'a> {
         let mut result = match rows.top {
             Some(top) => top.into_rows(),
             None => {
+                // An `ORDER BY` sorts each row: one unit of work, before the sort.
+                if !terms.is_empty() {
+                    compute.work(units(Some(rows.result.len())))?;
+                }
                 order::sort(&mut rows.result, terms)?;
                 rows.result
             }
@@ -1521,6 +1551,8 @@ impl Rows<'_> {
             && self.result.len() > before
             && let Some(row) = self.result.pop()
         {
+            // The sort of the rows of a `LIMIT` takes each row: one unit of work.
+            compute.work(Some(1))?;
             top.push(row)?;
         }
         if self.checked {
@@ -1572,6 +1604,8 @@ pub(super) fn emit(
         }
     }
     if let Some(seen) = seen {
+        // A `DISTINCT` checks each row against the rows before it: one unit of work.
+        compute.work(Some(1))?;
         // SQLite compares the text of two rows of a `DISTINCT`. That is not built.
         if row.iter().any(|cell| matches!(cell, Cell::Text(_))) {
             return Err(text_in_expression());

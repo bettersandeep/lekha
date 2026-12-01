@@ -685,9 +685,9 @@ fn too_deep() -> Error {
     Error("the expression is nested too deep".to_string())
 }
 
-/// The two limits of a database on its `SELECT`s, and the count for the first one.
-/// They are limits of this engine, for a caller that runs the SQL of a stranger. They are not
-/// limits of SQLite. A new database has no limit.
+/// The three limits of a database, and the counts for the limit of row combinations and for
+/// the limit of work. They are limits of this engine, for a caller that runs the SQL of a
+/// stranger. They are not limits of SQLite. A new database has no limit.
 #[derive(Default)]
 pub struct Limits {
     /// The highest number of row combinations that the `SELECT`s of the database read.
@@ -699,6 +699,15 @@ pub struct Limits {
     /// The highest number of rows in the result of one `SELECT`. The rows of a subquery are
     /// not counted.
     pub result_row_limit: Option<usize>,
+    /// The highest number of units of work of the statements of the database. `work` has the
+    /// rule, and `README.md`, section "The limits", has the units of each statement.
+    pub work_limit: Option<u64>,
+    /// The units of work of the statements of the database so far. It adds up as
+    /// `combinations` does, and a statement that is an error adds nothing.
+    work: u64,
+    /// The units of work of the statements before the one that runs: `run` sets it. The error
+    /// of the work limit gives the two numbers.
+    work_before: u64,
 }
 
 impl Limits {
@@ -709,34 +718,78 @@ impl Limits {
     /// is above each limit, also above the largest one, and so is a count that does not fit after
     /// the addition. A `SELECT` that reads no row combination is never an error.
     /// With no limit, the count stops at the largest number of 64 bits.
+    /// Each row combination is one unit of work too. The limit of row combinations is checked
+    /// first, so its error comes before the error of the work limit.
     fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
         if combinations == Some(0) {
             return Ok(());
         }
         let total = combinations.and_then(|reads| self.combinations.checked_add(reads));
-        let Some(limit) = self.combination_limit else {
-            self.combinations = total.unwrap_or(u64::MAX);
-            return Ok(());
-        };
-        match total {
-            Some(total) if total <= limit => {
-                self.combinations = total;
-                Ok(())
-            }
-            _ => {
+        let counted = match (self.combination_limit, total) {
+            (None, total) => total.unwrap_or(u64::MAX),
+            (Some(limit), Some(total)) if total <= limit => total,
+            (Some(limit), _) => {
                 let reads = match combinations {
                     Some(reads) => reads.to_string(),
                     None => format!("more than {}", u64::MAX),
                 };
-                Err(Error(format!(
+                return Err(Error(format!(
                     "too many row combinations: this SELECT reads {reads}, the statements \
                      before it read {}, and the limit is {limit}",
                     self.combinations
+                )));
+            }
+        };
+        self.work(combinations)?;
+        self.combinations = counted;
+        Ok(())
+    }
+
+    /// Counts `units` units of work of the statement that runs, before it does them. A count
+    /// above the work limit is an error that names the limit, and it adds nothing: the
+    /// statement then stops, and `run` sets the count back to the number of before the
+    /// statement. `units` is `None` for a number that does not fit 64 bits, and such a number
+    /// is above each limit. With no limit, the count stops at the largest number of 64 bits.
+    pub(super) fn work(&mut self, units: Option<u64>) -> Result<(), Error> {
+        let total = units.and_then(|units| self.work.checked_add(units));
+        let Some(limit) = self.work_limit else {
+            self.work = total.unwrap_or(u64::MAX);
+            return Ok(());
+        };
+        match total {
+            Some(total) if total <= limit => {
+                self.work = total;
+                Ok(())
+            }
+            _ => {
+                let before = self.work_before.min(self.work);
+                let needs = units.and_then(|units| (self.work - before).checked_add(units));
+                let needs = match needs {
+                    Some(needs) => format!("{needs} units of work or more"),
+                    None => format!("more than {} units of work", u64::MAX),
+                };
+                Err(Error(format!(
+                    "too much work: this statement needs {needs}, the statements before it did \
+                     {before}, and the work limit is {limit}"
                 )))
             }
         }
     }
 
+    /// The units of work of a change that writes `entries` entries into the undo log: the
+    /// entries with an open transaction, and none with no open transaction.
+    pub(super) fn logged(transaction: &Transaction, entries: usize) -> usize {
+        if transaction.is_open() { entries } else { 0 }
+    }
+}
+
+/// A number of units of work for `Limits::work`. `None`, a number that did not fit, stays
+/// `None`.
+fn units(count: Option<usize>) -> Option<u64> {
+    count.and_then(|count| u64::try_from(count).ok())
+}
+
+impl Limits {
     /// The error for a result that has `rows` rows, when that is above the limit.
     /// A `SELECT` with `FROM` and no `LIMIT` calls this before it adds a row, so its result
     /// never has more rows than the limit. With a `LIMIT`, `Plan::run` calls it for the rows
@@ -829,19 +882,21 @@ pub fn execute_script(
 }
 
 /// Runs the tokens of one statement and returns its result rows.
-/// A statement that is an error adds nothing to the count of row combinations: the count
-/// goes back to the number of before the statement, also when a subquery or the `SELECT`
-/// of an `INSERT` counted before the error. This is a rule of this engine, not of SQLite.
+/// A statement that is an error adds nothing to the count of row combinations and to the
+/// count of work: each count goes back to the number of before the statement, also when a
+/// subquery or the `SELECT` of an `INSERT` counted before the error. This is a rule of this
+/// engine, not of SQLite.
 fn run(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<Vec<Vec<Value>>, Error> {
-    let before = limits.combinations;
+    let before = (limits.combinations, limits.work);
+    limits.work_before = limits.work;
     let result = statement(tables, limits, transaction, tokens);
     if result.is_err() {
-        limits.combinations = before;
+        (limits.combinations, limits.work) = before;
     }
     result
 }
@@ -861,7 +916,7 @@ fn statement(
     };
     // `BEGIN`, `COMMIT`, `END` and `ROLLBACK` go to the module `transaction`.
     if transaction::is_transaction(&first) {
-        transaction::run(tables, transaction, tokens)?;
+        transaction::run(tables, limits, transaction, tokens)?;
         return Ok(Vec::new());
     }
     // `CREATE INDEX` and `CREATE UNIQUE INDEX` go to the module `index`.
@@ -872,13 +927,14 @@ fn statement(
     );
     match first.as_str() {
         // Each statement that changes stored data records its undo entry in an open
-        // transaction: `transaction::Undo` has the rule.
+        // transaction: `transaction::Undo` has the rule. It counts its work, with the entry,
+        // before it changes anything: `Limits::work`.
         "CREATE" if index => {
-            index::create_index(tables, transaction, tokens)?;
+            index::create_index(tables, limits, transaction, tokens)?;
             Ok(Vec::new())
         }
         "CREATE" => {
-            tables::create(tables, transaction, tokens)?;
+            tables::create(tables, limits, transaction, tokens)?;
             Ok(Vec::new())
         }
         "INSERT" => {
@@ -886,11 +942,11 @@ fn statement(
             Ok(Vec::new())
         }
         "DROP" => {
-            remove::drop(tables, transaction, tokens)?;
+            remove::drop(tables, limits, transaction, tokens)?;
             Ok(Vec::new())
         }
         "DELETE" => {
-            remove::delete(tables, transaction, tokens)?;
+            remove::delete(tables, limits, transaction, tokens)?;
             Ok(Vec::new())
         }
         // A `SELECT` without `FROM` reads no table, so it adds only the row combinations of
@@ -900,7 +956,7 @@ fn statement(
 }
 
 /// Runs the `SELECT` of an `INSERT` and gives its rows.
-/// It is each `SELECT` that the engine runs, and the two limits of the database count it.
+/// It is each `SELECT` that the engine runs, and the limits of the database count it.
 /// `columns` gets the number of result columns before a value is computed, a row is read or
 /// a limit is counted. Its error is the error of SQLite for a wrong number of values.
 /// Measurements: `docs/sqlite-measurements.md`, section `insert`.

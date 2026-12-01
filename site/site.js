@@ -1,7 +1,7 @@
 // The playground. The engine is lekha.wasm. This page loads no other code.
 // The button "Ask the Pi" sends the SQL to the same engine on a Raspberry Pi.
 
-const MAX_SQL = 2000; // Bytes. wasm/src/lib.rs has the same limit.
+const MAX_SQL = 2000; // Bytes: MAX_SCRIPT_BYTES of src/public.rs. A test of wasm/ checks it.
 // The address of the engine on the Raspberry Pi. It is the server of server/.
 const PI_URL = "https://lekha.bettersandeep.com/query";
 const PI_TIMEOUT_MS = 5000;

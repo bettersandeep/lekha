@@ -18,14 +18,8 @@ use lekha::Value;
 
 /// The request line and the headers, with the empty line that ends them.
 pub const MAX_HEAD: usize = 8 * 1024;
-/// The SQL text.
-pub const MAX_BODY: usize = 2000;
-/// The row combinations that all `SELECT`s of one request read together, at most.
-/// `site/wasm/src/lib.rs` has the same limit.
-pub const MAX_COMBINATIONS: u64 = 100_000;
-/// The rows of the result of one `SELECT`, at most. So an answer has no more rows.
-/// `site/wasm/src/lib.rs` has the same limit.
-pub const MAX_ROWS: usize = 1000;
+/// The SQL text. The engine crate has the limit, and the page of `site/` takes it from there.
+pub const MAX_BODY: usize = lekha::public::MAX_SCRIPT_BYTES;
 const WORKERS: usize = 4;
 const QUEUE: usize = 16;
 
@@ -175,13 +169,11 @@ pub fn query_json(sql: &str) -> String {
 /// After a panic it is the time to the panic.
 pub fn query_timed(sql: &str) -> (String, Duration) {
     // There is no time limit. The engine limits the nesting and the size of an expression,
-    // and the two limits below bound the work and the memory of the `SELECT`s of a script
-    // of MAX_BODY bytes. The first one is one budget for the whole script.
+    // and the limits of `database` bound the work and the memory of a script of MAX_BODY
+    // bytes: the row combinations and the work are each one budget for the whole script.
     let outer = Instant::now();
     let result = catch_unwind(|| {
-        let mut database = lekha::Database::new();
-        database.set_row_combination_limit(MAX_COMBINATIONS);
-        database.set_result_row_limit(MAX_ROWS);
+        let mut database = database();
         let start = Instant::now();
         let rows = database.execute_script(sql);
         (rows, start.elapsed())
@@ -190,6 +182,12 @@ pub fn query_timed(sql: &str) -> (String, Duration) {
         Ok((rows, took)) => (result_json(Ok(rows)), took),
         Err(panic) => (result_json(Err(panic)), outer.elapsed()),
     }
+}
+
+/// The new database of one request, with the limits of `lekha::public::LIMITS`: the page of
+/// `site/` has the same ones, so both give the same answer for the same script.
+pub fn database() -> lekha::Database {
+    lekha::public::database()
 }
 
 /// The header `Server-Timing` with the time of the engine, in milliseconds with 3 decimals.
@@ -716,6 +714,52 @@ mod tests {
         let from = vec!["d"; 30].join(", ");
         let answer = query_json(&format!("{}SELECT 1 FROM {from}", table("d", 10)));
         assert!(answer.ends_with(r#"and the limit is 100000"}"#), "{answer}");
+    }
+
+    /// The server takes each limit from the engine crate, and so does the page of `site/`.
+    #[test]
+    fn database_of_a_request_has_the_limits_of_the_engine_crate() {
+        let limits = database().limits();
+        assert_eq!(limits, lekha::public::LIMITS);
+        assert!(limits.row_combinations.is_some());
+        assert!(limits.result_rows.is_some());
+        assert!(limits.work.is_some());
+        assert_eq!(MAX_BODY, lekha::public::MAX_SCRIPT_BYTES);
+    }
+
+    /// One request has one budget of work for all its statements, also for the statements
+    /// that read no row combination: here `DELETE`s that remove no row. The script is longer
+    /// than a request can be, so the test calls `query_json`.
+    #[test]
+    fn request_above_the_work_limit_is_an_error_that_names_it() {
+        let Some(limit) = lekha::public::LIMITS.work else {
+            panic!("no work limit");
+        };
+        // 10 units for the rows of `d`, and 1,000 row combinations and 1,000 rows for `t`.
+        let build = format!(
+            "{}CREATE TABLE t(a INTEGER); INSERT INTO t SELECT 1 FROM d, d, d; ",
+            table("d", 10)
+        );
+        // Each `DELETE` reads the 1,000 rows of `t`. The first one above the limit is the
+        // statement `4 + k`.
+        let k = (limit - 2010) / 1000 + 1;
+        let deletes = "DELETE FROM t WHERE a < 0; ".repeat(usize::try_from(k).unwrap());
+        assert_eq!(
+            query_json(&format!("{build}{deletes}SELECT 5")),
+            format!(
+                "{{\"ok\":false,\"error\":\"statement {}: too much work: this statement needs \
+                 1000 units of work or more, the statements before it did {}, and the work \
+                 limit is {limit}\"}}",
+                4 + k,
+                2010 + (k - 1) * 1000
+            )
+        );
+        // One `DELETE` less fits the limit.
+        let deletes = "DELETE FROM t WHERE a < 0; ".repeat(usize::try_from(k - 1).unwrap());
+        assert_eq!(
+            query_json(&format!("{build}{deletes}SELECT 5")),
+            r#"{"ok":true,"rows":[["5"]]}"#
+        );
     }
 
     #[test]

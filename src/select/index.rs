@@ -10,10 +10,10 @@
 
 use std::collections::HashSet;
 
-use super::Parser;
 use super::tables::{Key, Table, key, unique_failed};
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
+use super::{Limits, Parser, units};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -82,6 +82,11 @@ impl Index {
         }
     }
 
+    /// True for a unique index: it keeps a key for each row of its table.
+    pub(super) fn is_unique(&self) -> bool {
+        self.unique.is_some()
+    }
+
     /// True when each column of the index is a column of a table with `columns` columns:
     /// the check of the undo log before a `ROLLBACK` puts the index back in a table.
     pub(super) fn fits(&self, columns: usize) -> bool {
@@ -144,9 +149,13 @@ impl NewKeys {
 /// Each other form is an error here, also where SQLite makes an index. The errors of
 /// SQLite come in its order: the table, the name of the index, and then the columns.
 /// A unique index is an error when two rows of the table are equal in each of its columns.
+/// The work, counted before the index is made: a unique index reads each row of the table,
+/// one unit each, and an index that is not unique reads none. The entry of the undo log is
+/// one unit more.
 /// Measurements: `docs/sqlite-measurements.md`, section `create_index`.
 pub(super) fn create_index(
     tables: &mut [Table],
+    limits: &mut Limits,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -225,6 +234,8 @@ pub(super) fn create_index(
         columns,
         unique: None,
     };
+    let reads = if unique { table.rows.len() } else { 0 };
+    limits.work(units(reads.checked_add(Limits::logged(transaction, 1))))?;
     if unique {
         let mut keys = HashSet::new();
         for row in &table.rows {

@@ -19,10 +19,14 @@ if [ "$status" -eq 3 ]; then
 elif [ "$status" -ne 0 ]; then
   exit "$status"
 fi
+# make_fullsuite.py reads tests/slt/fullsuite.txt and writes fullsuite.json, the score on SQLite's whole suite.
+# Each error of it stops the build: the score line needs the file.
+rm -f fullsuite.json
+python3 make_fullsuite.py
 cargo build --manifest-path wasm/Cargo.toml --release --locked --target wasm32-unknown-unknown
 rm -rf dist
 mkdir dist
-cp index.html site.css site.js score-map.svg score.json challenges.json dist/
+cp index.html site.css site.js score-map.svg score.json fullsuite.json challenges.json dist/
 if [ -f journey.json ]; then
   cp journey.json dist/
 fi

@@ -1,4 +1,5 @@
 /* The rules of site/site.css that this page needs. The rule for pre is new. */
+/* The line with the row count and the box of an error are the rules of site/site.css. */
 :root {
   --back: #ffffff;
   --text: #1f2328;
@@ -67,9 +68,13 @@ header p {
 a {
   color: var(--link);
 }
-.hint {
+.hint,
+.count {
   color: var(--dim);
   font-size: 0.875rem;
+}
+.count {
+  margin-bottom: 4px;
 }
 label {
   display: block;
@@ -135,8 +140,12 @@ td {
   color: var(--dim);
   font-style: italic;
 }
+/* An error is a box with a thick left border in the colour of an error. A result is a line with the count and a table. */
 .error {
-  padding-top: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--error);
+  border-left-width: 4px;
+  border-radius: 6px;
   color: var(--error);
   overflow-wrap: anywhere;
 }

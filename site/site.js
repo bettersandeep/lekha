@@ -14,6 +14,9 @@ let engine = null;
 let newest = 0; // The number of the newest run.
 
 // Returns { ok: true, rows } or { ok: false, error }.
+// When the engine ran, the answer also has engineMs: the milliseconds of the call of `run` of
+// lekha.wasm, which runs the script and writes the JSON of the answer.
+// The browser rounds performance.now(), for example to 0.1 ms or to 1 ms, so a short script can give 0.
 async function execute(text) {
   const bytes = new TextEncoder().encode(text);
   if (bytes.length > MAX_SQL) {
@@ -28,13 +31,15 @@ async function execute(text) {
   try {
     const input = alloc(bytes.length);
     new Uint8Array(memory.buffer, input, bytes.length).set(bytes);
+    const start = performance.now();
     const packed = run(input, bytes.length);
+    const engineMs = performance.now() - start;
     dealloc(input, bytes.length);
     const output = Number(packed >> 32n);
     const length = Number(packed & 0xffffffffn);
     const json = new TextDecoder().decode(new Uint8Array(memory.buffer, output, length));
     dealloc(output, length);
-    return JSON.parse(json);
+    return { ...JSON.parse(json), engineMs };
   } catch (error) {
     // A panic of the engine is a trap. The next run gets a new instance.
     engine = null;
@@ -54,8 +59,17 @@ function isAnswer(value) {
   );
 }
 
+// The time of the engine from the header Server-Timing of the Pi: "engine;dur=0.412".
+// Returns the number as the server wrote it, with 3 decimals, or null when it is not there.
+// The server sends Access-Control-Expose-Headers: Server-Timing, so this page can read the header.
+function engineTime(header) {
+  const match = /(?:^|,)\s*engine;dur=(\d+\.\d{3})\s*(?:,|$)/.exec(header ?? "");
+  return match === null ? null : match[1];
+}
+
 // Sends the SQL to the engine on the Raspberry Pi.
-// Returns { answer, ms } with an answer in the form of execute(),
+// Returns { answer, ms, engine } with an answer in the form of execute(), the milliseconds of the
+// whole request and the time of the engine on the Pi (null when the header is missing),
 // or { reason } when the Pi did not answer.
 // The body is a string, so the request is a simple CORS request with no preflight.
 async function askPi(text) {
@@ -85,7 +99,7 @@ async function askPi(text) {
       return { reason: "the response was not JSON" };
     }
     if (!isAnswer(answer)) return { reason: "the response was not in the expected form" };
-    return { answer, ms };
+    return { answer, ms, engine: engineTime(response.headers.get("Server-Timing")) };
   } catch (error) {
     if (late) return { reason: `no answer in ${PI_TIMEOUT_MS / 1000} seconds` };
     return { reason: `the request failed (${error.message})` };
@@ -136,14 +150,24 @@ function show(answer, note) {
   result.replaceChildren(...parts);
 }
 
+// The line below an answer: who answered, the time of the engine, and the time of the whole run or request.
+// Without a time of the engine, only the whole time. The Pi and the browser have the same form, so a visitor can compare.
+function timeNote(who, engine, whole, ms) {
+  const took = engine === null ? "" : ` The engine took ${engine} ms.`;
+  return `Answered by ${who}.${took} The whole ${whole} took ${ms} ms.`;
+}
+
 // Runs the SQL in the engine of the browser.
 // Returns true when this run was still the newest one at its end, and so showed its answer.
 async function run() {
   const number = ++newest;
+  const start = performance.now();
   const answer = await execute(sql.value);
+  const ms = Math.round(performance.now() - start);
   // An older run that ends late does not replace the answer of a newer run.
   if (number !== newest) return false;
-  show(answer);
+  const engine = typeof answer.engineMs === "number" ? answer.engineMs.toFixed(3) : null;
+  show(answer, timeNote("your browser", engine, "run", ms));
   return true;
 }
 
@@ -163,7 +187,7 @@ async function ask() {
     result.replaceChildren(error);
     return;
   }
-  show(reply.answer, `This answer came from the Raspberry Pi. The request took ${reply.ms} ms.`);
+  show(reply.answer, timeNote("the Raspberry Pi", reply.engine, "request", reply.ms));
 }
 
 document.getElementById("run").addEventListener("click", run);
@@ -181,28 +205,52 @@ for (const button of document.querySelectorAll(".examples button")) {
   });
 }
 
-fetch("score.json")
-  .then((response) => {
-    if (!response.ok) throw new Error(`score.json: HTTP ${response.status}`);
-    return response.json();
-  })
-  .then((score) => {
+// The score line. fullsuite.json comes from make_fullsuite.py: the sum of tests/slt/fullsuite.txt, SQLite's whole suite.
+// score.json comes from make_map.py: the run of the test files in this repo.
+// The line leads with the whole suite. It calls each counted thing a record, and one sentence says what a record is:
+// a record of the harness is a query with its expected rows, or a statement that must work or must fail.
+Promise.all(
+  ["fullsuite.json", "score.json"].map((name) =>
+    fetch(name).then((response) => {
+      if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+      return response.json();
+    }),
+  ),
+)
+  .then(([suite, score]) => {
     const count = (n) => n.toLocaleString("en-US");
-    const percent = ((100 * score.passed) / score.applicable).toFixed(1);
-    // A record of the harness is one statement or query of SQLite's test files, with the answer of SQLite:
-    // rows, success, or an error. So the sentence calls it a SQL statement, not a query.
-    // The commit of the measurement follows in smaller text.
-    const commit = document.createElement("a");
-    commit.href = `https://github.com/bettersandeep/lekha/commit/${encodeURIComponent(score.generated_from_commit)}`;
-    commit.textContent = score.generated_from_commit.slice(0, 7);
-    const measured = document.createElement("small");
-    measured.className = "commit";
-    measured.append("Measured at commit ", commit, ".");
+    const percent = (part) => ((100 * part.passed) / part.applicable).toFixed(2);
+    const link = (path, text) => {
+      const a = document.createElement("a");
+      a.href = `https://github.com/bettersandeep/lekha/${path}`;
+      a.textContent = text;
+      return a;
+    };
+    const small = (...parts) => {
+      const note = document.createElement("small");
+      note.className = "commit";
+      note.append(...parts);
+      return note;
+    };
+    // The deployment measured only the repo's test files, at this commit. So the commit follows that score
+    // only. The counts of the whole suite are the checked-in tests/slt/fullsuite.txt, with no commit of their
+    // measurement, so their note links to that file at this commit.
+    const commit = encodeURIComponent(score.generated_from_commit);
+    const measured = small(" (measured at commit ", link(`commit/${commit}`, score.generated_from_commit.slice(0, 7)), ")");
+    const source = small(
+      "The counts of the whole suite are the ones of ",
+      link(`blob/${commit}/tests/slt/fullsuite.txt`, "tests/slt/fullsuite.txt"),
+      ".",
+    );
     document
       .getElementById("score")
       .append(
-        `${count(score.passed)} of ${count(score.applicable)} SQL statements of SQLite's own tests in this repo give SQLite's answer: ${percent}%. `,
+        `${count(suite.passed)} of ${count(suite.applicable)} records of SQLite's whole test suite give SQLite's answer: ${percent(suite)}%, ` +
+          `in ${count(suite.files)} of its ${count(suite.suite_files)} files. ` +
+          `In the test files of this repo: ${count(score.passed)} of ${count(score.applicable)} records, ${percent(score)}%`,
         measured,
+        ". A record is a query with its expected rows, or a statement that must work or must fail. ",
+        source,
       );
   })
   .catch((error) => {

@@ -80,9 +80,12 @@ class PageOrderTest(unittest.TestCase):
         # No other rule limits the height of the map.
         self.assertEqual(SITE_CSS.count("max-height"), 1)
 
-    def test_the_lead_is_two_sentences_and_a_line_names_the_factory(self):
+    def test_the_lead_names_both_places_of_the_engine_and_a_line_names_the_factory(self):
         self.assertIn(
-            '<p class="lead">Type SQL in your browser and get an answer, with no install. '
+            '<p class="lead">Type SQL and get an answer, with no install. '
+            'The engine runs in two places: in your browser for "Run", and on a Raspberry Pi 5 with 8 GB '
+            "in the project owner's home, which serves each \"Ask the Pi\". "
+            "Each answer shows how long the engine took. "
             "lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>\n"
             '<p class="made">AI coding agents wrote the code, in a '
             '<a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> '
@@ -98,21 +101,62 @@ def between(text, start, end):
 
 
 class FirstScreenTest(unittest.TestCase):
-    def test_the_score_line_uses_plain_words_and_keeps_the_commit_in_smaller_text(self):
-        self.assertIn("SQL statements of SQLite's own tests in this repo give SQLite's answer: ${percent}%. ", SITE_JS)
-        self.assertIn('measured.className = "commit";', SITE_JS)
-        self.assertIn('measured.append("Measured at commit ", commit, ".");', SITE_JS)
+    def score_line(self):
+        """The text of the score line in site.js, from its first number to the note on the whole suite."""
+        start = SITE_JS.index("`${count(suite.passed)} of ${count(suite.applicable)}")
+        return SITE_JS[start : SITE_JS.index("source,", start)]
+
+    def test_the_score_line_leads_with_the_whole_suite_and_keeps_the_commit_in_smaller_text(self):
+        line = self.score_line()
+        self.assertTrue(
+            line.startswith(
+                "`${count(suite.passed)} of ${count(suite.applicable)} records of SQLite's whole test suite "
+                "give SQLite's answer: ${percent(suite)}%, `"
+            ),
+            line,
+        )
+        self.assertIn("`in ${count(suite.files)} of its ${count(suite.suite_files)} files. `", line)
+        self.assertIn(
+            "`In the test files of this repo: ${count(score.passed)} of ${count(score.applicable)} records, "
+            "${percent(score)}%`",
+            line,
+        )
+        self.assertLess(line.index("suite.passed"), line.index("score.passed"))
+        self.assertIn('["fullsuite.json", "score.json"].map(', SITE_JS)
+        self.assertIn("const percent = (part) => ((100 * part.passed) / part.applicable).toFixed(2);", SITE_JS)
+        self.assertIn('note.className = "commit";', SITE_JS)
         self.assertIn('document.createElement("small")', SITE_JS)
         self.assertNotIn("Score: ", SITE_JS)
-        self.assertNotIn("records of ${what}", SITE_JS)
 
-    def test_the_score_line_does_not_call_each_counted_record_a_query(self):
+    def test_the_commit_follows_only_the_score_of_the_repo_files(self):
+        # The deployment runs the repo's test files at its commit. The counts of the whole suite are the
+        # checked-in tests/slt/fullsuite.txt, so the commit does not stand after both scores, and the note on
+        # the whole suite names that file.
+        line = self.score_line()
+        self.assertNotIn("Measured at commit", SITE_JS)
+        self.assertIn('small(" (measured at commit ", link(`commit/${commit}`, score.generated_from_commit.slice(0, 7)), ")")', SITE_JS)
+        repo_score = line.index("In the test files of this repo: ")
+        self.assertLess(repo_score, line.index("measured,"))
+        self.assertLess(line.index("measured,"), line.index('". A record is a query'))
+        self.assertNotIn("measured,", line[:repo_score])
+        self.assertIn('"The counts of the whole suite are the ones of ",', SITE_JS)
+        self.assertIn('link(`blob/${commit}/tests/slt/fullsuite.txt`, "tests/slt/fullsuite.txt"),', SITE_JS)
+        end = SITE_JS.index("source,", SITE_JS.index("In the test files of this repo: ")) + len("source,")
+        self.assertTrue(SITE_JS[end:].lstrip().startswith(");"), SITE_JS[end : end + 40])
+
+    def test_the_score_line_calls_them_records_and_says_what_a_record_is(self):
         # The count has each record of the harness: a query, and also a `statement ok` or a
-        # `statement error`. A statement that gives no rows is not a query.
-        sentence = SITE_JS[SITE_JS.index("${count(score.passed)} of ${count(score.applicable)}") :]
-        sentence = sentence[: sentence.index("`")]
-        self.assertNotIn("quer", sentence)
-        self.assertIn(" SQL statements ", sentence)
+        # `statement error`. So the line does not call them test queries or SQL statements.
+        line = self.score_line()
+        self.assertEqual(line.count(" records"), 2)
+        self.assertIn('". A record is a query with its expected rows, or a statement that must work or must fail. "', line)
+        self.assertNotIn("test quer", line)
+        self.assertNotIn("SQL statements", line)
+
+    def test_the_build_copies_the_score_of_the_whole_suite(self):
+        build = (Path(__file__).parent / "build.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 make_fullsuite.py\n", build)
+        self.assertIn(" score.json fullsuite.json ", build)
 
     def test_a_result_says_how_many_rows_it_has(self):
         self.assertIn('return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;', SITE_JS)
@@ -161,8 +205,46 @@ class FirstScreenTest(unittest.TestCase):
             for item in items:
                 self.assertRegex(item, r'^<span class="name">[^<>]+</span><button type="button">[^<>]+</button>$')
 
+    def test_ask_the_pi_is_next_to_run_with_the_same_weight(self):
+        self.assertIn(
+            'aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> <button id="pi" type="button">Ask the Pi</button>',
+            INDEX_HTML,
+        )
+        for button in ["#run", "#pi"]:
+            rule = SITE_CSS[SITE_CSS.index(f"{button} {{") :]
+            rule = rule[: rule.index("}")]
+            self.assertIn("padding: 6px 20px;", rule, button)
+            self.assertIn("font-weight: 600;", rule, button)
+
     def test_the_page_runs_the_sql_of_the_box_on_load(self):
         self.assertIn("for (const query of queries.length ? queries : [sql.value]) {", SITE_JS)
+
+
+class TimeTest(unittest.TestCase):
+    def test_the_answer_of_the_pi_has_the_time_of_the_engine_and_of_the_request(self):
+        # "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms."
+        self.assertIn(
+            "function timeNote(who, engine, whole, ms) {\n"
+            '  const took = engine === null ? "" : ` The engine took ${engine} ms.`;\n'
+            "  return `Answered by ${who}.${took} The whole ${whole} took ${ms} ms.`;\n"
+            "}\n",
+            SITE_JS,
+        )
+        self.assertIn('show(reply.answer, timeNote("the Raspberry Pi", reply.engine, "request", reply.ms));', SITE_JS)
+        self.assertIn('return { answer, ms, engine: engineTime(response.headers.get("Server-Timing")) };', SITE_JS)
+        self.assertNotIn("This answer came from", SITE_JS)
+
+    def test_the_time_of_the_engine_comes_from_the_header_server_timing(self):
+        # The server sends `Server-Timing: engine;dur=<milliseconds with 3 decimals>`. Without it, engineTime gives null,
+        # and the line has only the time of the whole request.
+        self.assertIn(r'const match = /(?:^|,)\s*engine;dur=(\d+\.\d{3})\s*(?:,|$)/.exec(header ?? "");', SITE_JS)
+        self.assertIn("return match === null ? null : match[1];", SITE_JS)
+
+    def test_a_run_in_the_browser_has_the_time_of_the_engine_in_the_same_form(self):
+        self.assertIn("const packed = run(input, bytes.length);\n    const engineMs = performance.now() - start;", SITE_JS)
+        self.assertIn("return { ...JSON.parse(json), engineMs };", SITE_JS)
+        self.assertIn('const engine = typeof answer.engineMs === "number" ? answer.engineMs.toFixed(3) : null;', SITE_JS)
+        self.assertIn('show(answer, timeNote("your browser", engine, "run", ms));', SITE_JS)
 
 
 if __name__ == "__main__":

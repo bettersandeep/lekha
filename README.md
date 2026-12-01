@@ -29,7 +29,8 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 
 In the browser: https://bettersandeep.github.io/lekha/.
 The button "Run" uses the engine in your browser.
-The button "Ask the Pi" sends the same script to the same engine on a Raspberry Pi.
+The button "Ask the Pi" sends the same script to the same engine on a Raspberry Pi 5 with 8 GB in the project owner's home, which also serves https://lekha.bettersandeep.com/.
+Each answer shows how long the engine took, and how long the whole run or request took.
 
 From a terminal, with no install:
 
@@ -746,6 +747,8 @@ The live page and the server run each request as one script on a new database: `
 The SQL of a request has 2,000 bytes at most.
 There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
 A transaction can cover statements of the script, and a transaction that is still open at the end of the request ends with its database.
+Each answer of `POST /query` of the server has the header `Server-Timing: engine;dur=<milliseconds with 3 decimals>`: the time of the engine from the start of the script to the end of its last statement, without the read of the request and the write of the answer. It is there for an answer that works and for one that is an error. With CORS on, `Access-Control-Expose-Headers: Server-Timing` lets the project page read it. The body does not change.
+Each page shows the time of the engine and the time of the whole request or run, in one form: "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms." In the browser, the time of the engine is the call of `run` of `lekha.wasm`, and the browser rounds the clock.
 
 ### The command line
 
@@ -986,7 +989,8 @@ A person merges.
 `server/` holds `lekha-server`, a small HTTP server that runs one SQL script per request on the engine, on a new database.
 A script is one statement, or more with a `;` between them, and the answer is the rows of the last statement.
 The server keeps nothing after a request.
-`GET /` of the server is a home page where a visitor types a script and sees the answer of that server.
+`GET /` of the server is a home page where a visitor types a script and sees the answer of that server, with the time of the engine and of the whole request.
+Each answer of `POST /query` has the header `Server-Timing`. The section "The page and the server" says what it holds.
 `server/README.md` has the routes, the page, the two limits on the `SELECT`s of a script, the other limits and how to run it.
 
 ### The live page
@@ -998,9 +1002,11 @@ The box holds a script: one statement, or more with a `;` between them. On load,
 The list "Examples that work" has 10 examples, each with a short name: tables, `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`, `CROSS JOIN`, a subquery, `CASE`, the rules of NULL and of division, and `ROLLBACK`.
 The list "Not built yet" has three scripts that give an error today. A result says how many rows it has.
 The button "Run" runs the script in the engine in the browser, on a new database.
-The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
+The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi 5 with 8 GB in the project owner's home.
 The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.
-The result then says that the answer came from the Raspberry Pi, and how many milliseconds the request took.
+The result then says that the answer came from the Raspberry Pi, the time of the engine from the header `Server-Timing`, and how many milliseconds the whole request took. Without the header, it says only the time of the whole request.
+After "Run", the result has the time of the engine in the browser in the same form.
+The score line leads with SQLite's whole test suite, from `tests/slt/fullsuite.txt`, and then gives the test files of this repo. It calls them records, and says what a record is.
 When the Pi gives no answer in 5 seconds, a status that is not 200, or text that is not the JSON of `server/README.md`, the page says that the Pi did not answer.
 A link with `?q=<sql>` runs in the browser only.
 The address is the constant `PI_URL` in `site/site.js`.

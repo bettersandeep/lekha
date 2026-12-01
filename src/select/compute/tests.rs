@@ -1163,3 +1163,290 @@ fn name_in_an_operand_that_sqlite_drops_is_no_error() {
         ],
     );
 }
+
+/// The tables of ticket #231, each `(a INTEGER, b INTEGER, c INTEGER)`: `t` with no row and no
+/// index, `ti` with no row and the index `ib` on `b`, `ta` with no row and the index `ia` on `a`,
+/// `r` with the rows `(1, 10, 100)` and `(2, 20, 200)` and no index, and `ri` with the same rows
+/// and an index on `b`.
+fn tables_231() -> Vec<super::super::Table> {
+    check(&[
+        ("CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER)", ""),
+        ("CREATE TABLE ti(a INTEGER, b INTEGER, c INTEGER)", ""),
+        ("CREATE INDEX ib ON ti(b)", ""),
+        ("CREATE TABLE ta(a INTEGER, b INTEGER, c INTEGER)", ""),
+        ("CREATE INDEX ia ON ta(a)", ""),
+        ("CREATE TABLE r(a INTEGER, b INTEGER, c INTEGER)", ""),
+        ("INSERT INTO r VALUES(1, 10, 100),(2, 20, 200)", ""),
+        ("CREATE TABLE ri(a INTEGER, b INTEGER, c INTEGER)", ""),
+        ("CREATE INDEX rib ON ri(b)", ""),
+        ("INSERT INTO ri VALUES(1, 10, 100),(2, 20, 200)", ""),
+    ])
+}
+
+// Ticket #231: each statement of the ticket, on the empty table `t(a, b, c)` with no index and
+// with the index `ib` on `b`. A term of a `WHERE` with no column is computed one time before the
+// rows on each plan, so its error is the error of the statement. Before the fix the statements
+// with the index gave no row and `0`.
+#[test]
+fn statements_of_ticket_231() {
+    let cases = [
+        ("SELECT a FROM t WHERE {E}", OVERFLOW),
+        ("SELECT a FROM t WHERE a = 1 AND {E}", OVERFLOW),
+        ("SELECT a FROM t WHERE (NOT {E})", OVERFLOW),
+        ("SELECT a FROM t WHERE ({E} IN (20))", OVERFLOW),
+        ("SELECT count(*) FROM t WHERE {E}", OVERFLOW),
+        ("SELECT {E} FROM t", ""),
+    ];
+    for index in [None, Some("CREATE INDEX ib ON t(b)")] {
+        let mut tables = check(&[("CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER)", "")]);
+        if let Some(index) = index {
+            check_on(&mut tables, &[(index, "")]);
+        }
+        check_with(&mut tables, &cases);
+    }
+}
+
+// Ticket #231: a term of a `WHERE` with no column, alone and in `AND`, `OR`, `NOT`, `IN` and
+// `BETWEEN`, with no index, with an index on a column that the `WHERE` reads and on one that it
+// does not read. SQLite computes it one time before the rows, in the order of the terms, and up
+// to the first that is false.
+#[test]
+fn constant_where_term_is_computed_before_the_rows_on_each_plan() {
+    check_with(
+        &mut tables_231(),
+        &[
+            ("SELECT a FROM ti WHERE {E}", OVERFLOW),
+            ("SELECT a FROM ta WHERE {E}", OVERFLOW),
+            ("SELECT a FROM ta WHERE a = 1 AND {E}", OVERFLOW),
+            ("SELECT a FROM ta WHERE {E} AND a = 1", OVERFLOW),
+            ("SELECT a FROM ti WHERE b = 1 AND {E}", OVERFLOW),
+            ("SELECT a FROM ti WHERE {E} AND b = 1", OVERFLOW),
+            ("SELECT a FROM ta WHERE (NOT {E})", OVERFLOW),
+            ("SELECT a FROM ti WHERE 1 AND NOT {E}", OVERFLOW),
+            ("SELECT a FROM ta WHERE ({E} IN (20))", OVERFLOW),
+            ("SELECT a FROM ti WHERE 20 IN ({E})", OVERFLOW),
+            ("SELECT a FROM ti WHERE 20 IN (20, {E})", ""),
+            ("SELECT a FROM ti WHERE 20 IN (1, {E})", OVERFLOW),
+            ("SELECT a FROM ti WHERE 20 IN (20, 2, {E})", OVERFLOW),
+            ("SELECT a FROM t WHERE {E} BETWEEN 1 AND 2", OVERFLOW),
+            ("SELECT a FROM ti WHERE {E} BETWEEN 1 AND 2", OVERFLOW),
+            ("SELECT a FROM ti WHERE 5 BETWEEN 1 AND {E}", OVERFLOW),
+            ("SELECT a FROM ti WHERE 5 BETWEEN {E} AND 9", OVERFLOW),
+            ("SELECT a FROM t WHERE 5 BETWEEN 9 AND {E}", ""),
+            ("SELECT a FROM ti WHERE 5 BETWEEN 9 AND {E}", ""),
+            ("SELECT a FROM ti WHERE 0 OR {E}", OVERFLOW),
+            ("SELECT a FROM ti WHERE 1 OR {E}", ""),
+            ("SELECT a FROM ti WHERE 1 = 2 AND {E}", ""),
+            ("SELECT a FROM ti WHERE {E} AND 1 = 2", OVERFLOW),
+            ("SELECT a FROM ti WHERE b = 1 AND 1 = 2 AND {E}", ""),
+            ("SELECT count(*) FROM ta WHERE a = 1 AND {E}", OVERFLOW),
+            ("SELECT {E} FROM ti", ""),
+            ("SELECT {E} FROM ta WHERE a = 1", ""),
+            // A term with a column is computed with the rows, and the table has none.
+            ("SELECT a FROM ti WHERE a = 1 OR {E}", ""),
+            ("SELECT a FROM ti WHERE b = 1 OR {E}", ""),
+            ("SELECT a FROM ti WHERE {E} OR b = 1", ""),
+            // The rest of the statement does not change it.
+            ("SELECT b FROM ti WHERE {E} GROUP BY b", OVERFLOW),
+            ("SELECT a FROM ti WHERE {E} ORDER BY b", OVERFLOW),
+            ("SELECT a FROM ti WHERE {E} LIMIT 0", ""),
+            ("SELECT a FROM ti WHERE {E} LIMIT 1", OVERFLOW),
+            ("SELECT DISTINCT a FROM ti WHERE {E}", OVERFLOW),
+            ("SELECT EXISTS (SELECT 1 FROM ti WHERE {E})", OVERFLOW),
+            // A subquery in another term: a subquery is computed with the rows.
+            ("SELECT a FROM ti WHERE (SELECT 0) AND {E}", OVERFLOW),
+            ("SELECT a FROM t WHERE (SELECT 0) AND {E}", OVERFLOW),
+            ("SELECT a FROM t WHERE {E} AND (SELECT 0)", OVERFLOW),
+            ("SELECT a FROM t WHERE a IN (SELECT 1) AND {E}", OVERFLOW),
+            ("SELECT a FROM t WHERE EXISTS (SELECT 1) AND {E}", OVERFLOW),
+            ("SELECT a FROM ti WHERE (SELECT {E})", ""),
+            ("SELECT a FROM ri WHERE (SELECT {E})", OVERFLOW),
+            ("SELECT a FROM ri WHERE 1 = 2 AND (SELECT {E})", ""),
+            // With rows.
+            ("SELECT a FROM ri WHERE b = 10 AND {E}", OVERFLOW),
+            ("SELECT a FROM ri WHERE b > 0 AND 1 = 1", "1 | 2"),
+            ("SELECT a FROM ri WHERE b = 10 OR {E}", OVERFLOW),
+            ("SELECT a FROM ri WHERE {E} OR b = 10", OVERFLOW),
+            ("SELECT a FROM ri WHERE b = 10 AND (1 OR {E})", "1"),
+            ("SELECT a FROM ri WHERE b = 10 AND NOT (1 OR {E})", ""),
+            (
+                "SELECT a FROM ri WHERE b = 10 AND 5 NOT BETWEEN 9 AND {E}",
+                "1",
+            ),
+            ("SELECT a FROM ri WHERE b = 10 AND 20 NOT IN (20, {E})", ""),
+            ("SELECT a, {E} FROM ri WHERE b = 10", OVERFLOW),
+            ("SELECT a, {E} FROM ri WHERE b = 99", ""),
+            ("SELECT count(*) FROM ri WHERE {E}", OVERFLOW),
+            (
+                "SELECT a FROM ri WHERE a = 1 AND abs(-9223372036854775807 - (a = 7))",
+                "1",
+            ),
+            (
+                "SELECT a FROM ta WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))",
+                OVERFLOW,
+            ),
+        ],
+    );
+}
+
+// Ticket #231: in a condition, SQLite replaces `x OR 1` with 1 and `x AND (0 OR 0)` with 0, so it
+// computes no `x`. Outside a condition it computes `x`.
+#[test]
+fn condition_with_an_operand_that_is_always_true_or_false() {
+    check_with(
+        &mut tables_231(),
+        &[
+            ("SELECT a FROM t WHERE {E} OR 1", ""),
+            ("SELECT a FROM ti WHERE {E} OR 1", ""),
+            ("SELECT a FROM r WHERE {E} OR 1", "1 | 2"),
+            ("SELECT a FROM ri WHERE {E} OR 1", "1 | 2"),
+            ("SELECT a FROM r WHERE {E} OR 2", "1 | 2"),
+            ("SELECT a FROM r WHERE {E} OR (1)", "1 | 2"),
+            ("SELECT a FROM r WHERE {E} OR (2 OR 1)", "1 | 2"),
+            ("SELECT a FROM r WHERE {E} OR ({E} OR 1)", "1 | 2"),
+            ("SELECT a FROM r WHERE ({E} OR 1) AND a = 1", "1"),
+            ("SELECT a FROM r WHERE a = 1 AND ({E} OR 1)", "1"),
+            ("SELECT a FROM ri WHERE ({E} OR 1) AND a = 1", "1"),
+            ("SELECT a FROM r WHERE a = 1 OR {E} OR 1", "1 | 2"),
+            ("SELECT a FROM r WHERE NOT ({E} OR 1)", ""),
+            ("SELECT a FROM r WHERE NOT ({E} AND 0)", "1 | 2"),
+            ("SELECT a FROM r WHERE {E} BETWEEN 1 AND 2 OR 1", "1 | 2"),
+            ("SELECT a FROM r WHERE NOT ({E} AND (0 OR 0))", "1 | 2"),
+            ("SELECT a FROM ri WHERE NOT ({E} AND (0 OR 0))", "1 | 2"),
+            (
+                "SELECT a FROM r WHERE NOT ({E} AND (1 AND 0 OR 0))",
+                "1 | 2",
+            ),
+            ("SELECT a FROM r WHERE a = 1 OR ({E} AND (0 OR 0))", "1"),
+            ("SELECT a FROM r WHERE ({E} AND (0 OR 0)) OR a = 1", "1"),
+            ("SELECT a FROM ri WHERE {E} OR (1 AND 2)", "1 | 2"),
+            ("SELECT CASE WHEN {E} OR 1 THEN 1 ELSE 2 END", "1"),
+            ("SELECT CASE WHEN {E} AND (0 OR 0) THEN 1 ELSE 2 END", "2"),
+            (
+                "SELECT a FROM r WHERE CASE WHEN {E} OR (1 AND 2) THEN 1 END",
+                "1 | 2",
+            ),
+            // The `AND`s at the top are terms, each one computed in its order.
+            ("SELECT a FROM r WHERE {E} AND (0 OR 0)", OVERFLOW),
+            ("SELECT a FROM ri WHERE {E} AND (0 OR 0)", OVERFLOW),
+            ("SELECT a FROM ri WHERE {E} OR (0 OR 0)", OVERFLOW),
+            // No integer literal that is not 0 on the right: `x` is computed.
+            ("SELECT a FROM r WHERE {E} OR 1 = 1", OVERFLOW),
+            ("SELECT a FROM r WHERE {E} OR -1", OVERFLOW),
+            ("SELECT a FROM r WHERE {E} OR 1.5", OVERFLOW),
+            ("SELECT a FROM r WHERE {E} OR 0", OVERFLOW),
+            ("SELECT a FROM r WHERE {E} OR NULL", OVERFLOW),
+            ("SELECT a FROM r WHERE {E} AND 1", OVERFLOW),
+            ("SELECT a FROM r WHERE {E} OR a = 1", OVERFLOW),
+            ("SELECT {E} OR 1", OVERFLOW),
+            ("DELETE FROM r WHERE {E} OR 1", ""),
+            ("SELECT count(*) FROM r", "0"),
+        ],
+    );
+}
+
+// Finding 2 of the review of ticket #231: in a subquery on one table, a term with a column of the
+// query around it and no column of the subquery is computed before the rows of the subquery, for
+// each row of the query around it, also on a table with an index and no row. Before the fix the
+// statements with "integer overflow" gave `NULL`.
+#[test]
+fn term_with_a_column_of_the_query_around_is_computed_before_the_rows() {
+    let mut tables = tables_231();
+    check_on(
+        &mut tables,
+        &[
+            ("CREATE TABLE o(x INTEGER)", ""),
+            ("INSERT INTO o VALUES(1)", ""),
+        ],
+    );
+    let x1 = "abs(-9223372036854775807 - (o.x = 1))";
+    let x2 = "abs(-9223372036854775807 - (o.x = 2))";
+    let cases = [
+        ("SELECT (SELECT 1 FROM t WHERE o.x + {E}) FROM o", OVERFLOW),
+        ("SELECT (SELECT 1 FROM ti WHERE o.x + {E}) FROM o", OVERFLOW),
+        ("SELECT (SELECT 1 FROM ti WHERE {E}) FROM o", OVERFLOW),
+        ("SELECT (SELECT 1 FROM ti WHERE {X1}) FROM o", OVERFLOW),
+        ("SELECT (SELECT 1 FROM ti WHERE {X2}) FROM o", "NULL"),
+        (
+            "SELECT (SELECT 1 FROM ti WHERE o.x = 2 AND {E}) FROM o",
+            "NULL",
+        ),
+        (
+            "SELECT (SELECT 1 FROM t WHERE o.x = 2 AND {E}) FROM o",
+            "NULL",
+        ),
+        (
+            "SELECT (SELECT 1 FROM ti WHERE {E} AND o.x = 2) FROM o",
+            OVERFLOW,
+        ),
+        (
+            "SELECT (SELECT 1 FROM ri WHERE b = 99 AND {X1}) FROM o",
+            OVERFLOW,
+        ),
+        (
+            "SELECT (SELECT a FROM ri WHERE b = 10 AND o.x = 1) FROM o",
+            "1",
+        ),
+        (
+            "SELECT (SELECT a FROM ri WHERE b = 10 AND o.x = 2) FROM o",
+            "NULL",
+        ),
+        (
+            "SELECT (SELECT 1 FROM ti WHERE b = 1 OR {X1}) FROM o",
+            "NULL",
+        ),
+        ("SELECT (SELECT 1 FROM ti WHERE NOT {X1}) FROM o", OVERFLOW),
+        (
+            "SELECT (SELECT 1 FROM ti WHERE o.x IN ({E})) FROM o",
+            OVERFLOW,
+        ),
+        (
+            "SELECT (SELECT 1 FROM ti WHERE o.x BETWEEN 0 AND {E}) FROM o",
+            OVERFLOW,
+        ),
+        (
+            "SELECT (SELECT 1 FROM ti WHERE o.x BETWEEN 5 AND {E}) FROM o",
+            "NULL",
+        ),
+        (
+            "SELECT (SELECT count(*) FROM ti WHERE {X1}) FROM o",
+            OVERFLOW,
+        ),
+        (
+            "SELECT EXISTS (SELECT 1 FROM ti WHERE {X1}) FROM o",
+            OVERFLOW,
+        ),
+        (
+            "SELECT x FROM o WHERE EXISTS (SELECT 1 FROM ti WHERE {X1})",
+            OVERFLOW,
+        ),
+        ("SELECT (SELECT 1 FROM ti WHERE {X1} OR 1) FROM o", "NULL"),
+        (
+            "SELECT (SELECT 1 FROM ti WHERE (SELECT 0) AND {X1}) FROM o",
+            OVERFLOW,
+        ),
+        ("DELETE FROM o", ""),
+        ("SELECT (SELECT 1 FROM ti WHERE {X1}) FROM o", ""),
+    ];
+    for (sql, want) in cases {
+        let sql = sql.replace("{X1}", x1).replace("{X2}", x2);
+        check_with(&mut tables, &[(&sql, want)]);
+    }
+}
+
+// Ticket #231: SQLite computes a term with `changes()` with the rows, not before them, so a
+// term with no column after it is computed first. After the `INSERT`, `changes()` is 2.
+#[test]
+fn where_term_with_changes_is_computed_with_the_rows() {
+    let mut db = Database::new();
+    let overflow = format!("SELECT a FROM r WHERE changes() = 0 AND {E}");
+    super::super::testing::check_database(
+        &mut db,
+        &[
+            ("CREATE TABLE r(a INTEGER, b INTEGER, c INTEGER)", ""),
+            ("INSERT INTO r VALUES(1, 10, 100),(2, 20, 200)", ""),
+            (&overflow, OVERFLOW),
+            ("SELECT a FROM r WHERE changes() = 2 AND a = 1", "1"),
+        ],
+    );
+}

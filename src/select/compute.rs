@@ -139,6 +139,38 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// read such an `IN` with an index, and then it computes each element.
     /// Measurements: `docs/sqlite-measurements.md`, section `Compute::holds`.
     pub(super) fn holds(&mut self, id: Id) -> Result<bool, Error> {
+        self.plan(id);
+        Ok(self.needed(id)?.is_some_and(Num::truth))
+    }
+
+    /// `holds` for the `AND` of the terms `terms` of a `WHERE`, with each operand computed. The
+    /// caller leaves out the terms that `before_rows` found true: a term that is true with no
+    /// error changes neither the value of an `AND` nor which errors `decides` removes, and SQLite
+    /// does not compute it again for each row. Section `constant_term` of
+    /// `docs/sqlite-measurements.md`.
+    pub(super) fn holds_terms(&mut self, terms: &[Id]) -> Result<bool, Error> {
+        for term in terms {
+            self.plan(*term);
+        }
+        // Each error of an expression before this one is gone: `first` takes all out.
+        self.deferred.first();
+        let start = self.deferred.mark();
+        let mut value = Some(true);
+        for term in terms {
+            let middle = self.deferred.mark();
+            let right = self.value(*term).map(Num::truth);
+            self.decides(start, middle, value, right, false);
+            value = and(value, right);
+        }
+        match self.deferred.first() {
+            Some(error) => Err(error),
+            None => Ok(value == Some(true)),
+        }
+    }
+
+    /// Puts each `IN` of the `WHERE` or the `HAVING` `id` that computes each element of its list
+    /// in `full_lists`: `holds` has the rule.
+    fn plan(&mut self, id: Id) {
         if !self.planned.contains(&id) {
             self.planned.push(id);
             let mut todo = vec![id];
@@ -158,7 +190,6 @@ impl<'t, 'a> Compute<'t, 'a> {
                 }
             }
         }
-        Ok(self.needed(id)?.is_some_and(Num::truth))
     }
 
     /// True when the terms `terms` of a `WHERE` keep the row: the order of `terms`. Each term is
@@ -324,6 +355,9 @@ impl<'t, 'a> Compute<'t, 'a> {
             match tree.get(at) {
                 Expr::After { left, rest } => match rest {
                     After::And(_) if !checked && zero(tree, at) => break Some(false),
+                    // `x OR 1` is true and `x AND (0 OR 0)` false with no `x`: `always`.
+                    After::Or(right) if always(tree, *right) == Some(true) => break Some(true),
+                    After::And(right) if always(tree, *right) == Some(false) => break Some(false),
                     After::And(_) | After::Or(_) | After::Not => {
                         checked = matches!(rest, After::And(_));
                         chain.push((rest, null));
@@ -740,6 +774,34 @@ pub(super) fn zero(tree: &Tree<'_>, mut id: Id) -> bool {
     }
 }
 
+/// The truth of the expression `id` in a condition when SQLite knows it with no value computed:
+/// an integer literal, and an `AND` or an `OR` that SQLite's code of a condition replaces with
+/// such an operand (`x OR 1` is 1, `x AND (0 OR 0)` is 0), with its operands replaced first.
+/// `None` for each other expression. Section `always` of `docs/sqlite-measurements.md`.
+fn always(tree: &Tree<'_>, id: Id) -> Option<bool> {
+    let Expr::After { left, rest } = tree.get(id) else {
+        return match tree.get(id) {
+            Expr::Start(Start::Integer(integer)) => Some(*integer != 0),
+            _ => None,
+        };
+    };
+    let (and, right) = match rest {
+        After::And(right) => (true, *right),
+        After::Or(right) => (false, *right),
+        _ => return None,
+    };
+    let (left, right) = (always(tree, *left), always(tree, right));
+    // The operand that is left: the other one for a left operand that is true or a right one
+    // that is false, and for a right operand that is true or a left one that is false.
+    if left == Some(true) || right == Some(false) {
+        if and { right } else { left }
+    } else if right == Some(true) || left == Some(false) {
+        if and { left } else { right }
+    } else {
+        None
+    }
+}
+
 /// The terms of the `WHERE` `filter` of one table that SQLite reads with no index: the operands
 /// of the `AND`s at the top, in the order of SQLite, the number of the first ones, which have
 /// no column (`constant_term`) and come one time before the rows, and with `propagate` (a
@@ -770,17 +832,34 @@ pub(super) fn where_terms(
     };
     let (mut ordered, rest): (Vec<Id>, Vec<Id>) = split
         .into_iter()
-        .partition(|term| constant_term(tree, *term, &fixed));
+        .partition(|term| constant_term(tree, *term, &fixed, false));
     let first = ordered.len();
     ordered.extend(rest);
     Some((ordered, first, fixed))
 }
 
-/// For a `WHERE` of a `SELECT` that `where_terms` does not order: the terms that SQLite computes
-/// one time before the rows, in their order, when one of them has a column of `propagation`, the
-/// other terms with such a column, and the columns of `propagation`. `None` when no term has
-/// such a column. Section `propagation` of `docs/sqlite-measurements.md`.
-pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id) -> Option<(Vec<Id>, Vec<Id>, Vec<Fixed>)> {
+/// The terms of a `WHERE` of a `SELECT` that `where_terms` does not order (an index, two tables
+/// or more, a subquery). Sections `propagation` and `constant_term` of
+/// `docs/sqlite-measurements.md`.
+pub(super) struct OtherTerms {
+    /// The terms that SQLite computes one time before the rows, in their order: no column, or
+    /// none left after `propagation`.
+    pub(super) before: Vec<Id>,
+    /// Each other term, for `Compute::holds_terms`.
+    pub(super) each: Vec<Id>,
+    /// The terms of `each` with a column of `propagation` and no subquery, for
+    /// `Compute::check_fixed`. A term with a subquery is not checked: the check would run the
+    /// subquery one more time.
+    pub(super) checked: Vec<Id>,
+    /// The columns of `propagation`.
+    pub(super) fixed: Vec<Fixed>,
+}
+
+/// The `OtherTerms` of the `WHERE` `filter` of a `SELECT`. With `one` (one table) a column of the
+/// query around a subquery is a constant in `before`. With `one` false (two tables or more)
+/// `before` has the terms only when one of them has a column of `propagation`: the rule of
+/// before ticket #231, which computes no term with no column before the rows there.
+pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id, one: bool) -> OtherTerms {
     let split = split(tree, filter);
     let fixed = propagation(tree, &split);
     let has_fixed = |term: &Id| {
@@ -788,22 +867,24 @@ pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id) -> Option<(Vec<Id>, Vec<I
             .iter()
             .any(|one| one.source != *term && uses(tree, *term, one.column))
     };
-    if !split.iter().any(has_fixed) {
-        return None;
-    }
-    let (mut before, rest): (Vec<Id>, Vec<Id>) = split
+    let (mut before, each): (Vec<Id>, Vec<Id>) = split
         .iter()
         .copied()
-        .partition(|term| constant_term(tree, *term, &fixed));
-    if !before.iter().any(has_fixed) {
+        .partition(|term| constant_term(tree, *term, &fixed, one));
+    if !one && !before.iter().any(has_fixed) {
         before.clear();
     }
-    // A term with a subquery is not checked: the check would run the subquery one more time.
-    let rest = rest
-        .into_iter()
+    let checked = each
+        .iter()
+        .copied()
         .filter(|term| has_fixed(term) && !subquery(tree, *term))
         .collect();
-    Some((before, rest, fixed))
+    OtherTerms {
+        before,
+        each,
+        checked,
+        fixed,
+    }
 }
 
 /// True when the expression `id` has a subquery.
@@ -900,7 +981,7 @@ fn source(tree: &Tree<'_>, term: Id, fixed: &[Fixed]) -> Option<(usize, Id)> {
             tree.get(value),
             Expr::Start(Start::Column { .. } | Start::Outer { .. } | Start::Cast { .. })
         );
-        if !typed && !in_term(*index) && constant_with(tree, &[value], &in_term) {
+        if !typed && !in_term(*index) && constant_with(tree, &[value], &in_term, false) {
             return Some((*index, value));
         }
     }
@@ -927,9 +1008,29 @@ fn is_fixed(fixed: &[Fixed], term: Id, index: usize) -> bool {
 }
 
 /// True when the term `term` of a `WHERE` is constant with the constants of `fixed` in place of
-/// their columns: SQLite computes it one time before the rows.
-fn constant_term(tree: &Tree<'_>, term: Id, fixed: &[Fixed]) -> bool {
-    constant_with(tree, &[term], &|index| is_fixed(fixed, term, index))
+/// their columns: SQLite computes it one time before the rows, on each plan. With `outer` a column
+/// of the query around a subquery is a constant too: SQLite computes such a term before the rows
+/// of the subquery, for each row of the query around it. A term with `changes()` is not
+/// constant: SQLite computes it with the rows. Section `constant_term` of
+/// `docs/sqlite-measurements.md`.
+fn constant_term(tree: &Tree<'_>, term: Id, fixed: &[Fixed], outer: bool) -> bool {
+    constant_with(tree, &[term], &|index| is_fixed(fixed, term, index), outer)
+        && !changes(tree, term)
+}
+
+/// True when the expression `id` calls `changes()`.
+fn changes(tree: &Tree<'_>, id: Id) -> bool {
+    let mut todo = vec![id];
+    while let Some(at) = todo.pop() {
+        match tree.get(at) {
+            Expr::Start(Start::Call {
+                function: Function::Changes,
+                ..
+            }) => return true,
+            _ => tree.parts(at, &mut todo),
+        }
+    }
+    false
 }
 
 /// True when each element of `list` is constant for SQLite: it has no column, no column of
@@ -937,15 +1038,17 @@ fn constant_term(tree: &Tree<'_>, term: Id, fixed: &[Fixed]) -> bool {
 /// the literal 0 (`zero`) are literals there, also with a column in them. It walks with a list.
 /// Measurements: `docs/sqlite-measurements.md`, section `Parser::in_list`.
 fn constant(tree: &Tree<'_>, list: &[Id]) -> bool {
-    constant_with(tree, list, &|_| false)
+    constant_with(tree, list, &|_| false, false)
 }
 
-/// `constant`, where a column `index` with `fixed(index)` is a constant too.
-fn constant_with(tree: &Tree<'_>, list: &[Id], fixed: &dyn Fn(usize) -> bool) -> bool {
+/// `constant`, where a column `index` with `fixed(index)` is a constant too, and with `outer` a
+/// column of the query around it.
+fn constant_with(tree: &Tree<'_>, list: &[Id], fixed: &dyn Fn(usize) -> bool, outer: bool) -> bool {
     let mut todo = list.to_vec();
     while let Some(id) = todo.pop() {
         match tree.get(id) {
             Expr::Start(Start::Column { index, .. }) if fixed(*index) => {}
+            Expr::Start(Start::Outer { .. }) if outer => {}
             Expr::Start(
                 Start::Column { .. }
                 | Start::Outer { .. }

@@ -84,8 +84,15 @@ header p {
   flex-wrap: wrap;
   gap: 4px 16px;
 }
+/* When the links wrap, their lines have the gap of the paragraphs of the header: 8px, in the place of the 4px above. */
+.links {
+  row-gap: 8px;
+}
+/* The lead wraps each line as far as it fits. text-wrap: pretty made two of its lines end about 25% short at 390px. */
+/* Its last two words stay together with a space that does not break. */
 .lead {
   font-size: 1.125rem;
+  text-wrap: wrap;
 }
 a {
   color: var(--link);
@@ -155,6 +162,10 @@ button:hover {
   flex-wrap: wrap;
   gap: 12px;
 }
+/* The line under the buttons does not touch them. */
+.buttons + .hint {
+  margin-top: 8px;
+}
 #run,
 #pi {
   padding: 6px 20px;
@@ -209,9 +220,16 @@ td {
 /* The chart keeps its width: on a narrow screen its box scrolls, so the marks stay apart. */
 .chart svg {
   display: block;
+}
+/* The border is on the box, not on the chart, so the box has its whole border also when the chart is wider. */
+.chart .scroll {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--box);
+}
+/* The line that says that the chart scrolls sideways. */
+.chart > .hint {
+  margin-top: 8px;
 }
 .chart text {
   fill: var(--dim);
@@ -225,7 +243,7 @@ td {
   stroke: var(--link);
   stroke-width: 2;
 }
-/* A merge that raised the score is a large full diamond. A merge that did not is a small open circle. */
+/* A merge that raised the score is a large full diamond, 12px high. A merge that did not is a small open circle. */
 .chart .up {
   fill: var(--link);
   stroke: var(--back);

@@ -132,8 +132,16 @@ function rowCount(n) {
   return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;
 }
 
+// A time of the clock of the browser has 1 decimal, and that clock moves in steps of 0.1 ms or more: a time that
+// reads 0.0 was under one step. So the line says "under 0.1" for it, and a short time never reads as no time.
+// The pattern takes only a whole 0.0 right before its unit: 10.0 does not match, and a time of the Pi, with its
+// 3 decimals (0.000), keeps its digits. server/page/page.js has the same function.
+function underStep(note) {
+  return note.replace(/(^|[^\d.])0\.0(?=\xa0ms)/g, "$1under 0.1");
+}
+
 // Shows the answer. Each text goes in as text, never as HTML.
-// The note is an optional line of text below the answer.
+// The note is an optional line of text below the answer, with the times of timeNote.
 function show(answer, note) {
   const parts = [];
   if (!answer.ok) {
@@ -163,7 +171,7 @@ function show(answer, note) {
   if (note !== undefined) {
     const source = document.createElement("p");
     source.className = "hint source";
-    source.textContent = note;
+    source.textContent = underStep(note);
     parts.push(source);
   }
   result.replaceChildren(...parts);
@@ -296,6 +304,8 @@ Promise.all(
   const CHART_WIDTH = 652; // The width of the map in site.css.
   const CHART_MIN_WIDTH = 280;
   const MIN_STEP = 6; // The pixels of one merge in the chart, at least. A mark of 4 pixels and a gap of 2.
+  // A diamond is 12 pixels high at each step: a circle is 6 pixels at most, with its line, so the diamond is the larger mark.
+  const DIAMOND_HALF_HEIGHT = 6;
   const body = document.getElementById("journey-body");
   const count = (n) => n.toLocaleString("en-US");
   const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -420,7 +430,8 @@ Promise.all(
 
   // Draws the chart for a space in pixels. One unit of the SVG is one pixel, so the text keeps its size.
   // Each merge has MIN_STEP pixels at least, so the chart can be wider than the space. Then its box scrolls.
-  // Each mark is at most `half` from its middle, so two marks next to each other have a gap of 2 pixels at least.
+  // Each mark is at most `half` wide on each side of its middle, so two marks next to each other have a gap of 2 pixels
+  // at least. Only the height of a diamond is more than `half`.
   function chart(merges, space) {
     const height = 220;
     const left = 56;
@@ -490,8 +501,11 @@ Promise.all(
         const side = fixed(2 * Math.min(5, half));
         mark.append(svg("path", { class: "measure", d: `M${x(i)} ${y(merge.passed)}m-${s} -${s}h${side}v${side}h-${side}z` }));
       } else if (delta[i] !== null && delta[i] > 0) {
+        // `half` wide on each side, so the diamond keeps the gap to the next mark. DIAMOND_HALF_HEIGHT high on each
+        // side at each step, so it is larger than a circle also at 6 pixels for each merge.
         const d = fixed(half);
-        mark.append(svg("path", { class: "up", d: `M${x(i)} ${y(merge.passed)}m0 -${d}l${d} ${d}l-${d} ${d}l-${d} -${d}z` }));
+        const h = fixed(DIAMOND_HALF_HEIGHT);
+        mark.append(svg("path", { class: "up", d: `M${x(i)} ${y(merge.passed)}m0 -${h}l${d} ${h}l-${d} ${h}l-${d} -${h}z` }));
       } else {
         mark.append(svg("circle", { class: "flat", cx: x(i), cy: y(merge.passed), r: fixed(Math.min(2.5, half)) }));
       }
@@ -502,6 +516,7 @@ Promise.all(
 
   // The chart with its text. It draws again when the width of the page changes.
   // On a narrow screen the chart is wider than its box, and the box scrolls. The keyboard can reach it.
+  // The box opens scrolled to its end, at the newest merge, and a line under it says that it scrolls.
   function chartFigure(merges) {
     const figure = html("figure", undefined, "chart");
     const holder = html("div", undefined, "scroll");
@@ -530,14 +545,26 @@ Promise.all(
         square +
         'The list "All merges" below has the same numbers as text.',
     );
-    figure.append(holder, caption);
+    // A visible line for each visitor when the chart is wider than its box. The label of the box is only for a screen reader.
+    const sideways = html(
+      "p",
+      "Scroll the chart sideways: it opens at the newest merge, and the older merges are on its left.",
+      "hint",
+    );
+    sideways.hidden = true;
+    figure.append(holder, sideways, caption);
     let drawn = 0;
     const draw = () => {
       const box = Math.floor(holder.clientWidth) || CHART_WIDTH;
       const space = Math.max(CHART_MIN_WIDTH, Math.min(CHART_WIDTH, box));
-      if (space === drawn) return;
-      drawn = space;
-      holder.replaceChildren(chart(merges, space));
+      if (space !== drawn) {
+        drawn = space;
+        holder.replaceChildren(chart(merges, space));
+        // The newest merge is on the right, so the box opens at its end.
+        holder.scrollLeft = holder.scrollWidth;
+      }
+      // Also when the chart did not change: a box narrower than CHART_MIN_WIDTH gets narrower with the same chart.
+      sideways.hidden = holder.scrollWidth <= holder.clientWidth;
     };
     return { figure, draw, holder };
   }

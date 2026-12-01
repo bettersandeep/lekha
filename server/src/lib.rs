@@ -1464,4 +1464,57 @@ mod tests {
             r#"{"ok":false,"error":"unsupported syntax at Word(\"SAVEPOINT\")"}"#
         );
     }
+
+    /// The text of the function `underStep` of a script, from its first line to its last.
+    fn under_step(js: &str) -> &str {
+        let start = js.find("\nfunction underStep(note) {\n").unwrap() + 1;
+        let end = start + js[start..].find("\n}\n").unwrap() + 2;
+        &js[start..end]
+    }
+
+    /// A time of the browser that reads 0.0 was under one step of its clock (0.1 ms), and the
+    /// line of the times says "under 0.1 ms" for it. The function is the one of the project
+    /// page: a Python test of `site/` runs its pattern on the cases. No JavaScript runs here.
+    #[test]
+    fn page_shows_a_time_under_one_step_as_under_0_1_ms() {
+        let site = include_str!("../../site/site.js");
+        assert_eq!(
+            under_step(PAGE_JS),
+            "function underStep(note) {\n  \
+             return note.replace(/(^|[^\\d.])0\\.0(?=\\xa0ms)/g, \"$1under 0.1\");\n}"
+        );
+        assert_eq!(under_step(PAGE_JS), under_step(site));
+        // The line of the times goes through it after each answer.
+        assert!(PAGE_JS.contains(
+            "  parts.push(paragraph(\"hint source\", timeNote(engine, ms)));\n  \
+             // The line of the times is the last part.\n  \
+             const note = parts[parts.length - 1];\n  \
+             note.textContent = underStep(note.textContent);\n  \
+             result.replaceChildren(...parts);\n"
+        ));
+        assert_eq!(PAGE_JS.matches("underStep(").count(), 2);
+    }
+
+    /// The line below "Run" has a gap of 8 pixels to the button. When the links of the header
+    /// wrap, their lines have the gap of the other paragraphs of the header, 8 pixels. The lead
+    /// wraps each line as far as it fits. Each rule is for each width, not only a small screen.
+    #[test]
+    fn page_gaps_and_the_wrap_of_the_lead() {
+        let at = |text: &str| {
+            PAGE_CSS
+                .find(text)
+                .unwrap_or_else(|| panic!("not in page.css: {text}"))
+        };
+        let small = at("@media (max-width: 599px) {");
+        // The paragraph right after the box holds "Run", and the hint is right after it.
+        assert!(PAGE_HTML.contains(
+            "</textarea>\n<p><button id=\"run\" type=\"button\">Run</button></p>\n<p class=\"hint\">"
+        ));
+        assert!(at("\n#sql + p + .hint {\n  margin-top: 8px;\n}\n") < small);
+        assert!(at("\nheader p {\n  margin-top: 8px;\n") < small);
+        let links = at("\n.links {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px 16px;\n}\n");
+        let row_gap = at("\n.links {\n  row-gap: 8px;\n}\n");
+        assert!(links < row_gap && row_gap < small);
+        assert!(at("\n.lead {\n  font-size: 1.125rem;\n  text-wrap: wrap;\n}\n") < small);
+    }
 }

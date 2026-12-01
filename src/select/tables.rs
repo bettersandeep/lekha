@@ -966,7 +966,8 @@ fn filled(fills: &[Fill], row: &[Cell]) -> Result<Vec<Cell>, Error> {
 /// With `FAIL` a row that clashes stops the statement and keeps the rows before it, and with
 /// `IGNORE` and `REPLACE` of two new rows that clash the first or the last one stays. A clash
 /// of a new row with a row of the table alone is the same in each order with `IGNORE` and
-/// `REPLACE`, and `ABORT` and `ROLLBACK` keep all rows or none.
+/// `REPLACE`, and so is a clash of two new rows with the same value in each column: the row
+/// that stays is the same. `ABORT` and `ROLLBACK` keep all rows or none.
 /// Measurements: `docs/sqlite-measurements.md`, section `insert_order_known`.
 fn order_counts(table: &Table, rule: Option<Rule>, rows: &[Vec<Cell>]) -> Option<Error> {
     let with_table = match rule {
@@ -982,8 +983,12 @@ fn order_counts(table: &Table, rule: Option<Rule>, rows: &[Vec<Cell>]) -> Option
             constraints.push((index.columns().to_vec(), Some(places)));
         }
     }
+    let same = |left: &[Cell], right: &[Cell]| {
+        left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.identical(r))
+    };
     for (columns, places) in constraints {
-        let mut seen = HashSet::new();
+        // The first row of each key.
+        let mut seen: HashMap<Vec<Key>, &[Cell]> = HashMap::new();
         for row in rows {
             let Some(entry) = conflict::entry(row, &columns) else {
                 continue;
@@ -993,7 +998,14 @@ fn order_counts(table: &Table, rule: Option<Rule>, rows: &[Vec<Cell>]) -> Option
                 (None, [Key::Integer(value)]) => table.keys.contains_key(value),
                 (None, _) => false,
             };
-            if (with_table && in_table) || !seen.insert(entry) {
+            let clash = match seen.get(&entry) {
+                None => {
+                    seen.insert(entry, row);
+                    false
+                }
+                Some(first) => with_table || !same(first, row),
+            };
+            if (with_table && in_table) || clash {
                 return Some(Error(
                     "an INSERT of the rows of a SELECT in an order that is not known, where two \
                      rows can clash, is not supported"

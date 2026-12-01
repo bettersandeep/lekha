@@ -2594,11 +2594,83 @@ and an `ORDER BY` with a tie of two rows that are not the same, give an order th
 know. With
 an order that it does not know and two rows or more, the `INSERT` is an error where the order
 can change the rows that stay: with `FAIL` when a row clashes with a row of the table or of the
-statement, and with `IGNORE` and `REPLACE` when two rows of the statement clash. With `ABORT`
+statement, and with `IGNORE` and `REPLACE` when two rows of the statement clash and differ in a
+value (part "Rows with the same values"). With `ABORT`
 and `ROLLBACK` all rows go in, or none. Into a table with no `INTEGER PRIMARY KEY` the order
 also gives the rowids; an `INSERT` with no rule there takes the rows in the order of the engine,
 as before this ticket, because the tests of the undo log (ticket #215) need
 `INSERT INTO u SELECT a FROM t` from a table with indexes to work.
+
+### Rows with the same values
+
+Review of ticket #239. Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on
+`s(a INTEGER PRIMARY KEY, b INTEGER)` with `CREATE INDEX sb ON s(b)` and the rows
+`(1, 7), (2, 5), (3, 7), (4, 6)`, and `u(a INTEGER PRIMARY KEY, b INTEGER)` with
+`CREATE UNIQUE INDEX ub ON u(b)`, in this order:
+- `INSERT OR IGNORE INTO u SELECT 9, b FROM s WHERE b = 7`: two rows `(9, 7)`. `changes()` gives
+  1 and `u` has `(9, 7)`.
+- `INSERT OR REPLACE INTO u SELECT 8, b FROM s WHERE b = 7`: `changes()` gives 2 and `u` has
+  `(8, 7)`.
+- `INSERT OR IGNORE INTO u SELECT b, b FROM s`: `changes()` gives 2 and `u` has `(5, 5), (6, 6),
+  (8, 7)`.
+- `INSERT OR REPLACE INTO u SELECT b + 10, b FROM s`: `changes()` gives 4 and `u` has
+  `(15, 5), (16, 6), (17, 7)`.
+- `INSERT OR FAIL INTO u SELECT b + 20, b + 20 FROM s` gives "UNIQUE constraint failed: u.a",
+  `changes()` gives 2, and the rows 25 and 27 went in: with `FAIL` the rows before the second
+  `(27, 27)` stay, so the order counts.
+- On `w(a INTEGER, b INTEGER)` with `CREATE UNIQUE INDEX wb ON w(b)`,
+  `INSERT OR IGNORE INTO w SELECT 1, b FROM s` gives 3 and the rows `(1, 7), (1, 5), (1, 6)`,
+  and then `INSERT OR REPLACE INTO w SELECT 2, b FROM s` gives 4 and the rows `(2, 5), (2, 7),
+  (2, 6)` in the order of the rowids.
+
+Two rows with the same value in each column are one row for `IGNORE` and `REPLACE`: the first
+one goes in and the second one is skipped, or replaces it with the same values. So the rows of
+the table are the same in each order, and `order_counts` gives no error for them. With `FAIL`
+it still does. The rowids of a table with no `INTEGER PRIMARY KEY` can differ with the order,
+as for each `INSERT` into it with no rule; such a table with a unique index has an index, so
+the engine never gives its rows in the order of its rowids (`insert_order`).
+
+### A probe of ORDER BY
+
+Review of ticket #239. Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on
+`s(a INTEGER PRIMARY KEY, g INTEGER, h INTEGER)` with `CREATE INDEX sg ON s(g)` and the rows
+`(1, 2, 30), (2, 1, 10), (3, 2, 20), (4, 3, 10), (5, 1, 40), (6, 4, 20), (7, 3, 50),
+(8, 2, 10)`, and `t(a INTEGER PRIMARY KEY, b INTEGER)` with `CREATE UNIQUE INDEX ub ON t(b)`,
+empty before each statement. The statement, then `changes()`, then the rows of `t`:
+- `INSERT OR IGNORE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g DESC`: 3,
+  `(2, 3), (3, 2), (4, 1)`.
+- `INSERT OR REPLACE INTO t SELECT g, sum(h) FROM s GROUP BY g ORDER BY sum(h), g`: 4,
+  `(1, 50), (3, 60), (4, 20)`.
+- With the row `(100, 50)`, `INSERT OR FAIL INTO t SELECT g + 10, max(h) FROM s GROUP BY g
+  ORDER BY max(h)`: "UNIQUE constraint failed: t.b", 3, `(11, 40), (12, 30), (14, 20),
+  (100, 50)`.
+- `INSERT OR IGNORE INTO t SELECT a, h FROM s ORDER BY h, a`: 5, `(1, 30), (2, 10), (3, 20),
+  (5, 40), (7, 50)`.
+- `INSERT OR REPLACE INTO t SELECT a, h FROM s ORDER BY h DESC, a DESC`: 8, the same rows.
+- With the row `(100, 20)`, `INSERT OR FAIL INTO t SELECT a + 50, h FROM s ORDER BY a DESC`:
+  "UNIQUE constraint failed: t.b", 2, `(57, 50), (58, 10), (100, 20)`.
+- `INSERT OR IGNORE INTO t SELECT 1, min(a) FROM s GROUP BY g HAVING count(*) > 1
+  ORDER BY 2 DESC`: 1, `(1, 4)`.
+- `INSERT OR REPLACE INTO t SELECT DISTINCT h, g FROM s ORDER BY h, g`: 8, `(20, 4), (30, 2),
+  (40, 1), (50, 3)`.
+- `INSERT OR IGNORE INTO t SELECT g * 10, count(*) FROM s GROUP BY g ORDER BY count(*) DESC, g`:
+  3, `(10, 2), (20, 3), (40, 1)`.
+- `INSERT OR IGNORE INTO t SELECT a, h FROM s ORDER BY h`, with ties of `h`: 5, `(1, 30),
+  (2, 10), (3, 20), (5, 40), (7, 50)`.
+- `INSERT OR IGNORE INTO t SELECT 1, h FROM s ORDER BY h DESC, a LIMIT 4`: 1, `(1, 50)`.
+- `INSERT OR REPLACE INTO t SELECT g % 2, max(a) FROM s WHERE h > 10 GROUP BY g ORDER BY g`: 4,
+  `(0, 6), (1, 7)`.
+- `INSERT OR REPLACE INTO t SELECT 1, g FROM s GROUP BY g ORDER BY count(*)`, with ties of
+  `count(*)`: 4, `(1, 2)`.
+- `INSERT OR FAIL INTO t SELECT h, a FROM s ORDER BY a % 3, a`: "UNIQUE constraint failed: t.a",
+  1, `(20, 3)`.
+- `INSERT OR FAIL INTO t SELECT -g, count(*) FROM s GROUP BY g ORDER BY -g`: "UNIQUE constraint
+  failed: t.b", 3, `(-4, 1), (-3, 2), (-2, 3)`.
+
+Each one follows the order of its `ORDER BY`. The engine gives these rows for each statement
+whose `ORDER BY` has no tie, and the error of an order that it does not know, with no change,
+for the two with a tie. The probe is a list of statements that cover the parts of the
+`SELECT`, not random statements.
 
 ## store
 
@@ -4446,15 +4518,26 @@ statement, `UPDATE t SET b = 6 WHERE a = 1` sets the count to 1. Then `SELECT ch
 - `UPDATE u SET rowid = 5` on a table `u(a INTEGER PRIMARY KEY, b INTEGER)` with one row works,
   and then gives 1.
 
+Review of ticket #239. Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on
+`v(a INTEGER PRIMARY KEY, b INTEGER)` with the rows `(1, 1)` and `(2, 2)`:
+`UPDATE v SET b = 9223372036854775807 + 1` works, `changes()` gives 2, and each `b` is the real
+number 9.223372036854776e+18. `INSERT INTO v VALUES (3, 9223372036854775807 + 1)` works and
+`changes()` gives 1. After `UPDATE v SET b = 5 WHERE a = 1`,
+`DELETE FROM v WHERE a = 9223372036854775807 + 1` works and `changes()` gives 0. The engine gives
+"integer overflow" for each of them, the text that SQLite gives for
+`abs(-9223372036854775807 - 1)`. So "integer overflow" does not tell the engine whether SQLite
+ran the statement, and the count after it is not known here.
+
 The engine follows this where it knows that SQLite gives the same error (`Failed::before_run`,
 `Failed::of_name` and `From<Error> for Failed`): a statement that ends before its last token,
-a table or a column of the write statement that is not there, a wrong number of values, and
-"integer overflow". A name that SQLite knows and the engine does not is no such error: the
+a table or a column of the write statement that is not there, and a wrong number of values.
+A name that SQLite knows and the engine does not is no such error: the
 hidden column `rowid`, `oid` and `_rowid_`, `true` and `false`, a schema name `main` or `temp`,
 a table `sqlite_*` or `pragma_*`, and `json_each`, `json_tree` and `generate_series`. The error
 of a name in the `SELECT` of an `INSERT` is no such error either, because SQLite also finds an
 alias of a result column in its `WHERE`, which the engine does not. After each other error,
-also a syntax error of a form that the engine does not read, the count is not known, and
+also a syntax error of a form that the engine does not read and an error of a value, the count
+is not known, and
 `changes()` is the error "changes() after a write statement that is an error is not supported"
 until the next write statement.
 
@@ -4509,9 +4592,40 @@ key and of each unique index. A `REPLACE` whose new row has the key of a row of 
 the new row at the place of that row, so no row moves. SQLite deletes that row and adds the new
 one with the same rowid, so the table holds the same rows; the engine reads a table with an
 `INTEGER PRIMARY KEY` in the order of the key where the order counts (section `same_order`).
-A `REPLACE` that removes another row, a `DELETE` and the undo of a `DELETE` move rows, and then
-the places are made again from the rows: that work follows the rows of the table, as the move of
-the rows does.
+A `DELETE` and the undo of a `DELETE` move rows, and then the places are made again from the
+rows: that work follows the rows of the table, as the move of the rows does.
+
+### Upserts that remove rows
+
+Review of ticket #239. Before the review, a `REPLACE` that removed another row made the places of
+each row of the table again. Now `Done::apply` does this:
+- In a table with an `INTEGER PRIMARY KEY` (`fill`), a new row of the statement takes the place
+  of a removed row, and a removed row that no new row replaces gets the last row of the table.
+  Only those rows get new places. The place of a row of such a table is not an order that the
+  engine gives as the order of SQLite, as above.
+- In a table with no `INTEGER PRIMARY KEY` (`shift`), the rows keep their order, as the rowids
+  of SQLite do, so the rows after the first removed row move up, and only their places are made
+  again. That work still follows the rows after that row.
+
+Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on `t(a INTEGER PRIMARY KEY, b INTEGER)`
+with `CREATE UNIQUE INDEX tb ON t(b)` and the rows `(1, 1)` to `(6, 6)`, in this order:
+- `REPLACE INTO t VALUES (20, 2)`, `REPLACE INTO t VALUES (3, 4)` and
+  `UPDATE OR REPLACE t SET b = 5 WHERE a = 1` each give `changes()` 1, and
+  `INSERT OR REPLACE INTO t VALUES (2, 6), (21, 20)` gives 2. The rows are then `(1, 5), (2, 6),
+  (3, 4), (20, 2), (21, 20)`.
+- `BEGIN; REPLACE INTO t VALUES (1, 4); REPLACE INTO t VALUES (30, 20)` gives `(1, 4), (2, 6),
+  (20, 2), (30, 20)`, and `ROLLBACK` gives back the rows of before. `SELECT a FROM t WHERE b = 5`
+  gives 1, `INSERT OR IGNORE INTO t VALUES (99, 5)` gives `changes()` 0, and
+  `INSERT OR FAIL INTO t VALUES (1, 77)` gives "UNIQUE constraint failed: t.a".
+- `INSERT OR REPLACE INTO t VALUES (40, 4), (41, 6)` gives 2 and the rows `(1, 5), (20, 2),
+  (21, 20), (40, 4), (41, 6)`.
+
+On `u(x INTEGER, y INTEGER)` with `CREATE UNIQUE INDEX uy ON u(y)` and the rows `(1, 1)` to
+`(4, 4)`: `REPLACE INTO u VALUES (9, 2)` gives 1 and the rows `(1, 1), (3, 3), (4, 4), (9, 2)`.
+`BEGIN; REPLACE INTO u VALUES (8, 1); UPDATE OR REPLACE u SET y = 4 WHERE x = 3` gives `(3, 4),
+(8, 1), (9, 2)`, and `ROLLBACK` gives back the four rows. `INSERT OR IGNORE INTO u VALUES (7, 3)`
+then gives 0, and `UPDATE OR REPLACE u SET y = 9 WHERE x = 1` gives `(1, 9), (3, 3), (4, 4),
+(9, 2)`.
 
 The undo log: a statement changes the table after its last row, or at the row that failed with
 `OR FAIL`. Its entries are the removed rows, then the old values of the changed rows, then the

@@ -11,7 +11,7 @@
 //! nothing else. `Done::apply` makes the change and records the undo entries of an open
 //! transaction. Measurements: `docs/sqlite-measurements.md`, section `mod conflict`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::Parser;
 use super::changes::Failed;
@@ -312,8 +312,9 @@ impl<'t> Draft<'t> {
     /// Adds a new row, with the values that its columns store. True when it went in.
     /// With `REPLACE`, a new row whose primary key is the key of a row takes the place of that
     /// row, and each other row that it clashes with goes. The table then has the rows that
-    /// SQLite has, and no row moves: the engine reads a table with an `INTEGER PRIMARY KEY` in
-    /// the order of the key where the order counts (`key_order` in the module `tables`).
+    /// SQLite has. The place of a row of a table with an `INTEGER PRIMARY KEY` is not seen:
+    /// the engine reads it in the order of the key where the order counts (`key_order` in the
+    /// module `tables`). `fill` uses that too.
     pub(super) fn insert(&mut self, row: Vec<Cell>) -> Result<bool, Error> {
         let found = self.clashes(&row, None);
         let slot = match found.first() {
@@ -381,13 +382,13 @@ pub(super) struct Done {
 impl Done {
     /// Makes the changes in the table at the place `at` and gives the count of `changes()`.
     /// The keys of each changed or removed row leave first, so a new value can take the key
-    /// of a row that goes. Then the removed rows leave, the changed rows get their new values
-    /// at their places after that, and the new rows come at the end. In an open transaction the
-    /// entries are in that order: the removed rows, moved into the log, the old value of each
-    /// changed row, moved into the log, and the number of rows before the new ones. `ROLLBACK`
-    /// undoes them in reverse order, so a changed row gives back the key of a row that a
-    /// `REPLACE` removed before that row comes back with the key. With no removed row no row
-    /// moves, and the places of the keys change for the changed and the new rows only.
+    /// of a row that goes. In an open transaction the entries are in this order: the removed
+    /// rows, moved into the log, the old value of each changed row, moved into the log, and
+    /// the number of rows before the new ones. `ROLLBACK` undoes them in reverse order, so a
+    /// changed row gives back the key of a row that a `REPLACE` removed before that row comes
+    /// back with the key. The places of the keys change only for the rows that move, so the
+    /// work follows the rows of the statement, except for a removed row of a table with no
+    /// `INTEGER PRIMARY KEY`: `shift`.
     fn apply(self, table: &mut Table, at: usize, transaction: &mut Transaction) -> usize {
         let Done {
             changed,
@@ -396,69 +397,185 @@ impl Done {
             count,
             ..
         } = self;
-        for (place, _) in &changed {
-            drop_keys(table, *place);
-        }
-        for place in &removed {
-            drop_keys(table, *place);
-        }
-        let open = transaction.is_open();
-        if !removed.is_empty() {
-            let goes: HashSet<usize> = removed.iter().copied().collect();
-            let mut place = 0;
-            let mut places = Vec::new();
-            let gone: Vec<Vec<Cell>> = table
-                .rows
-                .extract_if(.., |_| {
-                    let leaves = goes.contains(&place);
-                    if leaves {
-                        places.push(place);
-                    }
-                    place += 1;
-                    leaves
-                })
-                .collect();
-            if open {
-                transaction.record(Undo::Delete {
-                    table: at,
-                    removed: places.into_iter().zip(gone).collect(),
-                });
+        if removed.is_empty() {
+            for (place, _) in &changed {
+                drop_keys(table, *place);
             }
-        }
-        let moved = !removed.is_empty();
-        let mut old = Vec::new();
-        for (place, row) in changed {
-            // The place after the removed rows: no changed row is a removed row.
-            let place = place - removed.partition_point(|gone| *gone < place);
-            let before = std::mem::replace(&mut table.rows[place], row);
-            add_keys(table, place, !moved);
-            if open {
-                old.push((place, before));
-            }
-        }
-        if !old.is_empty() {
-            transaction.record(Undo::Update {
-                table: at,
-                changed: old,
-            });
-        }
-        if !added.is_empty() {
-            transaction.record(Undo::Insert {
-                table: at,
-                rows: table.rows.len(),
-            });
-            let first = table.rows.len();
-            table.rows.extend(added);
-            for place in first..table.rows.len() {
-                add_keys(table, place, !moved);
-            }
-        }
-        // The rows after a removed row moved, so the places are made again.
-        if moved {
-            table.replace_places();
+            put_changed(table, at, transaction, changed);
+            append(table, at, transaction, added);
+        } else if table.primary_key.is_some() {
+            fill(table, at, transaction, changed, removed, added);
+        } else {
+            shift(table, at, transaction, changed, &removed, added);
         }
         count
     }
+}
+
+/// Gives each row at a place of `changed` its new value, with its keys, and records the old
+/// values. The places go up, and the keys of the old values left before.
+fn put_changed(
+    table: &mut Table,
+    at: usize,
+    transaction: &mut Transaction,
+    changed: Vec<(usize, Vec<Cell>)>,
+) {
+    let open = transaction.is_open();
+    let mut old = Vec::new();
+    for (place, row) in changed {
+        let before = std::mem::replace(&mut table.rows[place], row);
+        add_keys(table, place, true);
+        if open {
+            old.push((place, before));
+        }
+    }
+    if !old.is_empty() {
+        transaction.record(Undo::Update {
+            table: at,
+            changed: old,
+        });
+    }
+}
+
+/// Adds the new rows at the end of the table, with their keys, and records them.
+fn append(table: &mut Table, at: usize, transaction: &mut Transaction, added: Vec<Vec<Cell>>) {
+    if added.is_empty() {
+        return;
+    }
+    transaction.record(Undo::Insert {
+        table: at,
+        rows: table.rows.len(),
+    });
+    let first = table.rows.len();
+    table.rows.extend(added);
+    for place in first..table.rows.len() {
+        add_keys(table, place, true);
+    }
+}
+
+/// The changes of a statement that removed rows of a table with an `INTEGER PRIMARY KEY`.
+/// The engine reads such a table in the order of the key where the order counts
+/// (`key_order` in the module `tables`), so the place of a row is not seen. A new row takes
+/// the place of a removed row. Each removed row that no new row replaces leaves, and one of
+/// the last rows of the table takes its place: the table loses its last rows. So only the
+/// rows that the statement changes or adds, and one row for each such removed row, get new
+/// places. The entries of the log: the last rows as they were, as a `DELETE` at the end of
+/// the table, and the old value of each other place that changed, as an `UPDATE`.
+fn fill(
+    table: &mut Table,
+    at: usize,
+    transaction: &mut Transaction,
+    changed: Vec<(usize, Vec<Cell>)>,
+    removed: Vec<usize>,
+    added: Vec<Vec<Cell>>,
+) {
+    let open = transaction.is_open();
+    let mut changed: BTreeMap<usize, Vec<Cell>> = changed.into_iter().collect();
+    let mut added = added.into_iter();
+    // The removed rows that no new row replaces.
+    let mut holes = Vec::new();
+    for place in removed {
+        match added.next() {
+            Some(row) => {
+                changed.insert(place, row);
+            }
+            None => holes.push(place),
+        }
+    }
+    let added: Vec<Vec<Cell>> = added.collect();
+    for place in changed.keys().chain(&holes) {
+        drop_keys(table, *place);
+    }
+    if holes.is_empty() {
+        put_changed(table, at, transaction, changed.into_iter().collect());
+        append(table, at, transaction, added);
+        return;
+    }
+    // Each new row took a place, so `added` is empty here. The last rows that are not holes
+    // move to the holes before `end`.
+    let end = table.rows.len() - holes.len();
+    let gone: HashSet<usize> = holes.iter().copied().collect();
+    let movers: Vec<usize> = (end..table.rows.len())
+        .filter(|place| !gone.contains(place))
+        .collect();
+    for place in &movers {
+        if !changed.contains_key(place) {
+            drop_keys(table, *place);
+        }
+    }
+    count_moved(movers.len());
+    let mut last = table.rows.split_off(end);
+    let targets = holes.iter().copied().filter(|place| *place < end);
+    for (target, mover) in targets.zip(movers) {
+        let row = match changed.remove(&mover) {
+            Some(row) => row,
+            None if open => last[mover - end].clone(),
+            None => std::mem::take(&mut last[mover - end]),
+        };
+        changed.insert(target, row);
+    }
+    if open {
+        transaction.record(Undo::Delete {
+            table: at,
+            removed: (end..).zip(last).collect(),
+        });
+    }
+    put_changed(table, at, transaction, changed.into_iter().collect());
+}
+
+/// The changes of a statement that removed rows of a table with no `INTEGER PRIMARY KEY`. The
+/// engine reads such a table in the order of its rows, so the removed rows leave and each row
+/// after them moves up: the places of the keys change for the rows from the first removed row
+/// to the end. `removed` is not empty, and its places go up.
+fn shift(
+    table: &mut Table,
+    at: usize,
+    transaction: &mut Transaction,
+    changed: Vec<(usize, Vec<Cell>)>,
+    removed: &[usize],
+    added: Vec<Vec<Cell>>,
+) {
+    for (place, _) in &changed {
+        drop_keys(table, *place);
+    }
+    for place in removed {
+        drop_keys(table, *place);
+    }
+    let first = removed.first().copied().unwrap_or(table.rows.len());
+    for place in first..table.rows.len() {
+        table.unplace_row(place);
+    }
+    let goes: HashSet<usize> = removed.iter().copied().collect();
+    let mut place = 0;
+    let mut places = Vec::new();
+    let gone: Vec<Vec<Cell>> = table
+        .rows
+        .extract_if(.., |_| {
+            let leaves = goes.contains(&place);
+            if leaves {
+                places.push(place);
+            }
+            place += 1;
+            leaves
+        })
+        .collect();
+    if transaction.is_open() {
+        transaction.record(Undo::Delete {
+            table: at,
+            removed: places.into_iter().zip(gone).collect(),
+        });
+    }
+    // The place after the removed rows: no changed row is a removed row.
+    let changed = changed
+        .into_iter()
+        .map(|(place, row)| (place - removed.partition_point(|gone| *gone < place), row))
+        .collect();
+    put_changed(table, at, transaction, changed);
+    count_moved(table.rows.len().saturating_sub(first));
+    for place in first..table.rows.len() {
+        table.place_row(place);
+    }
+    append(table, at, transaction, added);
 }
 
 /// Removes the primary key value, the unique index keys and the places of the row at `place`
@@ -938,5 +1055,354 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    /// 1,000 single-row upserts on the values 1 to 10 of `b`, each of which removes a row
+    /// that is not the row of its key: a new key with the value of another row, a key that a
+    /// row has with the value of another row, and a row whose key and value are new.
+    fn removing_upserts() -> Vec<String> {
+        (0..1000)
+            .map(|n| {
+                let k = n % 10 + 1;
+                match n % 4 {
+                    0 => format!("REPLACE INTO t VALUES ({}, {k})", 200_000 + n),
+                    1 => format!("INSERT OR REPLACE INTO t VALUES ({k}, {k})"),
+                    2 => format!("REPLACE INTO t VALUES ({k}, {})", k % 10 + 1),
+                    _ => format!("INSERT OR REPLACE INTO t VALUES ({}, {k})", 300_000 + n),
+                }
+            })
+            .collect()
+    }
+
+    // Review of ticket #239: a `REPLACE` that removes another row moves one row at most for
+    // each removed row, and makes no place of the other rows again. Before the fix, each
+    // such statement made the places of each row of the table again.
+    #[test]
+    fn upserts_that_remove_rows_move_no_row_of_the_rest_of_the_table() {
+        let upserts = removing_upserts();
+        let mut small = upsert_table(10);
+        let mut big = upsert_table(100_000);
+        let (small_lookups, small_moved) = work_of(&mut small, &upserts);
+        let (big_lookups, big_moved) = work_of(&mut big, &upserts);
+        assert_eq!(small_lookups, big_lookups);
+        assert!(big_lookups <= 10 * upserts.len(), "{big_lookups}");
+        assert!(small_moved <= upserts.len(), "{small_moved}");
+        assert!(big_moved <= upserts.len(), "{big_moved}");
+        // The two tables have the same rows with a value from 1 to 10, and the big one keeps
+        // each other row.
+        let rows = "SELECT a, b FROM t WHERE b <= 10 ORDER BY a";
+        let want = match small.execute(rows) {
+            Ok(rows) => super::super::testing::text(&rows),
+            Err(error) => panic!("{error}"),
+        };
+        check_database(&mut big, &[(rows, &want)]);
+        let count = match small.execute("SELECT count(*) FROM t") {
+            Ok(rows) => super::super::testing::text(&rows),
+            Err(error) => panic!("{error}"),
+        };
+        let count: usize = count.parse().unwrap_or(usize::MAX);
+        check_database(
+            &mut big,
+            &[
+                (
+                    "SELECT count(*) FROM t",
+                    &(count + 100_000 - 10).to_string(),
+                ),
+                ("SELECT count(*) FROM t WHERE b > 10", "99990"),
+            ],
+        );
+        // Each key and each value is still found by its lookup.
+        for k in 1..=10 {
+            let sql = format!("INSERT OR IGNORE INTO t VALUES ({}, {k})", 500_000 + k);
+            check_database(&mut big, &[(&sql, ""), ("SELECT changes()", "0")]);
+        }
+    }
+
+    // Review of ticket #239: the rows, the counts and the rollback of SQLite 3.46.1 for upserts
+    // that remove another row, on a table with an `INTEGER PRIMARY KEY` and on one with none.
+    // `docs/sqlite-measurements.md`, section `mod conflict`, part "Upserts that remove rows".
+    #[test]
+    fn upserts_that_remove_rows_give_the_rows_of_sqlite() {
+        let mut db = Database::new();
+        let keyed = "1,5 | 2,6 | 3,4 | 20,2 | 21,20";
+        let plain = "1,1 | 3,3 | 4,4 | 9,2";
+        check_database(
+            &mut db,
+            &[
+                ("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                ("CREATE UNIQUE INDEX tb ON t(b)", ""),
+                (
+                    "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)",
+                    "",
+                ),
+                ("REPLACE INTO t VALUES (20, 2)", ""),
+                ("SELECT changes()", "1"),
+                ("REPLACE INTO t VALUES (3, 4)", ""),
+                ("SELECT changes()", "1"),
+                ("UPDATE OR REPLACE t SET b = 5 WHERE a = 1", ""),
+                ("SELECT changes()", "1"),
+                ("INSERT OR REPLACE INTO t VALUES (2, 6), (21, 20)", ""),
+                ("SELECT changes()", "2"),
+                ("SELECT a, b FROM t ORDER BY a", keyed),
+                ("BEGIN", ""),
+                ("REPLACE INTO t VALUES (1, 4)", ""),
+                ("REPLACE INTO t VALUES (30, 20)", ""),
+                ("SELECT a, b FROM t ORDER BY a", "1,4 | 2,6 | 20,2 | 30,20"),
+                ("ROLLBACK", ""),
+                ("SELECT a, b FROM t ORDER BY a", keyed),
+                ("SELECT a FROM t WHERE b = 5", "1"),
+                ("INSERT OR IGNORE INTO t VALUES (99, 5)", ""),
+                ("SELECT changes()", "0"),
+                ("INSERT OR FAIL INTO t VALUES (1, 77)", PK),
+                ("INSERT OR REPLACE INTO t VALUES (40, 4), (41, 6)", ""),
+                ("SELECT changes()", "2"),
+                (
+                    "SELECT a, b FROM t ORDER BY a",
+                    "1,5 | 20,2 | 21,20 | 40,4 | 41,6",
+                ),
+                ("CREATE TABLE u(x INTEGER, y INTEGER)", ""),
+                ("CREATE UNIQUE INDEX uy ON u(y)", ""),
+                ("INSERT INTO u VALUES (1, 1), (2, 2), (3, 3), (4, 4)", ""),
+                ("REPLACE INTO u VALUES (9, 2)", ""),
+                ("SELECT changes()", "1"),
+                ("SELECT x, y FROM u ORDER BY x", plain),
+                ("BEGIN", ""),
+                ("REPLACE INTO u VALUES (8, 1)", ""),
+                ("UPDATE OR REPLACE u SET y = 4 WHERE x = 3", ""),
+                ("SELECT x, y FROM u ORDER BY x", "3,4 | 8,1 | 9,2"),
+                ("ROLLBACK", ""),
+                ("SELECT x, y FROM u ORDER BY x", plain),
+                ("INSERT OR IGNORE INTO u VALUES (7, 3)", ""),
+                ("SELECT changes()", "0"),
+                ("UPDATE OR REPLACE u SET y = 9 WHERE x = 1", ""),
+                ("SELECT x, y FROM u ORDER BY x", "1,9 | 3,3 | 4,4 | 9,2"),
+            ],
+        );
+    }
+
+    // Review of ticket #239: rows of the `SELECT` with the same value in each column clash
+    // in no order that changes the rows that `IGNORE` and `REPLACE` keep. With `FAIL` the
+    // order still counts. The answers of SQLite 3.46.1: `docs/sqlite-measurements.md`,
+    // section `insert_order_known`, part "Rows with the same values".
+    #[test]
+    fn insert_or_select_of_identical_rows_follows_sqlite() {
+        let mut db = Database::new();
+        check_database(
+            &mut db,
+            &[
+                ("CREATE TABLE s(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                ("CREATE INDEX sb ON s(b)", ""),
+                ("INSERT INTO s VALUES (1, 7), (2, 5), (3, 7), (4, 6)", ""),
+                ("CREATE TABLE u(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                ("CREATE UNIQUE INDEX ub ON u(b)", ""),
+                ("INSERT OR IGNORE INTO u SELECT 9, b FROM s WHERE b = 7", ""),
+                ("SELECT changes()", "1"),
+                ("SELECT a, b FROM u", "9,7"),
+                (
+                    "INSERT OR REPLACE INTO u SELECT 8, b FROM s WHERE b = 7",
+                    "",
+                ),
+                ("SELECT changes()", "2"),
+                ("SELECT a, b FROM u", "8,7"),
+                ("INSERT OR IGNORE INTO u SELECT b, b FROM s", ""),
+                ("SELECT changes()", "2"),
+                ("SELECT a, b FROM u ORDER BY a", "5,5 | 6,6 | 8,7"),
+                ("INSERT OR REPLACE INTO u SELECT b + 10, b FROM s", ""),
+                ("SELECT changes()", "4"),
+                ("SELECT a, b FROM u ORDER BY a", "15,5 | 16,6 | 17,7"),
+                (
+                    "INSERT OR FAIL INTO u SELECT b + 20, b + 20 FROM s",
+                    NOT_KNOWN_CLASH,
+                ),
+                ("SELECT a, b FROM u ORDER BY a", "15,5 | 16,6 | 17,7"),
+                // Two rows with the same key and another value still clash in an order that
+                // counts.
+                (
+                    "INSERT OR IGNORE INTO u SELECT 30, a FROM s WHERE b = 7",
+                    NOT_KNOWN_CLASH,
+                ),
+                ("CREATE TABLE w(a INTEGER, b INTEGER)", ""),
+                ("CREATE UNIQUE INDEX wb ON w(b)", ""),
+                ("INSERT OR IGNORE INTO w SELECT 1, b FROM s", ""),
+                ("SELECT changes()", "3"),
+                ("SELECT a, b FROM w ORDER BY b", "1,5 | 1,6 | 1,7"),
+                ("INSERT OR REPLACE INTO w SELECT 2, b FROM s", ""),
+                ("SELECT changes()", "4"),
+                ("SELECT a, b FROM w ORDER BY b", "2,5 | 2,6 | 2,7"),
+            ],
+        );
+    }
+
+    // Review of ticket #239: a probe of `INSERT OR ... SELECT` with `GROUP BY`, `HAVING`,
+    // `DISTINCT`, `LIMIT` and an `ORDER BY` on a table with an index, so the order of the rows
+    // of the table is not known. Each statement gives the rows and the count of SQLite 3.46.1,
+    // or the error of an order that is not known with no change. `docs/sqlite-measurements.md`,
+    // section `insert_order_known`, part "A probe of ORDER BY".
+    #[test]
+    fn insert_or_select_with_order_by_follows_sqlite_or_is_an_error() {
+        let mut db = Database::new();
+        check_database(
+            &mut db,
+            &[
+                (
+                    "CREATE TABLE s(a INTEGER PRIMARY KEY, g INTEGER, h INTEGER)",
+                    "",
+                ),
+                ("CREATE INDEX sg ON s(g)", ""),
+                (
+                    "INSERT INTO s VALUES (1, 2, 30), (2, 1, 10), (3, 2, 20), (4, 3, 10), \
+                     (5, 1, 40), (6, 4, 20), (7, 3, 50), (8, 2, 10)",
+                    "",
+                ),
+                ("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                ("CREATE UNIQUE INDEX ub ON t(b)", ""),
+            ],
+        );
+        // The statement, the rows that SQLite has before it, the error of SQLite or "", the
+        // count of `changes()` and the rows after it.
+        let probe: [(&str, &str, &str, &str, &str); 15] = [
+            (
+                "INSERT OR IGNORE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g DESC",
+                "",
+                "",
+                "3",
+                "2,3 | 3,2 | 4,1",
+            ),
+            (
+                "INSERT OR REPLACE INTO t SELECT g, sum(h) FROM s GROUP BY g ORDER BY sum(h), g",
+                "",
+                "",
+                "4",
+                "1,50 | 3,60 | 4,20",
+            ),
+            (
+                "INSERT OR FAIL INTO t SELECT g + 10, max(h) FROM s GROUP BY g ORDER BY max(h)",
+                "INSERT INTO t VALUES (100, 50)",
+                "error: UNIQUE constraint failed: t.b",
+                "3",
+                "11,40 | 12,30 | 14,20 | 100,50",
+            ),
+            (
+                "INSERT OR IGNORE INTO t SELECT a, h FROM s ORDER BY h, a",
+                "",
+                "",
+                "5",
+                "1,30 | 2,10 | 3,20 | 5,40 | 7,50",
+            ),
+            (
+                "INSERT OR REPLACE INTO t SELECT a, h FROM s ORDER BY h DESC, a DESC",
+                "",
+                "",
+                "8",
+                "1,30 | 2,10 | 3,20 | 5,40 | 7,50",
+            ),
+            (
+                "INSERT OR FAIL INTO t SELECT a + 50, h FROM s ORDER BY a DESC",
+                "INSERT INTO t VALUES (100, 20)",
+                "error: UNIQUE constraint failed: t.b",
+                "2",
+                "57,50 | 58,10 | 100,20",
+            ),
+            (
+                "INSERT OR IGNORE INTO t SELECT 1, min(a) FROM s GROUP BY g \
+                 HAVING count(*) > 1 ORDER BY 2 DESC",
+                "",
+                "",
+                "1",
+                "1,4",
+            ),
+            (
+                "INSERT OR REPLACE INTO t SELECT DISTINCT h, g FROM s ORDER BY h, g",
+                "",
+                "",
+                "8",
+                "20,4 | 30,2 | 40,1 | 50,3",
+            ),
+            (
+                "INSERT OR IGNORE INTO t SELECT g * 10, count(*) FROM s GROUP BY g \
+                 ORDER BY count(*) DESC, g",
+                "",
+                "",
+                "3",
+                "10,2 | 20,3 | 40,1",
+            ),
+            (
+                "INSERT OR IGNORE INTO t SELECT a, h FROM s ORDER BY h",
+                "",
+                "",
+                "5",
+                "1,30 | 2,10 | 3,20 | 5,40 | 7,50",
+            ),
+            (
+                "INSERT OR IGNORE INTO t SELECT 1, h FROM s ORDER BY h DESC, a LIMIT 4",
+                "",
+                "",
+                "1",
+                "1,50",
+            ),
+            (
+                "INSERT OR REPLACE INTO t SELECT g % 2, max(a) FROM s WHERE h > 10 GROUP BY g \
+                 ORDER BY g",
+                "",
+                "",
+                "4",
+                "0,6 | 1,7",
+            ),
+            (
+                "INSERT OR REPLACE INTO t SELECT 1, g FROM s GROUP BY g ORDER BY count(*)",
+                "",
+                "",
+                "4",
+                "1,2",
+            ),
+            (
+                "INSERT OR FAIL INTO t SELECT h, a FROM s ORDER BY a % 3, a",
+                "",
+                "error: UNIQUE constraint failed: t.a",
+                "1",
+                "20,3",
+            ),
+            (
+                "INSERT OR FAIL INTO t SELECT -g, count(*) FROM s GROUP BY g ORDER BY -g",
+                "",
+                "error: UNIQUE constraint failed: t.b",
+                "3",
+                "-4,1 | -3,2 | -2,3",
+            ),
+        ];
+        let mut followed = 0;
+        for (sql, before, error, count, rows) in probe {
+            check_database(&mut db, &[("DELETE FROM t", "")]);
+            if !before.is_empty() {
+                check_database(&mut db, &[(before, "")]);
+            }
+            let start = match db.execute("SELECT a, b FROM t ORDER BY a") {
+                Ok(rows) => super::super::testing::text(&rows),
+                Err(error) => panic!("{error}"),
+            };
+            match db.execute(sql) {
+                Err(got) if format!("error: {got}") == NOT_KNOWN_CLASH => {
+                    check_database(&mut db, &[("SELECT a, b FROM t ORDER BY a", &start)]);
+                }
+                result => {
+                    let got = match result {
+                        Ok(_) => String::new(),
+                        Err(got) => format!("error: {got}"),
+                    };
+                    assert_eq!(got, error, "{sql}");
+                    check_database(
+                        &mut db,
+                        &[
+                            ("SELECT changes()", count),
+                            ("SELECT a, b FROM t ORDER BY a", rows),
+                        ],
+                    );
+                    followed += 1;
+                }
+            }
+        }
+        // The two statements whose `ORDER BY` has equal terms are errors, and each other one
+        // follows SQLite.
+        assert_eq!(followed, 13);
     }
 }

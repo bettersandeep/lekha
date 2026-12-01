@@ -33,7 +33,9 @@ pub struct Transaction {
 /// the change removed into the log, with no copy, or says how to remove what the change
 /// added. An `UPDATE` moves the old value of each changed row into its entry. A statement of
 /// the module `conflict` records up to three entries, in this order: the rows that it
-/// removed, the rows that it changed and the rows that it added. `OR FAIL` records them for
+/// removed (in a table with an `INTEGER PRIMARY KEY`, the last rows of the table, some of
+/// which moved to the places of removed rows), the rows that it changed and the rows that it
+/// added. `OR FAIL` records them for
 /// the rows before the row that failed. `Done::apply` in the module `conflict` has the rule.
 ///
 /// `ROLLBACK` applies the entries in reverse order, so the tables before each entry are the

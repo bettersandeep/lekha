@@ -6,8 +6,8 @@
 //! new database gives 0. The value is the one of before the statement that reads it.
 //! A write statement that is an error sets the count that SQLite sets when the engine knows
 //! it, and if not, `changes()` is an error until the next write statement: an error that
-//! SQLite finds before the statement runs keeps the count, an error of a value while it runs
-//! sets 0, and a constraint error sets the rows that stay.
+//! SQLite finds before the statement runs keeps the count, and a constraint error sets the
+//! rows that stay. After an error of a value the count is not known here.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod changes`.
 
 use crate::Error;
@@ -54,10 +54,6 @@ pub(super) struct Failed {
     /// rollback, as https://www.sqlite.org/lang_conflict.html says.
     pub(super) rollback: bool,
 }
-
-/// The error texts of an error that SQLite finds while the statement runs, and that the
-/// engine finds only in the places where SQLite finds it. Such an error sets the count to 0.
-const RUN_ERRORS: [&str; 1] = ["integer overflow"];
 
 /// The error text of a statement that ends before its last token. SQLite does not run it.
 const END_OF_STATEMENT: &str = "unexpected end of the statement";
@@ -128,14 +124,15 @@ fn missing_name(text: &str) -> bool {
 }
 
 impl From<Error> for Failed {
-    /// Each other error. A statement that ends too early and an error of `RUN_ERRORS` have
-    /// the count of SQLite. For each other error the engine does not know whether SQLite runs
-    /// the statement, so it does not know the count.
+    /// Each other error. A statement that ends too early keeps the count, as in SQLite. For
+    /// each other error the engine does not know whether SQLite runs the statement, so it does
+    /// not know the count. That is so for "integer overflow" too: SQLite gives it for
+    /// `abs(-9223372036854775807 - 1)` and sets 0, and the engine gives the same text for
+    /// `9223372036854775807 + 1`, where SQLite computes a real number and the statement runs.
+    /// Measurements: `docs/sqlite-measurements.md`, section `mod changes`.
     fn from(error: Error) -> Failed {
         let changes = if error.0 == END_OF_STATEMENT {
             None
-        } else if RUN_ERRORS.contains(&error.0.as_str()) {
-            Some(Changes::Known(0))
         } else {
             Some(Changes::Unknown)
         };
@@ -239,7 +236,7 @@ mod tests {
     // Ticket #239. The answers of SQLite 3.46.1: `docs/sqlite-measurements.md`, section
     // `mod changes`.
     #[test]
-    fn error_before_the_statement_runs_keeps_the_count_and_an_error_of_a_value_sets_0() {
+    fn error_before_the_statement_runs_keeps_the_count_and_an_error_of_a_value_has_none() {
         const UNKNOWN: &str =
             "error: changes() after a write statement that is an error is not supported";
         const OVERFLOW: &str = "abs(-9223372036854775807 - 1)";
@@ -289,8 +286,9 @@ mod tests {
                 "error: no such column: nosuch",
             ),
             one,
-            // A constraint error and an error of a value while the statement runs set 0, also
-            // with `OR FAIL` after a row that went in.
+            // A constraint error sets 0. An error of a value while the statement runs sets 0
+            // in SQLite, also with `OR FAIL` after a row that went in, and the engine does not
+            // know the count: `From<Error> for Failed`.
             (
                 "INSERT INTO t VALUES (3, 3), (1, 1)",
                 "error: UNIQUE constraint failed: t.a",
@@ -301,19 +299,19 @@ mod tests {
                 &format!("INSERT OR FAIL INTO t VALUES (3, 3), (4, {OVERFLOW})"),
                 "error: integer overflow",
             ),
-            zero,
+            ("SELECT changes()", UNKNOWN),
             update,
             (
                 &format!("UPDATE t SET b = {OVERFLOW}"),
                 "error: integer overflow",
             ),
-            zero,
+            ("SELECT changes()", UNKNOWN),
             update,
             (
                 &format!("DELETE FROM t WHERE {OVERFLOW}"),
                 "error: integer overflow",
             ),
-            zero,
+            ("SELECT changes()", UNKNOWN),
             ("SELECT * FROM t", "1,6 | 2,2"),
             // A syntax and a name that the engine does not read and SQLite can run: no count.
             update,
@@ -332,6 +330,41 @@ mod tests {
             ),
             ("SELECT changes()", UNKNOWN),
         ]);
+    }
+
+    // Review of ticket #239. SQLite 3.46.1 computes `9223372036854775807 + 1` as a real number,
+    // so the write statement runs and sets its count, and the engine gives "integer overflow".
+    // The count is then not known here, and never 0. `docs/sqlite-measurements.md`, section
+    // `mod changes`.
+    #[test]
+    fn overflow_that_sqlite_computes_as_a_real_leaves_no_count() {
+        const UNKNOWN: &str =
+            "error: changes() after a write statement that is an error is not supported";
+        const BIG: &str = "9223372036854775807 + 1";
+        let mut db = Database::new();
+        check_database(
+            &mut db,
+            &[
+                ("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                ("INSERT INTO t VALUES (1, 1), (2, 2)", ""),
+            ],
+        );
+        for sql in [
+            format!("UPDATE t SET b = {BIG}"),
+            format!("INSERT INTO t VALUES (3, {BIG})"),
+            format!("INSERT OR IGNORE INTO t VALUES (3, {BIG})"),
+            format!("DELETE FROM t WHERE a = {BIG}"),
+        ] {
+            check_database(
+                &mut db,
+                &[
+                    ("UPDATE t SET b = 6 WHERE a = 1", ""),
+                    (&sql, "error: integer overflow"),
+                    ("SELECT changes()", UNKNOWN),
+                ],
+            );
+        }
+        check_database(&mut db, &[("SELECT a, b FROM t", "1,6 | 2,2")]);
     }
 
     #[test]

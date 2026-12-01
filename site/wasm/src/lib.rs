@@ -220,82 +220,94 @@ mod tests {
             .collect()
     }
 
-    /// Each example that the page says works gives rows, and each other one an error.
-    /// No JavaScript runs in this test: it reads the text of the page.
+    /// The heading of the list of examples that are not built yet.
+    const NOT_BUILT: &str = "<h3>Not built yet: these give a clear error, never a guess</h3>";
+
+    /// The two lists of examples of the page: "Examples that work" and the list that is not
+    /// built yet. Each one runs to the end of its `<ul>`.
+    fn lists(page: &str) -> (&str, &str) {
+        let (_, after) = page.split_once("<h3>Examples that work</h3>").unwrap();
+        let (works, after) = after.split_once(NOT_BUILT).unwrap();
+        let (not_built, _) = after.split_once("</ul>").unwrap();
+        (works, not_built)
+    }
+
+    /// The examples of one list: the name and the SQL of each one, with `&lt;` and `&gt;`
+    /// as `<` and `>`. Each item of the list must have this form.
+    fn examples(list: &str) -> Vec<(String, String)> {
+        let unescape = |text: &str| text.replace("&lt;", "<").replace("&gt;", ">");
+        let items: Vec<(String, String)> =
+            between(list, "<li><span class=\"name\">", "</button></li>")
+                .into_iter()
+                .map(|item| {
+                    let (name, sql) = item.split_once("</span><button type=\"button\">").unwrap();
+                    (unescape(name), unescape(sql))
+                })
+                .collect();
+        assert_eq!(items.len(), list.matches("<li>").count());
+        items
+    }
+
+    /// Each example that the page says works gives the rows of SQLite, and each other one an
+    /// error. No JavaScript runs in this test: it reads the text of the page.
+    /// The rows are the answer of SQLite 3.46.1 for the statements of each example, one by
+    /// one in a new database (`yt sqlite`, 1 Dec 2026).
     #[test]
     fn examples_of_the_page() {
         let page = include_str!("../../index.html");
         // The box holds a script, and has room for 6 lines.
         assert!(page.contains("<textarea id=\"sql\" rows=\"6\" "));
-        let (_, lists) = page.split_once("<h3>Examples that work</h3>").unwrap();
-        let (works, not_built) = lists
-            .split_once("<h3>Examples that are not built yet</h3>")
-            .unwrap();
-        let examples = |html: &str| -> Vec<String> {
-            between(html, "<li><button type=\"button\">", "</button>")
-                .into_iter()
-                .map(|sql| sql.replace("&lt;", "<").replace("&gt;", ">"))
-                .collect()
-        };
-        assert_eq!(examples(works).len(), 16);
-        for sql in examples(works) {
-            assert!(answer(sql.as_bytes()).starts_with(r#"{"ok":true"#), "{sql}");
+        let (works, not_built) = lists(page);
+        let expected = [
+            ("Group, count and sort", r#"[["2","1","5"],["1","2","30"]]"#),
+            (
+                "Make a table and filter it with WHERE",
+                r#"[["2","20"],["3","30"]]"#,
+            ),
+            ("Sort and keep the first rows", r#"[["4"],["3"]]"#),
+            ("Join two tables", r#"[["1","10"],["2","20"],["2","30"]]"#),
+            ("Find rows with a subquery", r#"[["2"],["3"]]"#),
+            (
+                "Choose a value with CASE",
+                r#"[["5","1"],["50","2"],["500","3"]]"#,
+            ),
+            ("Division by zero gives NULL, as in SQLite", "[[null,null]]"),
+            (
+                "Integer division drops the fraction, as in SQLite",
+                r#"[["3","-3","1"]]"#,
+            ),
+            ("A comparison with NULL gives NULL", r#"[[null,"1","1"]]"#),
+            ("Undo with ROLLBACK", r#"[["1"]]"#),
+        ];
+        let works = examples(works);
+        assert_eq!(works.len(), expected.len());
+        for ((name, sql), (expected_name, rows)) in works.iter().zip(expected) {
+            assert_eq!(name, expected_name);
+            assert_eq!(
+                answer(sql.as_bytes()),
+                format!(r#"{{"ok":true,"rows":{rows}}}"#),
+                "{sql}"
+            );
         }
-        // The four examples with a table: the first one, the one with `ORDER BY 1`, the one
-        // with `CROSS JOIN` and the last one, with groups. The rows are the answer of SQLite
-        // 3.46.1, and so is the 5 of `abs`.
+        // The first example has a table, `GROUP BY`, `ORDER BY` and `LIMIT`.
         assert_eq!(
-            [
-                &examples(works)[0],
-                &examples(works)[11],
-                &examples(works)[12],
-                &examples(works)[13],
-                &examples(works)[14]
-            ],
-            [
-                "CREATE TABLE t(a INTEGER, b INTEGER); \
-                 INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); \
-                 SELECT a, b FROM t WHERE b > 10",
-                "SELECT abs(-5)",
-                "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(2), (1); \
-                 SELECT a FROM t ORDER BY 1",
-                "CREATE TABLE t(a INTEGER); CREATE TABLE u(b INTEGER); \
-                 INSERT INTO t VALUES(1), (2); INSERT INTO u VALUES(10), (20); \
-                 SELECT a, b FROM t CROSS JOIN u",
-                "CREATE TABLE t(a INTEGER, b INTEGER); \
-                 INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); \
-                 SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10"
-            ]
-        );
-        assert_eq!(
-            answer(examples(works)[14].as_bytes()),
-            r#"{"ok":true,"rows":[["2","1","5"],["1","2","30"]]}"#
-        );
-        assert_eq!(
-            answer(examples(works)[0].as_bytes()),
-            r#"{"ok":true,"rows":[["2","20"],["3","30"]]}"#
-        );
-        assert_eq!(
-            answer(examples(works)[11].as_bytes()),
-            r#"{"ok":true,"rows":[["5"]]}"#
-        );
-        assert_eq!(
-            answer(examples(works)[12].as_bytes()),
-            r#"{"ok":true,"rows":[["1"],["2"]]}"#
-        );
-        assert_eq!(
-            answer(examples(works)[13].as_bytes()),
-            r#"{"ok":true,"rows":[["1","10"],["1","20"],["2","10"],["2","20"]]}"#
+            works[0].1,
+            "CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); \
+             SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10"
         );
         // On load, the box holds the first example that works.
         assert_eq!(
             between(page, "autocomplete=\"off\">", "</textarea>"),
-            between(works, "<li><button type=\"button\">", "</button>")[..1]
+            [works[0].1.as_str()]
         );
         // SQLite 3.46.1 gives 4 for the first one, the row 2 for the second one, and no row
         // and no error for the third one.
+        let not_built: Vec<String> = examples(not_built)
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect();
         assert_eq!(
-            examples(not_built),
+            not_built,
             [
                 "SELECT 1 << 2",
                 "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
@@ -303,7 +315,7 @@ mod tests {
                 "SAVEPOINT s"
             ]
         );
-        for sql in examples(not_built) {
+        for sql in not_built {
             assert!(
                 answer(sql.as_bytes()).starts_with(r#"{"ok":false"#),
                 "{sql}"
@@ -317,13 +329,14 @@ mod tests {
     #[test]
     fn example_of_the_page_with_a_transaction() {
         let page = include_str!("../../index.html");
-        let (works, _) = page
-            .split_once("<h3>Examples that are not built yet</h3>")
-            .unwrap();
+        let (works, _) = lists(page);
         let sql = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); BEGIN; \
                    INSERT INTO t VALUES(2), (3); ROLLBACK; SELECT count(*) FROM t";
-        let examples = between(works, "<li><button type=\"button\">", "</button>");
-        assert_eq!(examples.last(), Some(&sql));
+        let examples = examples(works);
+        assert_eq!(
+            examples.last(),
+            Some(&("Undo with ROLLBACK".to_string(), sql.to_string()))
+        );
         assert_eq!(answer(sql.as_bytes()), r#"{"ok":true,"rows":[["1"]]}"#);
         assert_eq!(
             answer(b"SAVEPOINT s"),

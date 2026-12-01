@@ -818,8 +818,8 @@ The live page and the server run each request as one script on a new database: `
 The SQL of a request has 2,000 bytes at most.
 There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
 A transaction can cover statements of the script, and a transaction that is still open at the end of the request ends with its database.
-Each answer of `POST /query` of the server has the header `Server-Timing: engine;dur=<milliseconds with 3 decimals>`: the time of the engine from the start of the script to the end of its last statement, without the read of the request and the write of the answer. It is there for an answer that works and for one that is an error. With CORS on, `Access-Control-Expose-Headers: Server-Timing` lets the project page read it. The body does not change.
-Each page shows the time of the engine and the time of the whole request or run, in one form: "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms." In the browser, the time of the engine is the call of `run` of `lekha.wasm`, and the browser rounds the clock.
+Each answer of `POST /query` of the server has the header `Server-Timing: engine;dur=<milliseconds with 3 decimals>`: the time of the engine from the start of the script to the end of its last statement, without the new database, the read of the request and the write of the answer. After a panic it stops at the panic. It is there for an answer that works and for one that is an error. With CORS on, `Access-Control-Expose-Headers: Server-Timing` lets the project page read it. The body does not change.
+Each page shows the time of the engine and the time of the whole request or run, in one form: "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182.4 ms." In the browser, the time of the engine is the call of `run` of `lekha.wasm`, which runs only the statements, as on the Pi; the page warms a new instance of the module with one run that it does not time. A time of the browser has 1 decimal, the steps of its clock, and a time of the Pi has the 3 decimals of `Server-Timing`.
 
 ### The command line
 
@@ -1077,7 +1077,7 @@ The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersan
 The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.
 The result then says that the answer came from the Raspberry Pi, the time of the engine from the header `Server-Timing`, and how many milliseconds the whole request took. Without the header, it says only the time of the whole request.
 After "Run", the result has the time of the engine in the browser in the same form.
-The score line leads with SQLite's whole test suite, from `tests/slt/fullsuite.txt`, and then gives the test files of this repo. It calls them records, and says what a record is.
+The score line leads with SQLite's whole test suite, from `tests/slt/fullsuite.txt`, and then gives the test files of this repo. It calls them records, and says what a record is. The whole suite links to the history of `tests/slt/fullsuite.txt`, which the runner measured, and the test files of this repo link to the commit of the build of the page.
 When the Pi gives no answer in 5 seconds, a status that is not 200, or text that is not the JSON of `server/README.md`, the page says that the Pi did not answer.
 A link with `?q=<sql>` runs in the browser only.
 The address is the constant `PI_URL` in `site/site.js`.

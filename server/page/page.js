@@ -4,7 +4,7 @@
 const TIMEOUT_MS = 5000;
 // The limit of this server for the SQL, in bytes of UTF-8. It is MAX_BODY of server/src/lib.rs.
 const MAX_BODY = 2000;
-const TOO_LONG = `The SQL is longer than ${MAX_BODY.toLocaleString("en-US")} bytes`;
+const TOO_LONG = `The SQL is longer than ${MAX_BODY.toLocaleString("en-US")}\u00a0bytes`;
 const sql = document.getElementById("sql");
 const result = document.getElementById("result");
 let newest = 0; // The number of the newest run.
@@ -30,7 +30,7 @@ function engineTime(header) {
 
 // Sends the SQL to this server.
 // Returns { answer, ms, engine } with an answer of POST /query, the milliseconds of the whole
-// request and the time of the engine (null when the header is missing),
+// request as the browser measured them, and the time of the engine (null when the header is missing),
 // or { reason } when the server did not answer.
 async function ask(text) {
   // The server refuses a body that is too long from the headers and closes the connection.
@@ -55,7 +55,7 @@ async function ask(text) {
     if (response.status === 413) return { reason: `the status was 413. ${TOO_LONG}` };
     if (response.status !== 200) return { reason: `the status was ${response.status}` };
     const body = await response.text();
-    const ms = Math.round(performance.now() - start);
+    const ms = performance.now() - start;
     let answer;
     try {
       answer = JSON.parse(body);
@@ -66,7 +66,7 @@ async function ask(text) {
     return { answer, ms, engine: engineTime(response.headers.get("Server-Timing")) };
   } catch (error) {
     const reason = late
-      ? `no answer in ${TIMEOUT_MS / 1000} seconds`
+      ? `no answer in ${TIMEOUT_MS / 1000}\u00a0seconds`
       : `the request failed (${error.message})`;
     // No status came. When the SQL is too long, that is the likely cause, so say it.
     return { reason: tooLong ? `${reason}. ${TOO_LONG}` : reason };
@@ -89,11 +89,22 @@ function rowCount(n) {
   return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;
 }
 
+// The whole time of the request, in ms of the clock of the browser, with 1 decimal: that clock moves
+// in steps of 0.1 ms or more. `engine` is the time of the engine of the same answer as text, or null.
+// The whole time is never shown lower than it: the step of the clock can make a whole time measure short.
+// The same as site/site.js.
+function wholeTime(ms, engine) {
+  const tenths = engine === null ? 0 : Math.ceil(Math.round(Number(engine) * 1000) / 100);
+  return Math.max(ms, tenths / 10).toFixed(1);
+}
+
 // The line below an answer: who answered, the time of the engine, and the time of the whole
 // request. Without the header, only the time of the whole request.
+// The time of the engine is the text of the header, with its 3 decimals.
+// A space that does not break keeps each number on the line of its unit.
 function timeNote(engine, ms) {
-  const took = engine === null ? "" : ` The engine took ${engine} ms.`;
-  return `Answered by the Raspberry Pi.${took} The whole request took ${ms} ms.`;
+  const took = engine === null ? "" : ` The engine took ${engine}\u00a0ms.`;
+  return `Answered by the Raspberry Pi.${took} The whole request took ${wholeTime(ms, engine)}\u00a0ms.`;
 }
 
 // Shows the answer of the engine: a line with the row count and the rows as a table,

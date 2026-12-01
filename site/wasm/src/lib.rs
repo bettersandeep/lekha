@@ -6,10 +6,15 @@
 //!
 //! A panic of the engine is a trap on this target, and Rust code cannot catch it.
 //! `site.js` catches the trap and makes a new instance of the module.
+//!
+//! One run is three calls: `load`, `run` and `take_answer`. `run` runs only the statements, so
+//! the page times that call alone, as the server times the script (`query_timed`).
+
+use std::cell::RefCell;
 
 use lekha::{Database, Value};
 
-/// The longest SQL that `run` accepts, in bytes. `site.js` has the same limit.
+/// The longest SQL that `load` accepts, in bytes. `site.js` has the same limit.
 const MAX_SQL: usize = 2000;
 /// The row combinations that all `SELECT`s of one run read together, at most.
 /// `server/src/lib.rs` has the same limit, so the page and the server give the same answer.
@@ -24,47 +29,127 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
     Box::into_raw(vec![0u8; len].into_boxed_slice()).cast()
 }
 
-/// Frees memory that the page got from `alloc` or from `run`.
+/// Frees memory that the page got from `alloc` or from `take_answer`.
 ///
 /// # Safety
 ///
-/// `ptr` and `len` are those of one buffer from `alloc` or `run`, and the buffer is not freed yet.
+/// `ptr` and `len` are those of one buffer from `alloc` or `take_answer`, and the buffer is not
+/// freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }
 
-/// Runs the SQL in the `len` bytes at `ptr` and returns the answer as JSON.
-/// The return value is `ptr << 32 | len` of a new buffer, which the page frees with `dealloc`.
+type Rows = Vec<Vec<Value>>;
+
+/// A script with its new database, which has the two limits.
+struct Script {
+    database: Database,
+    sql: String,
+}
+
+/// The state of the module between the three calls of one run.
+enum Step {
+    /// No script, or its answer was taken.
+    Empty,
+    /// The script did not run: the text of the error.
+    Refused(String),
+    /// The script is ready to run.
+    Loaded(Script),
+    /// The script ran. It keeps its database, so `run` frees nothing: `take_answer` does.
+    Ran(Script, Result<Rows, lekha::Error>),
+}
+
+thread_local! {
+    static STEP: RefCell<Step> = const { RefCell::new(Step::Empty) };
+}
+
+/// Takes the SQL in the `len` bytes at `ptr`, and makes a new database for it.
+/// Returns 1 when the script is ready for `run`, and 0 when it cannot run: then
+/// `take_answer` gives the error.
 ///
 /// # Safety
 ///
 /// `ptr` points to `len` bytes that can be read.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn run(ptr: *const u8, len: usize) -> u64 {
+pub unsafe extern "C" fn load(ptr: *const u8, len: usize) -> u32 {
     let sql = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let json = answer(sql).into_bytes().into_boxed_slice();
+    let step = load_step(sql);
+    let ready = matches!(step, Step::Loaded(_));
+    STEP.set(step);
+    u32::from(ready)
+}
+
+/// Runs the statements of the script of `load`, from the first to the end of the last one.
+/// It builds no JSON and frees nothing, so the time of this call is the time of the script.
+#[unsafe(no_mangle)]
+pub extern "C" fn run() {
+    let step = STEP.replace(Step::Empty);
+    STEP.set(run_step(step));
+}
+
+/// Returns the answer of the last run as JSON, and frees its database.
+/// The return value is `ptr << 32 | len` of a new buffer, which the page frees with `dealloc`.
+#[unsafe(no_mangle)]
+pub extern "C" fn take_answer() -> u64 {
+    let json = answer_json(STEP.replace(Step::Empty))
+        .into_bytes()
+        .into_boxed_slice();
     let len = json.len() as u64;
     ((Box::into_raw(json).cast::<u8>() as u64) << 32) | len
+}
+
+/// The first call: the checks of the text, and a new database with the two limits.
+fn load_step(sql: &[u8]) -> Step {
+    if sql.len() > MAX_SQL {
+        return Step::Refused(format!("The SQL is longer than {MAX_SQL} bytes."));
+    }
+    let Ok(sql) = std::str::from_utf8(sql) else {
+        return Step::Refused("The SQL is not UTF-8.".to_string());
+    };
+    let mut database = Database::new();
+    database.set_row_combination_limit(MAX_COMBINATIONS);
+    database.set_result_row_limit(MAX_ROWS);
+    Step::Loaded(Script {
+        database,
+        sql: sql.to_string(),
+    })
+}
+
+/// The second call: the statements of the script. Each other step stays as it is.
+fn run_step(step: Step) -> Step {
+    match step {
+        Step::Loaded(mut script) => {
+            let result = script.database.execute_script(&script.sql);
+            Step::Ran(script, result)
+        }
+        other => other,
+    }
 }
 
 /// The answer to one SQL script: `{"ok":true,"rows":[[...]]}` or `{"ok":false,"error":"..."}`.
 /// The script runs on a new database, and the rows are those of its last statement.
 /// Nothing is kept after the run.
-/// A value is a JSON string, so a large integer keeps each digit, and NULL is `null`.
+/// The three steps of the page in one call, for the tests.
+#[cfg(test)]
 fn answer(sql: &[u8]) -> String {
-    if sql.len() > MAX_SQL {
-        return error(&format!("The SQL is longer than {MAX_SQL} bytes."));
-    }
-    let Ok(sql) = std::str::from_utf8(sql) else {
-        return error("The SQL is not UTF-8.");
-    };
-    let mut database = Database::new();
-    database.set_row_combination_limit(MAX_COMBINATIONS);
-    database.set_result_row_limit(MAX_ROWS);
-    let rows = match database.execute_script(sql) {
-        Ok(rows) => rows,
-        Err(e) => return error(&e.to_string()),
+    answer_json(run_step(load_step(sql)))
+}
+
+/// The third call: the JSON of the answer.
+/// A value is a JSON string, so a large integer keeps each digit, and NULL is `null`.
+fn answer_json(step: Step) -> String {
+    let rows = match step {
+        Step::Ran(script, result) => {
+            // The database of the script is freed here, after the time of `run`.
+            drop(script);
+            match result {
+                Ok(rows) => rows,
+                Err(e) => return error(&e.to_string()),
+            }
+        }
+        Step::Refused(message) => return error(&message),
+        Step::Empty | Step::Loaded(_) => return error("The engine has no answer: no script ran."),
     };
     let mut json = String::from("{\"ok\":true,\"rows\":[");
     for (i, row) in rows.iter().enumerate() {
@@ -387,6 +472,45 @@ mod tests {
         );
         let sql = format!("SELECT 1{}", " ".repeat(MAX_SQL - 8));
         assert_eq!(answer(sql.as_bytes()), r#"{"ok":true,"rows":[["1"]]}"#);
+    }
+
+    /// `run`, the call that the page times, runs the statements and builds no JSON: after it,
+    /// the module holds the rows, and only `take_answer` writes their JSON. A text that cannot
+    /// run does not run, and `load` says so.
+    #[test]
+    fn run_runs_the_script_and_builds_no_json() {
+        let sql = b"CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1), (2); SELECT a FROM t";
+        // The steps as the exports do them, without a raw pointer.
+        STEP.set(load_step(sql));
+        assert!(STEP.with_borrow(|step| matches!(step, Step::Loaded(_))));
+        run();
+        STEP.with_borrow(|step| match step {
+            Step::Ran(_, Ok(rows)) => {
+                assert_eq!(rows, &[vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+            }
+            _ => panic!("run did not leave the rows of the script"),
+        });
+        assert_eq!(
+            answer_json(STEP.replace(Step::Empty)),
+            r#"{"ok":true,"rows":[["1"],["2"]]}"#
+        );
+        // An error of the script is kept as the error of the engine. Its text is JSON work.
+        STEP.set(load_step(b"SELECT 1 FROM t"));
+        run();
+        assert!(STEP.with_borrow(|step| matches!(step, Step::Ran(_, Err(_)))));
+        assert_eq!(
+            answer_json(STEP.replace(Step::Empty)),
+            r#"{"ok":false,"error":"no such table: t"}"#
+        );
+        // A text that is not UTF-8 is refused at `load`, and `run` does not change that.
+        STEP.set(load_step(b"\xff"));
+        run();
+        assert!(STEP.with_borrow(|step| matches!(step, Step::Refused(_))));
+        // Without `load`, there is no answer, and the page gets an error and not a guess.
+        assert_eq!(
+            answer_json(Step::Empty),
+            r#"{"ok":false,"error":"The engine has no answer: no script ran."}"#
+        );
     }
 
     #[test]

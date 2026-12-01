@@ -68,13 +68,24 @@ impl Index {
         }
     }
 
-    /// Removes the keys of a unique index that an `INSERT` added: the undo of that `INSERT`.
-    pub(super) fn remove_entries(&mut self, entries: Vec<Vec<Key>>) {
-        if let Some(seen) = &mut self.unique {
-            for entry in &entries {
-                seen.remove(entry);
-            }
+    /// Removes the key of a row from a unique index: the undo of an `INSERT` removes the row.
+    /// The key comes from the row, as `add_row` makes it. An index that is not unique keeps
+    /// no key, so it reads no value of the row.
+    pub(super) fn remove_row(&mut self, row: &[Cell]) {
+        if self.unique.is_none() {
+            return;
         }
+        if let Some(entry) = self.entry(row)
+            && let Some(seen) = &mut self.unique
+        {
+            seen.remove(&entry);
+        }
+    }
+
+    /// True when each column of the index is a column of a table with `columns` columns:
+    /// the check of the undo log before a `ROLLBACK` puts the index back in a table.
+    pub(super) fn fits(&self, columns: usize) -> bool {
+        self.columns.iter().all(|column| *column < columns)
     }
 }
 
@@ -117,15 +128,6 @@ impl NewKeys {
             }
         }
         Ok(())
-    }
-
-    /// The keys of the new rows for each index of the table, for the undo log of an open
-    /// transaction. An index that is not unique has none.
-    pub(super) fn entries(&self) -> Vec<Vec<Vec<Key>>> {
-        self.0
-            .iter()
-            .map(|new| new.iter().cloned().collect())
-            .collect()
     }
 
     /// Adds the keys to the indexes of the table. The caller adds the rows.

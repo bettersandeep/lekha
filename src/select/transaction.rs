@@ -1,17 +1,17 @@
 //! `BEGIN`, `COMMIT`, `END` and `ROLLBACK`: transactions on the tables in memory.
 //!
 //! The syntax and the rules are from https://www.sqlite.org/lang_transaction.html.
-//! `BEGIN` starts an empty undo log, `COMMIT` drops it, and `ROLLBACK` applies it in reverse
-//! order: the rows, the tables and the indexes of the `BEGIN` come back. `Undo` has the rule
-//! for each code path that changes stored data. A statement that is an error changes nothing,
-//! inside a transaction too, and the transaction stays open. The two limits of the database
-//! are not in the log, so a `ROLLBACK` gives back no count.
+//! `BEGIN` starts an empty undo log, `COMMIT` drops it, and `ROLLBACK` checks it and applies it
+//! in reverse order: the tables of the `BEGIN` come back, or nothing changes. `Undo` has the
+//! rule for each code path that changes stored data. A statement that is an error changes
+//! nothing, inside a transaction too, and the transaction stays open. The two limits of the
+//! database are not in the log, so a `ROLLBACK` gives back no count.
 //! `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are errors here.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod transaction`.
 
 use super::Parser;
 use super::index::Index;
-use super::tables::{Key, Table};
+use super::tables::Table;
 use super::value::Cell;
 use crate::Error;
 use crate::lexer::Token;
@@ -33,20 +33,17 @@ pub struct Transaction {
 /// added. A future `UPDATE` (ticket #158) follows the same rule.
 ///
 /// `ROLLBACK` applies the entries in reverse order, so the tables before each entry are the
-/// tables just after its change: each place in a list is right at that time. The work of a
+/// tables just after its change: each place in a list is right at that time. Before it
+/// changes a table, `fits` checks each entry in that order. The work of a
 /// `ROLLBACK` follows the rows that changed since the `BEGIN`; the undo of a `DELETE` puts
 /// its rows back in place and moves each row after its first place one time, as the
 /// `DELETE` did. The work of `BEGIN` and `COMMIT` does not depend on the number of rows.
 pub(super) enum Undo {
     /// An `INSERT` that added rows at the end of the table at `table`: the number of rows
-    /// before it, the primary key values of its rows, and for each index of the table the
-    /// keys that it added. A table can only grow at its end, so the new rows are the last ones.
-    Insert {
-        table: usize,
-        rows: usize,
-        keys: Vec<i64>,
-        entries: Vec<Vec<Vec<Key>>>,
-    },
+    /// before it. A table can only grow at its end, so the new rows are the last ones. The
+    /// entry holds no key: the undo takes the primary key values and the keys of each unique
+    /// index from the rows that it removes.
+    Insert { table: usize, rows: usize },
     /// A `DELETE` on the table at `table`: each removed row with its place in the table of
     /// before the statement, in the order of the places.
     Delete {
@@ -122,85 +119,181 @@ pub(super) fn run(
         transaction.log = Some(Vec::new());
         return Ok(());
     }
-    let Some(log) = transaction.log.take() else {
+    let Some(log) = &transaction.log else {
         let what = if commit { "commit" } else { "rollback" };
         return Err(Error(format!("cannot {what} - no transaction is active")));
     };
+    // A log that does not fit is an error before any change: the tables and the log stay as
+    // they are, and the transaction stays open.
+    if !commit {
+        fits(tables, log)?;
+    }
+    let log = transaction.log.take().unwrap_or_default();
     if !commit {
         for undo in log.into_iter().rev() {
-            apply(tables, undo)?;
+            apply(tables, undo);
         }
     }
     Ok(())
 }
 
-/// The error for an entry of the log that does not fit the tables. The order of `run` makes
-/// each entry fit, so no statement gives it.
-fn misfit() -> Error {
-    Error("the undo log of the transaction does not fit the tables".to_string())
+/// What `apply` reads of one table: the number of its columns, of its rows and of its
+/// indexes.
+struct Shape {
+    columns: usize,
+    rows: usize,
+    indexes: usize,
 }
 
-/// Undoes one change. The tables are those just after the change.
-fn apply(tables: &mut Vec<Table>, undo: Undo) -> Result<(), Error> {
+impl Shape {
+    fn of(table: &Table) -> Shape {
+        Shape {
+            columns: table.columns.len(),
+            rows: table.rows.len(),
+            indexes: table.indexes.len(),
+        }
+    }
+}
+
+/// Checks each entry of the log against the tables, in the order in which `ROLLBACK` applies
+/// them: from the last entry to the first. It changes no table. It follows the shape of each
+/// table as the entries before would change it, so an entry is checked against the tables
+/// just before its undo. When each entry fits, `apply` reads no place that is not there.
+/// Otherwise the error names the first entry that does not fit, in that order.
+fn fits(tables: &[Table], log: &[Undo]) -> Result<(), Error> {
+    let mut shapes: Vec<Shape> = tables.iter().map(Shape::of).collect();
+    for (at, undo) in log.iter().enumerate().rev() {
+        if !fit(&mut shapes, undo) {
+            return Err(Error(format!(
+                "the undo log does not fit the tables at entry {} of {}: {}",
+                at + 1,
+                log.len(),
+                name(undo)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// True when the entry fits the shapes. Then the shapes become those after its undo.
+fn fit(shapes: &mut Vec<Shape>, undo: &Undo) -> bool {
     match undo {
-        Undo::Insert {
-            table,
-            rows,
-            keys,
-            entries,
-        } => {
-            let table = tables.get_mut(table).ok_or_else(misfit)?;
-            table.rows.truncate(rows);
-            for key in &keys {
-                table.keys.remove(key);
+        Undo::Insert { table, rows } => match shapes.get_mut(*table) {
+            Some(shape) if *rows <= shape.rows => {
+                shape.rows = *rows;
+                true
             }
-            for (index, entries) in table.indexes.iter_mut().zip(entries) {
-                index.remove_entries(entries);
+            _ => false,
+        },
+        Undo::Delete { table, removed } => {
+            let Some(shape) = shapes.get_mut(*table) else {
+                return false;
+            };
+            // The places go up, the last one is a place of the table after the undo, and each
+            // row has one cell for each column.
+            let total = shape.rows + removed.len();
+            let ascending = removed.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let inside = removed.last().is_none_or(|(at, _)| *at < total);
+            let wide = removed.iter().all(|(_, row)| row.len() == shape.columns);
+            shape.rows = total;
+            ascending && inside && wide
+        }
+        Undo::CreateTable => shapes.pop().is_some(),
+        Undo::DropTable { at, table } => {
+            if *at > shapes.len() {
+                return false;
             }
+            shapes.insert(*at, Shape::of(table));
+            true
+        }
+        Undo::CreateIndex { table } => match shapes.get_mut(*table) {
+            Some(shape) if shape.indexes > 0 => {
+                shape.indexes -= 1;
+                true
+            }
+            _ => false,
+        },
+        Undo::DropIndex { table, at, index } => match shapes.get_mut(*table) {
+            Some(shape) if *at <= shape.indexes && index.fits(shape.columns) => {
+                shape.indexes += 1;
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// The entry in words, for the error of `fits`.
+fn name(undo: &Undo) -> String {
+    match undo {
+        Undo::Insert { table, rows } => {
+            format!("the undo of an INSERT on the table at place {table}, back to {rows} rows")
         }
         Undo::Delete { table, removed } => {
-            let table = tables.get_mut(table).ok_or_else(misfit)?;
-            put_back(table, removed)?;
+            let rows = match removed.len() {
+                1 => "1 row".to_string(),
+                count => format!("{count} rows"),
+            };
+            format!("the undo of a DELETE of {rows} on the table at place {table}")
         }
-        Undo::CreateTable => {
-            tables.pop().ok_or_else(misfit)?;
-        }
+        Undo::CreateTable => "the undo of a CREATE TABLE".to_string(),
         Undo::DropTable { at, table } => {
-            if at > tables.len() {
-                return Err(misfit());
-            }
-            tables.insert(at, table);
+            format!("the undo of a DROP TABLE of {} at place {at}", table.name)
         }
         Undo::CreateIndex { table } => {
-            let table = tables.get_mut(table).ok_or_else(misfit)?;
-            table.indexes.pop().ok_or_else(misfit)?;
+            format!("the undo of a CREATE INDEX on the table at place {table}")
         }
-        Undo::DropIndex { table, at, index } => {
-            let table = tables.get_mut(table).ok_or_else(misfit)?;
-            if at > table.indexes.len() {
-                return Err(misfit());
-            }
-            table.indexes.insert(at, index);
-        }
+        Undo::DropIndex { table, at, index } => format!(
+            "the undo of a DROP INDEX of {} at place {at} of the table at place {table}",
+            index.name
+        ),
     }
-    Ok(())
+}
+
+/// Undoes one change. The tables are those just after the change. `fits` checked each place
+/// that it reads.
+fn apply(tables: &mut Vec<Table>, undo: Undo) {
+    match undo {
+        Undo::Insert { table, rows } => {
+            // Each row of the table has its own primary key value and its own key in each
+            // unique index, so the keys of the rows that go are the keys that the `INSERT`
+            // added.
+            let table = &mut tables[table];
+            for row in table.rows.drain(rows..) {
+                if let Some(column) = table.primary_key
+                    && let Some(Cell::Int(key)) = row.get(column)
+                {
+                    table.keys.remove(key);
+                }
+                for index in &mut table.indexes {
+                    index.remove_row(&row);
+                }
+            }
+        }
+        Undo::Delete { table, removed } => put_back(&mut tables[table], removed),
+        Undo::CreateTable => {
+            tables.pop();
+        }
+        Undo::DropTable { at, table } => tables.insert(at, table),
+        Undo::CreateIndex { table } => {
+            tables[table].indexes.pop();
+        }
+        Undo::DropIndex { table, at, index } => tables[table].indexes.insert(at, index),
+    }
 }
 
 /// Puts the rows of a `DELETE` back at their places, with their primary key values and the
 /// keys of each unique index. A `DELETE` makes the keys again from the rows that stay, and
 /// each key is the key of one row, so the keys of the rows that come back are the keys that
-/// it removed.
+/// it removed. `fits` checked that the places go up and that the last one is inside the
+/// table after the undo.
 ///
 /// The rows go back in place, from the end: the vector of the rows grows by the removed rows,
 /// in the room that the `DELETE` left, and only the rows after the first place move. The rows
 /// before it stay where they are, and no new vector is made.
-fn put_back(table: &mut Table, removed: Vec<(usize, Vec<Cell>)>) -> Result<(), Error> {
+fn put_back(table: &mut Table, removed: Vec<(usize, Vec<Cell>)>) {
     let stayed = table.rows.len();
     let total = stayed + removed.len();
-    let ascending = removed.windows(2).all(|pair| pair[0].0 < pair[1].0);
-    if !ascending || removed.last().is_some_and(|(at, _)| *at >= total) {
-        return Err(misfit());
-    }
     // An empty row allocates nothing. The empty rows are the room for the removed rows: they
     // are always the rows from `next` to `end`, one for each removed row not yet back.
     table.rows.resize_with(total, Vec::new);
@@ -226,7 +319,6 @@ fn put_back(table: &mut Table, removed: Vec<(usize, Vec<Cell>)>) -> Result<(), E
         }
         rows[at] = row;
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -149,7 +149,7 @@ fn other_column_definitions_are_errors() {
         "CREATE TABLE c(a INTEGER UNIQUE)",
         "CREATE TABLE c(a TEXT UNIQUE)",
         "CREATE TABLE c(a INTEGER NOT NULL)",
-        "CREATE TABLE c(a INTEGER DEFAULT 1)",
+        "CREATE TABLE c(a INTEGER DEFAULT TRUE)",
         "CREATE TABLE c(a INTEGER CHECK (a > 0))",
         "CREATE TABLE c(a TEXT PRIMARY KEY)",
         "CREATE TABLE c(a FLOAT PRIMARY KEY)",

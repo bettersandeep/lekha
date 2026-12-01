@@ -334,12 +334,15 @@ pub(super) enum Function {
     Max,
     Sum,
     Avg,
+    /// `changes()`: the module `changes`.
+    Changes,
 }
 
 impl Function {
     /// The function with this name. Function names are case-insensitive.
     pub(super) fn named(name: &str) -> Option<Function> {
         match name.to_ascii_uppercase().as_str() {
+            "CHANGES" => Some(Function::Changes),
             "COALESCE" => Some(Function::Coalesce),
             "NULLIF" => Some(Function::Nullif),
             "ABS" => Some(Function::Abs),
@@ -354,6 +357,9 @@ impl Function {
 
     /// True for the functions of https://www.sqlite.org/lang_aggfunc.html.
     pub(super) fn is_aggregate(self) -> bool {
-        !matches!(self, Function::Coalesce | Function::Nullif | Function::Abs)
+        !matches!(
+            self,
+            Function::Coalesce | Function::Nullif | Function::Abs | Function::Changes
+        )
     }
 }

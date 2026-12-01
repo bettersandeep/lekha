@@ -4,15 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Type SQL in your browser and get an answer, with no install. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses. This server runs the engine.">
-<title>lekha: run a SQL script on this server</title>
+<meta name="description" content="Type SQL and get an answer, with no install. A Raspberry Pi 5 with 8 GB in the project owner's home serves this page and runs each script. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.">
+<title>lekha: run a SQL script on a Raspberry Pi</title>
 <link rel="stylesheet" href="/page.css">
 </head>
 <body>
 <main>
 <header>
 <h1>lekha</h1>
-<p class="lead">Type SQL in your browser and get an answer, with no install. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>
+<p class="lead">Type SQL and get an answer, with no install. A Raspberry Pi 5 with 8 GB in the project owner's home serves this page and runs each script, and each answer shows how long the engine took. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>
 <p class="made">AI coding agents wrote the code, in a <a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> named yantra.</p>
 <p class="links"><a href="https://bettersandeep.github.io/lekha/">The project page: the score, its history and the engine in the browser</a> <a href="https://github.com/bettersandeep/lekha">Source on GitHub</a></p>
 </header>
@@ -41,7 +41,7 @@
 <h3>Not built yet: these give a clear error, never a guess</h3>
 <ul class="examples">
 <li><span class="name">The operator &lt;&lt;</span><button type="button">SELECT 1 &lt;&lt; 2</button></li>
-<li><span class="name">Change a row with UPDATE</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); UPDATE t SET a = 2; SELECT a FROM t</button></li>
+<li><span class="name">A join with ON</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); SELECT * FROM t JOIN t AS u ON t.a = u.a</button></li>
 <li><span class="name">A savepoint</span><button type="button">SAVEPOINT s</button></li>
 </ul>
 <h3>Without a browser</h3>

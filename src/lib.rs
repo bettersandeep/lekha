@@ -151,8 +151,9 @@ impl Database {
 
     /// Runs one SQL statement and returns its result rows. A `SELECT` gives rows, and each
     /// other statement gives an empty list. The supported statements are `CREATE TABLE`,
-    /// `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX`,
-    /// `SELECT`, `BEGIN`, `COMMIT`, `END` and `ROLLBACK`. Each other statement is an error.
+    /// `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`,
+    /// `DROP TABLE`, `DROP INDEX`, `SELECT`, `BEGIN`, `COMMIT`, `END` and `ROLLBACK`. Each
+    /// other statement is an error.
     /// A `;` outside a string literal is an error. `execute_script` runs more than one
     /// statement. `README.md` lists the supported forms, expressions and transaction rules.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, Error> {

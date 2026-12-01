@@ -41,7 +41,7 @@ The unit is not tested.
 | Name | Default | Meaning |
 | --- | --- | --- |
 | `LEKHA_ADDR` | `127.0.0.1:8080` | The IP address and the port to listen on. A host name is not accepted. |
-| `LEKHA_ALLOW_ORIGIN` | empty | When set, each response has `Access-Control-Allow-Origin` with this exact value. When empty, no response has a CORS header. |
+| `LEKHA_ALLOW_ORIGIN` | empty | When set, each response has `Access-Control-Allow-Origin` with this exact value, and each answer of `POST /query` also has `Access-Control-Expose-Headers: Server-Timing`. When empty, no response has a CORS header. |
 
 An address that does not parse stops the server with exit code 2.
 An address that the server cannot listen on stops it with exit code 1.
@@ -82,6 +82,14 @@ Each value is a JSON string or `null`.
 An integer is its decimal text, and a text value of a table is that text.
 When the engine returns an error, the status is still 200 and the body is `{"ok":false,"error":"..."}`.
 
+Each answer of the engine, one that works and one that is an error, has the header `Server-Timing: engine;dur=<milliseconds with 3 decimals>`, for example `Server-Timing: engine;dur=0.412`.
+It is the time of the engine from the start of the script to the end of its last statement.
+It does not count the read of the request, the JSON of the answer or the write of the answer.
+After a panic of the engine, it is the time to the panic.
+When `LEKHA_ALLOW_ORIGIN` is set, the answer also has `Access-Control-Expose-Headers: Server-Timing`, so a page of that origin can read the header.
+A request that the engine does not run, such as a body that is not UTF-8, has no such header.
+The body is the same with the header.
+
 ```
 curl --data-binary 'CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (2, 20), (3, 30); SELECT a, b FROM t WHERE b > 10' http://127.0.0.1:8080/query
 ```
@@ -121,14 +129,15 @@ The HTML has no inline script, no inline style and no `style` attribute.
 
 - A visitor types a SQL script in the box, which has room for 6 lines. The button "Run" sends it with `POST` to `/query` of the same server. Ctrl + Enter and Cmd + Enter in the box do the same, and a line below the button says so.
 - Each run is one request, so each run starts with a new database. The page says that each run starts with an empty database, so each example makes its own tables.
-- The header has the same lead as the project page, two sentences: a person can type SQL in the browser and get an answer with no install, and the engine gives the same answer as SQLite or says that it cannot answer, and never guesses. The line after it is the same too: AI coding agents wrote the code, with a link to the picture of the factory.
+- The lead of the header says that a person can type SQL and get an answer with no install, that a Raspberry Pi 5 with 8 GB in the project owner's home serves the page and runs each script, that each answer shows how long the engine took, and that the engine gives the same answer as SQLite or says that it cannot answer, and never guesses. The line after it is the same as on the project page: AI coding agents wrote the code, with a link to the picture of the factory.
 - On load, the box holds the first example that works, and the page runs it: `CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10`.
-- Rows show as a table. An error of the engine shows as text. The result says how many milliseconds the request took.
+- A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". Rows show as a table, and a result with no row has no table. An error is a box with a thick left border in the colour of an error, so it does not look like a result. This is the form of the project page.
+- Below the answer, one line has the time of the engine from the header `Server-Timing` and the time of the whole request: "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms." Without the header, the line has only the time of the whole request.
 - When the status is not 200, the body is not the JSON of `POST /query`, or no answer comes in 5 seconds, the page says that the server did not answer, with the status when there is one. For status 413 it also says that the SQL is longer than 2,000 bytes. The server refuses such a request from its headers and closes the connection, so the browser can see a failed request and no status. The page measures the SQL as UTF-8, and when it is longer than 2,000 bytes and no status came, it says so too. It still sends the request.
-- The page has the list "Examples that work" and the list "Not built yet: these give a clear error, never a guess", the same names and texts as `site/index.html`. A test compares the two pages. Each example is a short name and its SQL on a button. The 10 examples that work show a table with `GROUP BY`, `ORDER BY` and `LIMIT` (the first one), `WHERE`, `ORDER BY` with `LIMIT`, `CROSS JOIN`, a subquery with `IN`, `CASE`, division by zero, integer division, a comparison with NULL, and `ROLLBACK` (the last one, which gives the count 1). A test checks the rows of each one against the answer of SQLite. The three examples that are not built yet are `SELECT 1 << 2`, an `UPDATE` of a table and `SAVEPOINT s`. A click on an example puts it in the box and runs it.
+- The page has the list "Examples that work" and the list "Not built yet: these give a clear error, never a guess", the same names and texts as `site/index.html`. A test compares the two pages. Each example is a short name and its SQL on a button. The 10 examples that work show a table with `GROUP BY`, `ORDER BY` and `LIMIT` (the first one), `WHERE`, `ORDER BY` with `LIMIT`, `CROSS JOIN`, a subquery with `IN`, `CASE`, division by zero, integer division, a comparison with NULL, and `ROLLBACK` (the last one, which gives the count 1). A test checks the rows of each one against the answer of SQLite. The three examples that are not built yet are `SELECT 1 << 2`, a `JOIN` with `ON` and `SAVEPOINT s`. A click on an example puts it in the box and runs it.
 - The page shows the `curl` command for `POST /query` with its own host, from `location.origin`.
 - Text from the server goes into the page with `textContent`, never as HTML.
-- The look is the look of the live page. `page/page.css` is a copy of the rules of `site/site.css` that the page needs, and one new rule for the `curl` command. It does not have the newer rules of `site/site.css` for the name of an example, the line with the count of rows and the box of an error, so on this page the name of an example is plain text above its button, and an error is red text.
+- The look is the look of the live page. `page/page.css` is a copy of the rules of `site/site.css` that the page needs, with the line with the count of rows and the box of an error, and one new rule for the `curl` command. It does not have the rule of `site/site.css` for the name of an example, so on this page the name of an example is plain text above its button.
 
 The page has no icon. The policy has `default-src 'none'`, so the browser loads no image.
 

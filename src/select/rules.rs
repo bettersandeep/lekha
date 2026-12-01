@@ -351,6 +351,7 @@ impl Rules<'_, '_> {
 fn arguments(name: &str, function: Function, count: usize) -> Result<(), Error> {
     match (function, count) {
         (Function::Coalesce, 2..) | (Function::Nullif, 2) | (Function::Abs, 1) => Ok(()),
+        (Function::Changes, 0) => Ok(()),
         (Function::Count | Function::Min | Function::Max | Function::Sum | Function::Avg, 1) => {
             Ok(())
         }

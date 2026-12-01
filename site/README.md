@@ -4,10 +4,14 @@ The demo site of lekha.
 It has three parts: the playground page, the score map and the history of the score.
 That is their order in `index.html`, after the header: the section "Try it", the score map, and "How the score grew".
 The order in the file is the order for a screen reader and for the keyboard.
-The header has a lead of two sentences: a person can type SQL in the browser and get an answer with no install, and the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
+The lead of the header says that a person can type SQL and get an answer with no install, and names the two places where the engine runs: in the browser for "Run", and on a Raspberry Pi 5 with 8 GB in the project owner's home, which serves each "Ask the Pi".
+It says that each answer shows how long the engine took, and that the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
 A line after the lead says that AI coding agents wrote the code, and links to the picture of the factory named yantra.
-Then the score in plain words: how many SQL statements of SQLite's own tests in this repo give SQLite's answer, as a number and a percent, with the commit of the measurement in smaller text.
-The count has each record of the harness: a query, a statement that must succeed, and a statement that must give an error. So the line says "SQL statements", not "queries".
+Then the score line. It leads with SQLite's whole test suite: the records that pass, of all records, and the percent, in 618 of its 622 files, from `fullsuite.json`.
+Then the same numbers for the test files in this repo, from `score.json`, and after them, in smaller text, the commit of that run.
+The count has each record of the harness, so the line calls them records, and one sentence says what a record is: a query with its expected rows, or a statement that must work or must fail.
+The commit belongs to the score of the repo's test files only: the workflow runs them at that commit.
+The counts of the whole suite are the ones of the checked-in `tests/slt/fullsuite.txt`, with no commit of their measurement, so a last note in smaller text links to that file.
 
 - At a width of 1100 pixels or more, the page has two columns: "Try it" on the left, the score map and the history on the right.
 - Below 1100 pixels the page is one column in the order of the file.
@@ -24,6 +28,9 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
   Python 3, standard library only.
   It calls `git`.
 - `test_make_journey.py`: the test of `make_journey.py`.
+- `make_fullsuite.py`: writes `fullsuite.json`, the score on SQLite's whole suite, from `tests/slt/fullsuite.txt`.
+  Python 3, standard library only.
+- `test_make_fullsuite.py`: the test of `make_fullsuite.py`.
 - `test_build.py`: the test of `build.sh`.
   It uses no `git` program.
 - `test_site_text.py`: a test of texts in `site.js`, `index.html` and `site.css`.
@@ -37,7 +44,7 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
 - `build.sh`: builds the folder `dist/`, which is ready to publish.
 - `Dockerfile`: the image for the build of the site: Rust with the wasm target, `git` and `python3`.
 
-git ignores each output: `slt-map.tsv`, `score-map.svg`, `score.json`, `journey.json`, `dist/` and `wasm/target/`.
+git ignores each output: `slt-map.tsv`, `score-map.svg`, `score.json`, `journey.json`, `fullsuite.json`, `dist/` and `wasm/target/`.
 The outputs are not in the repo, because a copy in the repo would be wrong after the next change of the score.
 
 ## The score map
@@ -59,6 +66,26 @@ The first command writes `site/slt-map.tsv`.
 Each line is `<file>`, `<line>` and `P` or `F`, with a tab between them.
 The second command writes `site/score-map.svg` and `site/score.json`.
 The same input gives the same output, byte for byte.
+
+## The score on the whole suite
+
+`make_fullsuite.py` writes `site/fullsuite.json`.
+It takes no argument and uses no network and no `git`:
+
+```
+python3 site/make_fullsuite.py
+```
+
+It reads `tests/slt/fullsuite.txt`, one line `<file> <passed>` for each file of SQLite's whole suite that runs, and the runner checks each count on each ticket.
+
+```
+{"files": 618, "suite_files": 622, "passed": 5799855, "applicable": 5899831}
+```
+
+`passed` is the sum of the counts, and `files` is the number of lines.
+`fullsuite.txt` has no number of all records. `applicable` is the constant `APPLICABLE` of the script: the `<applicable>` of the line `slt total:` of the run of the whole suite, and the column "Of" of `docs/completeness.md`.
+It depends on the files and on the parser of the harness, not on the engine. A test compares it with `docs/completeness.md`.
+A line that is not `<file> <passed>`, an empty file, and a sum above `applicable` are errors: the script writes no file and ends with status 1, and the build stops.
 
 ## The history of the score
 
@@ -141,9 +168,10 @@ The title of a day is a link only when `post` starts with `https://github.com/qo
 
 ## The playground page
 
-The page runs a SQL script in the real engine, in the browser.
+The page runs a SQL script in the real engine, in the browser, with "Run".
 The engine is `lekha.wasm`.
-The page uses no server, no script of a different site, no font from the network and no tracking.
+"Ask the Pi" runs the same script on the server of `server/`, on a Raspberry Pi 5 with 8 GB in the project owner's home.
+The page uses no other server, no script of a different site, no font from the network and no tracking.
 
 A script is one statement, or more statements with a `;` between them. One `;` after the last statement is allowed.
 The box has room for 6 lines.
@@ -163,6 +191,13 @@ The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other 
 A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
 An error is a box with a thick left border in the colour of an error, so it does not look like a result.
 One line below the buttons says that "Ask the Pi" runs the script on a Raspberry Pi. It has 40 characters at most, so it fits one line at 390 pixels.
+"Ask the Pi" is next to "Run", with the same size and weight.
+
+Below each answer, one line says who answered, the time of the engine, and the time of the whole run or request, in one form for both:
+
+- After "Ask the Pi": "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms." The time of the engine is the header `Server-Timing: engine;dur=<ms>` of the Pi, which `server/README.md` describes. The server sends `Access-Control-Expose-Headers: Server-Timing`, so the page can read it. Without the header, the line has only the time of the whole request.
+- After "Run": "Answered by your browser. The engine took 0.051 ms. The whole run took 2 ms." The time of the engine is the call of `run` of `lekha.wasm`, which runs the script and writes the JSON of the answer. The whole run also counts the load of the engine on the first run.
+- The browser rounds `performance.now()`, for example to 0.1 ms or to 1 ms, so a short script in the browser can show `0.000 ms`. The Pi measures with the clock of the server.
 Ctrl or Cmd + Enter also runs. The button "Run" says so in its `title`, and in `aria-keyshortcuts` for a screen reader.
 
 Each example has a short name above its SQL. A click on the SQL puts it in the box and runs it.
@@ -180,7 +215,7 @@ The list "Examples that work" has 10 examples:
 - "Undo with ROLLBACK": two rows in a transaction, undone, and the count 1.
 
 On load, the box holds the first example, and the page runs it, so the first screen shows a result.
-The list "Not built yet: these give a clear error, never a guess" has `SELECT 1 << 2`, an `UPDATE` of a table and `SAVEPOINT s`.
+The list "Not built yet: these give a clear error, never a guess" has `SELECT 1 << 2`, a `JOIN` with `ON` and `SAVEPOINT s`.
 A test of `wasm/` runs each example of the two lists, and checks the rows of each example that works against the answer of SQLite.
 The examples that left the page when the list became 10 keep a test in `server/src/lib.rs`: `examples_that_left_the_page_keep_their_answers`.
 
@@ -212,6 +247,7 @@ Make the score map first.
 `build.sh` runs `make_journey.py`, so the build needs `python3`, `git` and the `.git` folder of the checkout.
 The image has the two programs, and the command below copies the `.git` folder with the checkout.
 It copies `journey.json` and `challenges.json` to `dist/`.
+It runs `make_fullsuite.py` and copies `fullsuite.json` to `dist/`. Each error of `make_fullsuite.py` stops the build.
 When the history has no merge of a pull request (status 3), the build goes on with no `journey.json`.
 A shallow clone of a commit that is not such a merge is that case.
 Then the section of the page says "The history did not load.", and the rest of the page works.

@@ -95,7 +95,7 @@ fn other_forms_of_drop_and_update_are_errors() {
         "DROP TABLE main.t",
         "DROP INDEX main.ut",
         "DROP VIEW IF EXISTS v",
-        "UPDATE t SET a = 1",
+        "UPDATE main.t SET a = a",
         // SQLite gives an error for the rest.
         "DROP VIEW v",
         "DROP TRIGGER g",
@@ -224,11 +224,11 @@ fn other_forms_of_delete_are_errors() {
     let mut tables = check(&T);
     for sql in [
         // SQLite gives no error for each one up to `RETURNING`.
-        "DELETE FROM t AS x WHERE x.a = 1",
+        "DELETE FROM main.t AS x WHERE x.a = 1",
         "DELETE FROM main.t WHERE 0",
         "DELETE FROM t INDEXED BY ut WHERE a = 1",
         "DELETE FROM t NOT INDEXED WHERE a = 1",
-        "DELETE FROM t WHERE a = 1 LIMIT 1",
+        "DELETE FROM t LIMIT 1",
         "DELETE FROM t WHERE a = 1 RETURNING a",
         // SQLite gives an error for the rest.
         "DELETE FROM t x",

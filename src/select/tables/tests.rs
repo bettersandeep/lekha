@@ -377,13 +377,11 @@ fn column_names_follow_sqlite() {
         ("SELECT x.a FROM t", "error: no such column: x.a"),
         ("SELECT c FROM t", "error: no such column: c"),
         ("SELECT 1 + nosuch FROM t", "error: no such column: nosuch"),
-        // SQLite gives a value for the next three: `1 | 2`, `1 | 1` and `0 | 0`.
+        // SQLite gives a value for the next two: `1 | 2` and `1 | 1`.
         ("SELECT rowid FROM t", "error: no such column: rowid"),
         ("SELECT true FROM t", "error: no such column: true"),
-        (
-            "SELECT nosuch AND 0 FROM t",
-            "error: no such column: nosuch",
-        ),
+        // Since ticket #219 the value of SQLite: its parser drops the operands of the `AND`.
+        ("SELECT nosuch AND 0 FROM t", "0 | 0"),
     ]);
     // SQLite gives the rows 1 and 3.
     errors(&["SELECT main.t.a FROM t"]);

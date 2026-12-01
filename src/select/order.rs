@@ -10,8 +10,9 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use super::aggregate::find;
+use super::compute::zero;
 use super::tables::{Output, Slot};
-use super::tree::{Expr, Id, Start, Tree};
+use super::tree::{After, Expr, Id, Start, Tree};
 use super::value::{Cell, Num, order};
 use super::{Error, Parser};
 use crate::lexer::Token;
@@ -64,8 +65,9 @@ impl Order {
 }
 
 /// The integer of an expression that SQLite reads as the number of a result column: an
-/// integer literal of 32 bits, also in parentheses and with `+` or `-` in front.
-/// Measurements: `docs/sqlite-measurements.md`, section `terms`.
+/// integer literal of 32 bits, also in parentheses and with `+` or `-` in front. An `AND`
+/// with the literal 0 is the literal 0 for SQLite's parser (`zero`), and `IN ()` is not.
+/// Measurements: `docs/sqlite-measurements.md`, sections `terms` and `Parser::and`.
 pub(super) fn integer(tree: &Tree<'_>, mut id: Id) -> Option<i64> {
     let mut negative = false;
     loop {
@@ -78,6 +80,10 @@ pub(super) fn integer(tree: &Tree<'_>, mut id: Id) -> Option<i64> {
             Expr::Start(Start::Integer(integer)) if i32::try_from(*integer).is_ok() => {
                 return Some(if negative { -*integer } else { *integer });
             }
+            Expr::After {
+                rest: After::And(_),
+                ..
+            } if zero(tree, id) => return Some(0),
             _ => return None,
         }
     }

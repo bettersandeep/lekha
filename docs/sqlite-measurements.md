@@ -26,8 +26,9 @@ SQLite 3.46.1 does not compute the parts of a `CASE` after the first match:
 `SELECT CASE WHEN 1 THEN 2 ELSE abs(-9223372036854775807 - 1) END` gives 2 there.
 Since ticket #199 the engine gives the same two values. A `CASE`, `COALESCE`, a list of `IN`
 and an `AND` or `OR` in a condition of a `CASE` compute their parts up to the one that decides.
-The sections `Parser::case`, `Parser::call`, `Parser::expr`, `Parser::in_list` and
-`Compute::holds` have the measurements.
+Since ticket #219 so does the `WHERE` of one table that SQLite reads with no index.
+The sections `Parser::case`, `Parser::call`, `Parser::expr`, `Parser::in_list`,
+`Compute::holds` and `where_terms` have the measurements.
 
 ## MAX_DEPTH
 
@@ -130,18 +131,22 @@ condition is a `WHEN` of a `CASE` without a base, a `WHERE` and a `HAVING`:
 - `SELECT a FROM t GROUP BY a HAVING a <> 1 AND abs(-9223372036854775807 - (a = 1))` gives `2`.
 The section `Parser::case` has the rule of a condition of a `CASE`, and the engine follows it.
 
-A `WHERE` does not follow it here. SQLite's planner picks the order of the terms of a `WHERE`,
-so the order of the tokens does not tell which term SQLite computes first:
+Before ticket #219 a `WHERE` did not follow it here. SQLite's planner picks the order of the
+terms of a `WHERE`, so the order of the tokens does not tell which term SQLite computes first:
 - A term with no column is computed one time before the rows: `SELECT a FROM t WHERE a = 5 AND
   E`, `SELECT a FROM t WHERE a = 5 AND E > 0` and `SELECT a FROM e WHERE E` (a table `e` with no
   row) give "integer overflow".
 - A term with a subquery that names the outer query comes after the other terms:
   `SELECT a FROM t WHERE (SELECT abs(-9223372036854775807 - (t.b = 10))) AND a <> 1` gives `2`.
 - `SELECT a FROM t WHERE a = 1 OR a = 2 OR abs(-9223372036854775807 - (b = 30))` gives "integer
-  overflow".
-So the engine computes both operands of `AND` and `OR` in a `WHERE` and in a `HAVING`: it gives
-"integer overflow" for `SELECT a FROM t WHERE a <> 1 AND R`, where SQLite gives `2`. An error and
-never a value that SQLite does not give.
+  overflow". The row `(NULL, 30)` needs the third operand there, so this one follows the order
+  of the tokens too.
+So the engine computed both operands of `AND` and `OR` in a `WHERE` and in a `HAVING`, and it
+gave "integer overflow" for `SELECT a FROM t WHERE a <> 1 AND R`, where SQLite gives `2`.
+Since ticket #219 a `WHERE` on one table that SQLite reads with no index follows the order of
+SQLite: the section `where_terms` has the rules and the measurements. Each other `WHERE` and
+each `HAVING` computes both operands as before: an error and never a value that SQLite does not
+give.
 
 ## Parser::and
 
@@ -170,8 +175,49 @@ Measured on SQLite 3.46.1 for ticket #199, with `E` as `abs(-9223372036854775807
   gives no row.
 The function `zero` in `src/select/compute.rs` is the rule of such an `AND`, and `Compute::value`
 computes no operand of it: the statements of the first and third points give the values of
-SQLite here. The parser reads the names, and `rules` checks each part, before a value is
-computed, so the second point is an error here: "no such column: nosuch" for the table `t`.
+SQLite here. Before ticket #219 the parser read the names, and `rules` checked each part, before
+a value was computed, so the second point was an error here: "no such column: nosuch" for the
+table `t`.
+
+A name that is no column, ticket #219. Measured on SQLite 3.46.1 with `yt sqlite`, with the
+table `t` of the section `Parser::expr`, a table `e(a INTEGER, b INTEGER)` with no row, and `E`:
+- With no `FROM`: `SELECT 0 AND nosuch`, `SELECT nosuch AND 0`, `SELECT 0 AND nosuch.x`,
+  `SELECT 0 AND t.a`, `SELECT 0 AND (1 AND nosuch)`, `SELECT nosuch AND (1 AND 0)`,
+  `SELECT 0 AND nosuch AND nosuch2`, `SELECT 0 AND (nosuch + abs(1, 2))` and
+  `SELECT 0 AND nosuch(1)` give 0, and `SELECT (0 AND nosuch) + 1` gives 1.
+- The left operand of `IN ()` is dropped too: `SELECT nosuch IN ()` and `SELECT nosuch NOT IN ()`
+  give `0` and `1`, and `SELECT a, nosuch IN () FROM t` gives 0 for each row.
+- `SELECT 1 AND nosuch`, `SELECT 1 OR nosuch`, `SELECT 1 IN (1, nosuch)`,
+  `SELECT 1 BETWEEN 2 AND nosuch` and `SELECT 0 AND nosuch, nosuch` give "no such column:
+  nosuch": SQLite drops no other operand before it reads the names.
+- `SELECT 0 AND (` and `SELECT 0 AND nosuch +` give "incomplete input".
+- With `FROM`: `SELECT a, 0 AND nosuch FROM t`, `SELECT a, nosuch AND 0 FROM t`,
+  `SELECT a, 0 AND t.nosuch FROM t` and `SELECT a, 0 AND x.a FROM t` give 0 for each row,
+  `SELECT a FROM t WHERE 0 AND nosuch`, `SELECT a FROM t WHERE nosuch AND 0` and
+  `SELECT 0 AND nosuch FROM e` give no row, `SELECT a FROM t WHERE a = 1 OR (0 AND nosuch)`
+  gives `1`, `SELECT COUNT(*) FROM t WHERE 0 AND nosuch` gives 0, and
+  `SELECT a FROM t GROUP BY a HAVING 0 AND nosuch` gives no row.
+- `SELECT a FROM t WHERE a = 1 OR nosuch`, `SELECT a FROM t WHERE a <> 1 AND nosuch` and
+  `SELECT a, 1 AND nosuch FROM t` give "no such column: nosuch".
+- In each other place of an expression: `SELECT CASE WHEN 0 AND nosuch THEN 1 ELSE 2 END` gives 2,
+  `SELECT COALESCE(NULL, 0 AND nosuch)` gives 0, `SELECT 1 IN (1, 0 AND nosuch)` gives 1,
+  `SELECT (SELECT 0 AND nosuch)` gives 0, `SELECT a, (SELECT 0 AND nosuch FROM e) FROM t` gives
+  NULL for each row, and `SELECT a FROM t LIMIT 0 AND nosuch` and `SELECT 1 LIMIT 0 AND nosuch`
+  give no row. `SELECT a FROM t LIMIT 1 OFFSET 0 AND nosuch` gives `1`.
+- `DELETE FROM t WHERE 0 AND nosuch` and `DELETE FROM t WHERE a = 9 AND (0 AND nosuch)` remove
+  no row, and `INSERT INTO e VALUES (0 AND nosuch, 1)` adds the row `(0, 1)`.
+- In an `ORDER BY` and a `GROUP BY` such an `AND` is the number 0: the section `terms`.
+- `SELECT 0 AND COUNT(*) FROM t`, `SELECT nosuch IN () AND COUNT(*) FROM t` and
+  `SELECT 0 AND SUM(nosuch) FROM t` give 0 for each of the three rows: a dropped aggregate
+  function makes no aggregate query.
+Since ticket #219 the parser reads on after a name that is no column (`Parser::no_column`), and
+`rules` gives its error only outside the operands of such an `AND` and of `IN ()`.
+`aggregate::find` looks into no such operand. Before ticket #219 `SELECT 0 AND COUNT(*) FROM t`
+gave one row here. The engine gives the value of SQLite for each statement above, but
+`SELECT 0 AND (nosuch + abs(1, 2))` and `SELECT 0 AND nosuch(1)`. They are errors here: only a
+name is no error in a dropped operand, and the other errors of the rules stay. With no `FROM`,
+the error for a name here is the one of a token that the grammar does not permit, as before:
+"unsupported syntax at Word("nosuch")".
 
 ## Parser::equality
 
@@ -257,6 +303,32 @@ A `BETWEEN` in `y` is a recursion of the parser that does not go through `unary`
 it counts for `MAX_DEPTH` here.
 The three operands are computed in each case. SQLite 3.46.1 does that too:
 `SELECT 1 BETWEEN 2 AND abs(-9223372036854775807 - 1)` gives "integer overflow".
+
+Ticket #219, measured on SQLite 3.46.1 with `yt sqlite`, with `E` and the table `t` and `R` of
+the section `Parser::expr`. Outside a condition each operand is computed, and a comparison
+that is 0 decides with each value of the other bound:
+- `SELECT 3 BETWEEN abs(-9223372036854775807 - 1) AND 2`, `SELECT a, a BETWEEN 2 AND R FROM t`
+  and `SELECT a, a BETWEEN R AND 0 FROM t` give "integer overflow".
+- `SELECT 1 BETWEEN 2 AND 9223372036854775807 + 1`, `SELECT 3 BETWEEN 9223372036854775807 + 1
+  AND 2`, `SELECT 1 BETWEEN 2 AND (-9223372036854775807 - 1) / -1`,
+  `SELECT 1 BETWEEN (-9223372036854775807 - 1) / -1 AND 0`,
+  `SELECT 1 BETWEEN 2 AND 9223372036854775807 * 2` and `SELECT 1 BETWEEN 2 AND 1 / 0` give 0, and
+  `SELECT 1 NOT BETWEEN 2 AND 9223372036854775807 + 1` and `SELECT 3 NOT BETWEEN
+  9223372036854775807 + 1 AND 2` give 1. The overflow is a real number there.
+- `SELECT a, a BETWEEN 5 AND 9223372036854775807 + b FROM t WHERE a IS NOT NULL` and
+  `SELECT a, a BETWEEN 9223372036854775807 + b AND 0 FROM t WHERE a IS NOT NULL` give `(1, 0)`
+  and `(2, 0)`, and the first with `NOT BETWEEN` gives `(1, 1)` and `(2, 1)`.
+- `SELECT 1 BETWEEN 0 AND 9223372036854775807 + 1` gives 1,
+  `SELECT 1 BETWEEN 9223372036854775807 + 1 AND 2`,
+  `SELECT 9223372036854775807 + 1 BETWEEN 2 AND 3` and `SELECT 1 AND 9223372036854775807 + 1
+  BETWEEN 2 AND 3` give 0, and `SELECT NULL BETWEEN 2 AND 9223372036854775807 + 1` and
+  `SELECT 1 BETWEEN NULL AND 9223372036854775807 + 1` give NULL.
+`Compute::between_value` in `src/select/compute.rs` follows this: when one comparison is 0 and
+has no error, the errors of the other bound that `Deferred::forget` removes are removed, as
+for an operand of `AND`. The engine gives the value of SQLite for the statements of the first
+three points. The statements of the last point are "integer overflow" here: the result needs
+the real number, or `x` has the error. `Compute::between` has the rule in a condition: the
+sections `Parser::case` and `where_terms`.
 
 ## Parser::in_list
 
@@ -763,10 +835,227 @@ with the row 1 two times, and a table `v(a)` with the row 1:
 This engine does not know which `IN` SQLite reads with an index. So each `IN` with a column on
 its left and a list, with only `AND` and `OR` above it in a `WHERE` or a `HAVING`, computes each
 element here. That gives the results of SQLite with the index, and an error where SQLite reads
-no index and gives rows: `SELECT a FROM w WHERE a IN (1, E)` with no index,
-`SELECT v FROM p WHERE v IN (5, E)` and `SELECT a FROM t WHERE a IN (1, R)` are "integer
-overflow" here. `AND` and `OR` compute both operands in a `WHERE` and a `HAVING` here: the
-section `Parser::expr` says why.
+no index and gives rows: `SELECT v FROM p WHERE v IN (5, E)` is "integer overflow" here.
+Before ticket #219 so were `SELECT a FROM w WHERE a IN (1, E)` with no index and
+`SELECT a FROM t WHERE a IN (1, R)`. `AND` and `OR` compute both operands in a `WHERE` and a
+`HAVING` here: the section `Parser::expr` says why.
+
+Since ticket #219 a `WHERE` on one table with no index and no `INTEGER PRIMARY KEY` does not
+go through `Compute::holds`: SQLite reads no index there, and `Compute::keeps` follows its order
+(the section `where_terms`). So an `IN` there stops at the first equal element, as in each
+other place. Measured on SQLite 3.46.1 with `yt sqlite`, with a table `w(a INTEGER)` with the row
+1 two times and no index: `SELECT a FROM w WHERE a IN (1, E)` gives `1, 1`, and so does the
+engine.
+
+## where_terms
+
+In `src/select/compute.rs`. Ticket #219. The terms of a `WHERE` in the order in which SQLite
+computes them, for `Plan::run` in `src/select/tables.rs` and `kept` in `src/select/remove.rs`.
+`Compute::keeps`, `Compute::before_rows`, `Compute::decide` and `Compute::after_error` compute
+them, and `no_index` in `src/select/tables.rs` says when.
+
+Measured on SQLite 3.46.1 with `yt sqlite`, with `E`, the table `t` and `R` of the section
+`Parser::expr`, and a table `e(a INTEGER, b INTEGER)` with no row. Each table has no index.
+
+The terms are the operands of the `AND`s at the top of the `WHERE`. A term with a column is
+computed for each row in the order of the tokens, and the first term that is false or NULL
+stops the `WHERE`:
+- `SELECT a FROM t WHERE a <> 1 AND R` gives `2`, and `SELECT a FROM t WHERE R AND a <> 1` gives
+  "integer overflow".
+- `SELECT a FROM t WHERE a <> 1 AND a <> 2 AND R` gives no row, and
+  `SELECT a FROM t WHERE a IS NOT NULL AND a <> 1 AND R` and
+  `SELECT a FROM t WHERE NOT (a = 1) AND R` give `2`.
+- On a table `t` with the rows `(2, 10)`, `(1, 20)` and `(3, 30)`:
+  `SELECT a FROM t WHERE (a > 1 AND 1 = 1) AND abs(-9223372036854775807 - (b = 20))` and
+  `SELECT a FROM t WHERE a > 1 AND (1 = 1 AND abs(-9223372036854775807 - (b = 20)))` give `2, 3`,
+  `SELECT a FROM t WHERE abs(-9223372036854775807 - (b = 20)) AND 1 = 0`,
+  `SELECT a FROM t WHERE 0 AND E` and `SELECT a FROM t WHERE a IN () AND E` give no row, and
+  `SELECT a, b FROM t WHERE a <> 2 AND R GROUP BY a` gives `(1, 20)` and `(3, 30)`.
+Each term is a condition, as a `WHEN` of a `CASE` (the section `Parser::case`): `AND`, `OR` and
+`BETWEEN` compute their right part only when the decision depends on it, and an `IN` stops at the
+first equal element:
+- `SELECT a FROM t WHERE a = 1 OR R` gives the three rows, and
+  `SELECT a FROM t WHERE R OR a = 1` gives "integer overflow".
+- `SELECT a FROM t WHERE a <> 1 AND (R OR a = 5)`, `SELECT a FROM t WHERE (a <> 1 AND R) OR
+  a = 7` and `SELECT a FROM t WHERE a = 7 OR (a <> 1 AND R)` give `2`, and
+  `SELECT a FROM t WHERE NOT (a = 1 OR R)` gives no row.
+- `SELECT a FROM t WHERE a BETWEEN 2 AND R` gives `2`, `SELECT a FROM t WHERE a NOT BETWEEN 2
+  AND R` gives `1`, `SELECT a FROM t WHERE b BETWEEN 15 AND R` gives `2, NULL`, and
+  `SELECT a FROM t WHERE a BETWEEN R AND 0` gives "integer overflow".
+- `SELECT a FROM t WHERE a IN (1, R)` gives `1`, `SELECT a FROM t WHERE a NOT IN (1, R)` gives
+  `2`, `SELECT a FROM t WHERE a <> 1 AND a IN (2, R)` gives `2`, `SELECT a FROM t WHERE a IN
+  (1, 2, R)` gives `1, 2`, and `SELECT a FROM t WHERE a IN (R, 1)` gives "integer overflow".
+- A constant list of three or more computes each element (the section `Parser::in_list`):
+  `SELECT a FROM t WHERE a IN (1, 2, E)` gives "integer overflow", and so does
+  `SELECT a FROM t WHERE a IN (1, E)`, where the row 2 needs `E`.
+A term with no column is computed one time before the rows, also for a table with no row, and
+in the order of the tokens before each other term:
+- `SELECT a FROM t WHERE a = 5 AND E`, `SELECT COUNT(*) FROM t WHERE a = 5 AND E`,
+  `SELECT a FROM e WHERE E` and `SELECT a FROM e WHERE a = 5 AND E` give "integer overflow".
+- `SELECT a FROM t WHERE R AND 1 = 2`, `SELECT a FROM t WHERE R AND 1 - 1`,
+  `SELECT a FROM t WHERE R AND NULL` and `SELECT a FROM e WHERE 1 = 2 AND E` give no row, and
+  `SELECT a FROM t WHERE 1 AND a <> 1 AND R` gives `2`.
+- `SELECT a FROM t WHERE 1 OR E` gives the three rows, and
+  `SELECT a FROM t WHERE a = 1 OR E` gives "integer overflow": that term has a column.
+- An `AND` with the literal 0 is the literal 0 (the section `Parser::and`), and so is `IN ()`:
+  the queries with `0 AND E` and `a IN () AND E` on the table with the row `(2, 10)` above.
+A constant part of a term with a column is computed with that term, not before the rows:
+`SELECT a FROM t WHERE a = 5 AND b = E`, `... AND b + E > 0`, `... AND (b = 1 OR E)`,
+`... AND b BETWEEN 1 AND E`, `... AND b IN (1, E)`, `... AND b IN (1, 2, E)`,
+`... AND CASE WHEN b > 0 THEN 1 ELSE E END`, `... AND COALESCE(b, E)` and `... AND b = - E` give
+no row. `SELECT a FROM t WHERE a = 5 AND 1 IN (1, 2, E)` gives "integer overflow": that term has
+no column.
+An overflow is a real number in SQLite, so a term with it has a value there:
+- `SELECT a FROM t WHERE 9223372036854775807 + b > 0 AND a = 5`,
+  `SELECT a FROM t WHERE a = 5 AND 9223372036854775807 + b > 0`,
+  `SELECT a FROM t WHERE a BETWEEN 9223372036854775807 + b AND 0` and
+  `SELECT a FROM t WHERE a = 1 AND 9223372036854775807 + 1 < 0` give no row.
+- `SELECT a FROM t WHERE a <> 1 AND 9223372036854775807 + 1 > 0`,
+  `SELECT a FROM t WHERE a BETWEEN 2 AND 9223372036854775807 + b` and
+  `SELECT a FROM t WHERE 9223372036854775807 + b < 0 OR a = 2` give `2`, and
+  `SELECT a FROM t WHERE a = 5 OR 9223372036854775807 + b > 0` gives the three rows.
+- `SELECT a FROM t WHERE 9223372036854775807 + 1 < 0 AND R` gives no row, and
+  `SELECT a FROM t WHERE 9223372036854775807 + 1 > 0 AND R` gives "integer overflow".
+The rest of the statement does not change the order: `SELECT COUNT(*) FROM t WHERE a <> 1 AND
+R` gives 1, and `SELECT a FROM t WHERE a <> 1 AND R` with `ORDER BY b`, with `LIMIT 5`, with
+`DISTINCT` and with the alias `x` of `t` gives `2`. A `GROUP BY` is above, on the table with the
+row `(2, 10)`. In a
+subquery: `SELECT a, (SELECT COUNT(*) FROM t AS y WHERE y.a <> 1 AND abs(-9223372036854775807 -
+(y.b = 10))) FROM t` gives 1 for each row.
+A `DELETE` follows the same order: `DELETE FROM t WHERE a <> 1 AND R AND a = 9` removes no row,
+and `DELETE FROM t WHERE R AND a = 9`, `DELETE FROM e WHERE E` and `DELETE FROM t WHERE a = 9 AND
+E` give "integer overflow".
+
+`SELECT` puts a constant in place of a column. For a term `column = constant` at the top,
+SQLite puts the constant in place of that column in the other terms, and a term with no column
+left is computed before the rows:
+- `SELECT a FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))`, the same with the terms
+  the other way round, with `7 = a`, with `a == 7`, with `a = 3 + 4`, and with `a > 6` in place
+  of `a = 7` in the `abs`, give "integer overflow", and so do the same on a table with no column
+  types and `SELECT a FROM t WHERE a = NULL AND abs(-9223372036854775807 - (a IS NULL))`.
+- `SELECT a FROM t WHERE a = 1 AND R AND b = 10` and `SELECT a FROM t WHERE a <> 1 AND R AND
+  a = 9` give "integer overflow", and `SELECT a FROM t WHERE a > 1 AND a = 2 AND R` gives `2`.
+- `SELECT a FROM t WHERE a = 7 AND b + abs(-9223372036854775807 - (a = 7)) > 0`,
+  `SELECT a FROM t WHERE (a = 7 OR b = 1) AND abs(-9223372036854775807 - (a = 7))` and
+  `SELECT a FROM t WHERE a = 7 AND R` give no row.
+- `SELECT (SELECT COUNT(*) FROM t AS y WHERE y.a = 7 AND abs(-9223372036854775807 - (y.a =
+  7)))` gives "integer overflow".
+- A `DELETE` does not: `DELETE FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))` and
+  the same with the terms the other way round remove no row.
+
+Where SQLite reads an index, or more than one table, or a subquery, the planner picks another
+order: the sections `Compute::holds` and `Parser::expr`. Measured with a table `s(c INTEGER)`
+with the row 1: `SELECT t.a FROM t, s WHERE t.a <> 1 AND R`, `SELECT t.a FROM s, t WHERE t.a <>
+1 AND R`, `SELECT a FROM t WHERE a <> 1 AND R AND (SELECT 1)` and `SELECT a FROM t WHERE a <> 1
+AND R AND EXISTS (SELECT 1)` give `2`, `SELECT a FROM t WHERE (SELECT 0) AND R` gives no row,
+and `SELECT a FROM t GROUP BY a HAVING a <> 1 AND abs(-9223372036854775807 - (a = 1))` gives `2`
+and `... HAVING a = 1 OR abs(-9223372036854775807 - (a = 1))` gives `1, 2`.
+
+The engine follows these rules for a `WHERE` on one table with no index and no `INTEGER PRIMARY
+KEY`, and with no subquery and no column of the query around it. `where_terms` gives the terms
+with no column first, `Compute::before_rows` computes them one time before the rows, and
+`Compute::keeps` computes the other ones for each row. A term with an error that
+`Deferred::forget` removes (a real number in SQLite) does not stop them, and a later term that
+is false decides with each value of it. Each other `WHERE` and each `HAVING` computes each operand
+of `AND` and `OR`, as before (`Compute::holds`), so it gives an error where SQLite can give rows:
+for each statement of the last paragraph.
+In a `SELECT` with a term `column = constant`, the engine puts the constant in place of the
+column as SQLite does: the section `propagation`. So `SELECT a FROM t WHERE a > 1 AND a = 2 AND
+R` gives `2` here too since finding 4 of the review of ticket #219, and an error before it.
+These give an error here where SQLite gives a value, because the result needs the real number:
+`SELECT a FROM t WHERE a <> 1 AND 9223372036854775807 + 1 > 0`,
+`SELECT a FROM t WHERE a BETWEEN 2 AND 9223372036854775807 + b`,
+`SELECT a FROM t WHERE 9223372036854775807 + b < 0 OR a = 2` and
+`SELECT a FROM t WHERE a = 5 OR 9223372036854775807 + b > 0`.
+
+## propagation
+
+In `src/select/compute.rs`, with `where_terms`, `fixed_terms`, `source`, `Compute::decide_term`
+and `fix` in `src/select/tables.rs`. Finding 4 of the review of ticket #219. A `SELECT` puts the
+constant of a term `column = constant` at the top of its `WHERE` in place of that column in the
+other terms.
+
+Measured on SQLite 3.46.1 with `yt sqlite` on 1 Dec 2026, with `t(a INTEGER, b INTEGER)` with
+`(1, 10)`, `(2, 20)` and `(NULL, 30)`, `e(a INTEGER, b INTEGER)` with no row, `u(a INTEGER)` with
+`1` and `2`, `w(a INTEGER)` with `1` two times and an index on `a`, `p(id INTEGER PRIMARY KEY, v
+INTEGER)` with `(1, 5)`, `r(a REAL, b INTEGER)` with `(1, 1)` and `x(a TEXT, b INTEGER)` with
+`('1', 1)`. `A7` is `abs(-9223372036854775807 - (a = 7))`, `P7` is
+`abs(-9223372036854775807 - (a = 7) * (b = 10))` and `P2` the same with `a = 2`.
+
+A term that has no column left is computed one time before the rows, also for a table with no
+row, in the order of the terms, and up to the first that is false:
+- `SELECT a FROM t WHERE a = 7 AND A7`, `... WHERE A7 AND a = 7`, `... WHERE 7 = a AND A7`,
+  `... WHERE a = 1 + 6 AND A7`, `SELECT a FROM e WHERE a = 7 AND A7`,
+  `SELECT COUNT(*) FROM t WHERE ... ` of the same, `... WHERE (a = 7 AND b = 1) AND A7`,
+  `... WHERE a = 7 AND A7 GROUP BY a` and
+  `... WHERE a = 7 AND abs(-9223372036854775807 - (a = 7) + 0 * a)` give "integer overflow".
+- `... WHERE a = NULL AND abs(-9223372036854775807 - (a IS NULL))` gives "integer overflow".
+- `... WHERE a = 7 AND 1 = 2 AND A7` gives no row, and `... WHERE a = 7 AND A7 AND 1 = 2` gives
+  "integer overflow". So do `SELECT a FROM t WHERE 1 = 2 AND abs(-9223372036854775807 - 1)` (no
+  row) and `... WHERE abs(-9223372036854775807 - 1) AND 1 = 2` ("integer overflow").
+- `... WHERE a = 7 AND A7 LIMIT 0` gives no row.
+The last term `column = constant` of a column gives its constant:
+`... WHERE abs(-9223372036854775807 - (a = 8)) AND a = 7 AND a = 8` gives "integer overflow",
+and `... WHERE A7 AND a = 7 AND a = 8`, `... WHERE A7 AND 7 = a AND a = 8` and
+`... WHERE A7 AND a = 7 AND 8 = a` give no row.
+A constant that is a `CAST` or a column is not put in place, and a constant with a column that
+has a constant in its place is, after it:
+- `... WHERE a = CAST(7 AS INTEGER) AND A7` and
+  `... WHERE a = 7 AND b = a AND abs(-9223372036854775807 - (b = 7))` give no row.
+- `... WHERE a = CAST(7 AS INTEGER) + 0 AND A7`,
+  `... WHERE a = 7 AND b = a + 0 AND abs(-9223372036854775807 - (b = 7))`,
+  `... WHERE abs(-9223372036854775807 - (b = 7)) AND b = a + 0 AND a = 7` and
+  `... WHERE a = 7 AND b = +a AND abs(-9223372036854775807 - (b = 7))` give "integer overflow".
+- `... WHERE b = 7 AND b = a + 0 AND abs(-9223372036854775807 - (a = 1) * (b = 7))` gives no row.
+The constant gets the type of the column, as a stored value (the section `store`):
+`SELECT a FROM r WHERE a = 7 AND A7` gives "integer overflow" and
+`SELECT a FROM r WHERE a = 7 AND abs(-9223372036854775807 - (a / 2 = 3))` gives no row, and
+`SELECT a FROM t WHERE a = 7.0 AND abs(-9223372036854775807 - (a / 2 = 3))`,
+`... WHERE a = 7.5 AND abs(-9223372036854775807 - (a * 2 = 15))` and
+`SELECT a FROM x WHERE a = 7 AND abs(-9223372036854775807 - (a = '7'))` give
+"integer overflow".
+A term that keeps a column is computed for each row, on one table in the order of the terms:
+- `... WHERE a = 7 AND P7`, `... WHERE a = 7 AND b > 0 AND P7`,
+  `... WHERE a = 7 AND (b = 1 OR A7)` and `... WHERE (a = 7) = 1 AND A7` give no row.
+- `... WHERE P7 AND a = 7`, `... WHERE b > 0 AND P7 AND a = 7` and `... WHERE P2 AND a = 2` give
+  "integer overflow", and `... WHERE a = 2 AND P2` gives `2`.
+- `... WHERE a = 7 OR A7` gives `1, 2`: that term is no `column = constant` at the top.
+- `... WHERE a = 7 AND (SELECT abs(-9223372036854775807 - (t.a = 7)))` gives no row: a subquery
+  has no constant in place of a column of the query around it.
+- `... WHERE a = abs(-9223372036854775807 - 1)` on `e` gives no row, and the section
+  `where_terms` has `SELECT a FROM t WHERE a = 5 AND b = E`, which gives no row: no other term
+  has `b`.
+On an index, a key, two tables and in a subquery, the terms with no column left:
+`SELECT a FROM w WHERE a = 7 AND A7`, `SELECT v FROM p WHERE id = 7 AND abs(-9223372036854775807 -
+(id = 7))`, the same with `v`, `SELECT t.a FROM t, u WHERE t.a = 7 AND abs(-9223372036854775807 -
+(t.a = 7))` and `SELECT (SELECT u.a FROM t AS u WHERE u.a = 7 AND abs(-9223372036854775807 -
+(u.a = 7)))` give "integer overflow".
+On two tables a term that keeps a column: `SELECT t.a FROM t, u WHERE t.a = 7 AND P7` with `t.`
+in front of each column gives no row, and the same with `P7` first gives "integer overflow";
+`SELECT t.a FROM t, u WHERE u.a = 7 AND abs(-9223372036854775807 - (u.a = 7) + t.b - t.b)` gives
+"integer overflow".
+A `DELETE` does not: `DELETE FROM t WHERE a = 7 AND A7` removes no row (the section `where_terms`).
+
+The engine follows this with `propagation`: the terms `column = constant` from the last one, in
+rounds, so a constant with a column that has a constant in its place comes in a later round.
+`fix` computes each constant one time and applies the type of its column with `store`.
+`Compute::decide_term` puts each value in place of its column in each term but the one that
+gives it. On one table with no index, `where_terms` gives the terms with no column left first,
+and `Compute::keeps` computes the others for each row in their order. Each other `SELECT`
+computes the terms with no column left before the rows (`fixed_terms`). For each row,
+`Compute::check_fixed` then computes each other term with a constant in place and no subquery,
+and an error that stays is the error of the statement: the engine does not know the order of
+SQLite there. Then each operand of the `WHERE` is computed with no constant in place
+(`Compute::holds`).
+Known differences, each one an error here and never a value that SQLite does not give:
+- A constant with an error is an error of each term that uses its column, also where SQLite
+  gives a value for it: SQLite gives no row for
+  `SELECT a FROM t WHERE a = -(-9223372036854775807 - 1) AND abs(-9223372036854775807 - 1 +
+  (a > 0))`, a real number in place of `a`, and the engine gives "integer overflow".
+- A number in place of a `TEXT` column is an error here, as in `store`.
+- On two tables or with an index, the check of each row gives "integer overflow" where SQLite
+  computes the term `column = constant` first: SQLite gives no row for
+  `SELECT t.a FROM t, u WHERE t.a = 7 AND P7` with `t.` in front of each column.
 
 ## Plan::run
 
@@ -1236,6 +1525,14 @@ So the decision of `x AND y` is the decision of `x` and of `y`, the decision of 
 decision of `x` or of `y`, each with the same rule for NULL, and `y` is computed only when the
 decision of `x` does not decide. The decision of `NOT x` is the opposite of the decision of `x`
 with the opposite rule for NULL. A `WHEN` takes NULL as no match.
+
+An operand whose value is a real number in SQLite does not stop a condition. Measured on SQLite
+3.46.1 with `yt sqlite` for ticket #219: `SELECT CASE WHEN 9223372036854775807 + 1 > 0 AND 1 = 2
+THEN 1 ELSE 2 END` gives 2, and `SELECT CASE WHEN 9223372036854775807 + 1 < 0 OR 1 = 1 THEN 1
+ELSE 2 END` gives 1. Since ticket #219 `Compute::after_error` computes the right operand after a
+left one with an error that `Deferred::forget` removes, and a right operand that decides with
+each value of the left one gives the decision. So does `Compute::between` for `low` and `high`.
+The engine gives 2 and 1 for the two statements.
 
 `Compute::start` and `Compute::decide` in `src/select/compute.rs` follow these rules. The engine
 gives the result of SQLite for each statement above, but two:
@@ -1919,6 +2216,10 @@ the rows `(1, 1, 'a')` and `(2, NULL, NULL)`:
 
 When the `WHERE` is an error for one row, the statement removes no row: this is the
 decision of ticket #114. It is not measured, because SQLite gives no such error.
+
+Since ticket #219 the `WHERE` of a `DELETE` on a table with no index and no `INTEGER PRIMARY
+KEY` computes its terms in the order of SQLite: the section `where_terms`. A `DELETE` puts no
+constant in place of a column there, as a `SELECT` does.
 
 ## create
 
@@ -3166,6 +3467,21 @@ and for a `GROUP BY`:
   term is a constant. `SELECT COUNT(*) FROM o GROUP BY -2147483648` gives 3, and
   `GROUP BY -2147483647` gives "1st GROUP BY term out of range - should be between 1 and 1".
   `integer` reads the literal first and the signs after it, so it gives the same.
+- Ticket #219, measured on SQLite 3.46.1 with `yt sqlite`, on a table `t(a INTEGER, b INTEGER)`
+  with the rows `(2, 10)`, `(1, 20)` and `(3, 30)`. An `AND` with the literal 0 is the literal 0
+  for SQLite's parser (the section `Parser::and`), so it is the number 0:
+  `SELECT a FROM t ORDER BY 0 AND a`, `ORDER BY a AND 0`, `ORDER BY -(0 AND a)`,
+  `ORDER BY +(0 AND nosuch)` and `SELECT 1 ORDER BY 0 AND nosuch` give "1st ORDER BY term out of
+  range - should be between 1 and 1", and `SELECT a FROM t GROUP BY 0 AND nosuch` and
+  `GROUP BY 0 AND a` give "1st GROUP BY term out of range - should be between 1 and 1".
+  `IN ()` and `NOT IN ()` are no number: `SELECT a FROM t ORDER BY a IN ()`,
+  `ORDER BY nosuch IN ()`, `ORDER BY a NOT IN ()`, `ORDER BY 1 IN ()` and `ORDER BY 1 NOT IN ()`
+  give `2, 1, 3`, `SELECT a, b FROM t ORDER BY 2 NOT IN ()` gives the rows in the same order,
+  and `SELECT a FROM t GROUP BY a NOT IN ()` gives `2`. `SELECT a, b FROM t ORDER BY (1 AND 0)
+  + 2` gives the rows in the same order: a sum is no number.
+  `integer` takes an `AND` that `zero` in `src/select/compute.rs` finds as the number 0, and
+  the engine gives the error of a number out of range for the statements of the first point.
+  Before ticket #219 such a term was a constant, and `ORDER BY 0 AND a` sorted no row here.
 
 A term that is equal to the expression of a result column. `Tree::same` in
 `src/select/tree.rs` says when two expressions are the same, and such a term sorts by the

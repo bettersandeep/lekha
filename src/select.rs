@@ -155,6 +155,19 @@ impl<'a> Parser<'a> {
         self.start(Start::Broken {
             parts,
             error: error.0,
+            name: false,
+        })
+    }
+
+    /// The place of a name that is no column, with the error `error`. The parser reads on
+    /// after it: SQLite reads the names after its parser, and its parser drops the operands of
+    /// an `AND` with the literal 0 and the left operand of `IN ()`. The module `rules` gives the
+    /// error in each other place. Measurements: `docs/sqlite-measurements.md`, `Parser::and`.
+    fn no_column(&mut self, error: Error) -> Id {
+        self.start(Start::Broken {
+            parts: Vec::new(),
+            error: error.0,
+            name: true,
         })
     }
 
@@ -630,6 +643,19 @@ impl<'a> Parser<'a> {
             // subquery. `column` in the module `tables` has the rules.
             Some(Token::Word(name)) if !self.sources.is_empty() || !self.outer.is_empty() => {
                 self.column(name)
+            }
+            // A name with no table: no column. SQLite gives "no such column: <name>", and
+            // the error here is the one of a token that the grammar does not permit, at the
+            // name. `<name> . <name>` is one name.
+            Some(Token::Word(name)) if !is_keyword(name) => {
+                let error = self.unexpected();
+                self.pos += 1;
+                if self.peek() == Some(Token::Dot)
+                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Word(word)) if !is_keyword(word))
+                {
+                    self.pos += 2;
+                }
+                self.no_column(error)
             }
             // A subquery as an operand: `( <select> )`. The module `subquery` has it.
             Some(Token::LeftParen) if self.word_at(1, "SELECT") => {

@@ -5,8 +5,9 @@
 //! An index lives in its table, so a table that is dropped takes its indexes with it.
 //! Measurements: `docs/sqlite-measurements.md`, sections `drop`, `delete` and `kept`.
 
+use super::compute::where_terms;
 use super::index;
-use super::tables::{Source, Table};
+use super::tables::{Source, Table, no_index};
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
 use super::{Compute, Parser};
@@ -123,8 +124,9 @@ pub(super) fn delete(
 /// The table of a `DELETE` as its place in `tables`, and for each of its rows whether the
 /// row stays. The `WHERE` follows the rules of the `WHERE` of a `SELECT` on that one table:
 /// a name is a column of the table, an aggregate function and a text value are errors, and
-/// a row goes when the value is not 0 and not NULL.
-/// Measurements: `docs/sqlite-measurements.md`, section `kept`.
+/// a row goes when the value is not 0 and not NULL. A table with no index computes the terms
+/// in the order of SQLite, as a `SELECT` does: `compute::where_terms`.
+/// Measurements: `docs/sqlite-measurements.md`, sections `kept` and `where_terms`.
 fn kept<'a>(tables: &'a [Table], tokens: Vec<Token<'a>>) -> Result<(usize, Vec<bool>), Error> {
     let end = tokens.len();
     let mut parser = Parser::new(tokens);
@@ -152,11 +154,27 @@ fn kept<'a>(tables: &'a [Table], tokens: Vec<Token<'a>>) -> Result<(usize, Vec<b
         return Ok((at, vec![false; table.rows.len()]));
     };
     let mut compute = Compute::new(&parser.tree);
+    // A `DELETE` puts no constant in place of a column: `compute::where_terms`.
+    let ordered = no_index(table)
+        .then(|| where_terms(&parser.tree, filter, false))
+        .flatten();
+    let mut each = ordered.as_ref().map(|(terms, _, _)| &terms[..]);
+    if let Some((terms, first, _)) = &ordered {
+        match compute.before_rows(&terms[..*first])? {
+            Some(false) => return Ok((at, vec![true; table.rows.len()])),
+            Some(true) => each = Some(&terms[*first..]),
+            None => {}
+        }
+    }
     let mut kept = Vec::with_capacity(table.rows.len());
     for row in &table.rows {
         compute.row.clear();
         compute.row.extend_from_slice(row);
-        kept.push(!compute.holds(filter)?);
+        let goes = match each {
+            Some(terms) => compute.keeps(terms)?,
+            None => compute.holds(filter)?,
+        };
+        kept.push(!goes);
     }
     Ok((at, kept))
 }

@@ -3,10 +3,15 @@ name: guard
 # pull_request_target: GitHub takes this file from the base branch, so a pull
 # request cannot change or remove it. The job runs no code of the pull request.
 # It runs the guard script of the base branch on the files of the pull request.
+# The guard script takes ci/guard.py from the base branch too (check 4 of ci/guard.sh).
 on:
   pull_request_target:
+    # edited: check 4 reads `Closes #<n>` in the body, so a new body runs the guard again.
+    types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
+  # Check 4 reads the ticket of `Closes #<n>`, for its line `Tests that may change:`.
+  issues: read
 jobs:
   guard:
     runs-on: ubuntu-latest
@@ -17,6 +22,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Guard of the base branch on the files of the pull request
+        env:
+          # For `gh api` in ci/guard.py of the base branch. The body of the pull request comes
+          # from the event file of GitHub ($GITHUB_EVENT_PATH), never from a text in this script.
+          GH_TOKEN: ${{ github.token }}
         run: |
           # The base guard goes to a file outside the checkout first. A pull
           # request can make ci/guard.sh a symlink, and a redirect follows it.

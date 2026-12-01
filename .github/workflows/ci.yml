@@ -15,8 +15,11 @@ jobs:
           fetch-depth: 0
       # A fast signal only. This file and this guard come from the pull request.
       # The guard that counts is in guard.yml, which GitHub takes from the base branch.
+      # So this step gets no token: the script of the pull request could send it away. It reads no ticket.
       - run: sh ci/guard.sh
-      # The tests of the runner. A change to yantra/ has no other check in CI.
+        env:
+          GUARD_SKIP_TICKET: "1"
+      # The tests of the runner, and of ci/guard.py (yantra/test_guard.py). A change to yantra/ has no other check in CI.
       - run: python3 -m unittest discover -s yantra -p 'test_*.py'
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

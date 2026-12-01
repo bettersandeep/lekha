@@ -378,7 +378,7 @@ impl Aggregates {
                 Function::Sum => aggregate.sum.total()?,
                 Function::Avg => finite(aggregate.sum.as_real() / aggregate.count as f64)?,
                 Function::Min | Function::Max => aggregate.best,
-                Function::Coalesce | Function::Nullif | Function::Abs => {
+                Function::Coalesce | Function::Nullif | Function::Abs | Function::Changes => {
                     return Err(Error("not an aggregate function".to_string()));
                 }
             };

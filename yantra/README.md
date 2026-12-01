@@ -19,6 +19,8 @@ The runner never merges.
 - `brief.md`: the standing brief that each coding agent gets, before the ticket.
 - `test_runner.py` and `testdata/`: the tests.
   `testdata/` holds real review records of Qodo.
+- `test_guard.py`: the tests of `ci/guard.py`, of check 4 of `ci/guard.sh`, and of the checks of the runner that use them.
+  They are here, and not in `ci/`, so that `yt check`, the runner and CI run them with the tests of the runner.
 - `com.yantra.tick.plist`, `install.sh`, `uninstall.sh`: the launchd user agent that starts the runner on a Mac.
 
 ## Before the first ticket
@@ -65,6 +67,18 @@ A scope path that ends with `/` covers everything below it.
 Each other scope path is one file.
 There are no globs.
 
+A ticket can have one more line, outside of a code block, for the tests of the base that it may change (rule 7 of `AGENTS.md`):
+
+```
+Tests that may change: `TicketTest.test_good_body`, `parses`, `yantra/test_runner.py`.
+```
+
+Each name is in backticks, with commas between them.
+A function has its full name, `TicketTest.test_good_body` or `tests::parses`, or the last part of it.
+A file has its path: that covers the lines of the file outside a function.
+`check-ticket` fails when the line is there and its form is not this one, or when there are two such lines.
+Its JSON has the names as `tests_that_may_change`.
+
 `python3 yantra/runner.py check-ticket <N>` reads a ticket and prints the result as JSON.
 It changes nothing.
 
@@ -93,12 +107,14 @@ It changes nothing.
    The one exception is a dispute: see "A disputed finding" below.
    The section "The local review" below has the rules.
    When that review has no open finding at the threshold, it commits the changes of the agent as one commit.
+   Before the commit it runs the check of test code: see "The check of test code" below.
    Then it removes each file that git ignores, so the checks see the commit and nothing more.
 7. It runs its own checks.
    Each changed path is inside the scope.
-   The guard of `origin/main` passes.
+   The guard of `origin/main` passes. The section "The guard" below has its checks.
    The five build checks pass in Docker with no network.
    The section "The build checks" below lists them.
+   For a change to `yantra/`, the tests of `yantra/` of `origin/main` run on the `yantra/` of the candidate: see "The tests of yantra/ of origin/main" below.
    The score is not lower than the old score.
    Then the check `compare with SQLite` runs in two containers: the Rust container builds lekha, and the Python container runs `ci/compare/compare.py` of `origin/main` on it.
    The section "The comparison with SQLite" below has the rules.
@@ -187,6 +203,73 @@ The list is `CHECKS` in `runner.py`.
   The runner compares the score after the five checks passed.
 - The commands are in `runner.py` of the checkout of the runner and in `bin/yt` of the run directory, so a candidate cannot change them.
   Neither is in the clone.
+
+### The guard
+
+`ci/guard.sh` runs in CI (`guard.yml` and `ci.yml`) and in the runner, before the build checks.
+The runner and `guard.yml` run the guard of the base branch on the files of the change, so a change cannot weaken the guard that judges it (#136).
+
+1. The test files of `tests/slt/` and `tests/slt/SHA256SUMS` list the same paths, and each file has its sha256.
+2. `Cargo.lock` has one package.
+3. In a pull request: one change does not touch the engine and the things that measure it together.
+4. In a pull request: `ci/guard.py` of the base branch runs, with `python3 -I`, from a file outside the checkout.
+   - The counts: for each line of `tests/slt/baseline.txt`, `tests/slt/fullsuite.txt` and `tests/compare/baseline.txt` of the base branch, the head has the line, its `passed` or `agree` count is not lower, and its `wrong` count is not higher.
+     The message names the file, the line and both numbers.
+     A file or a line of the base that is missing in the head fails too.
+     The base side is the merge base of the head with the base branch, not its tip: a count that the base branch raised after the fork is no change of the pull request, and git keeps it in the merge. When both sides changed one line, the merge has a conflict, and its resolution is a new head that the guard judges again.
+   - The test code: each change to a test of the merge base is named on the line `Tests that may change:` of the ticket of `Closes #<n>` in the body of the pull request. "The check of test code" below says what counts.
+     A pull request that changes test code and has no `Closes #<n>`, or closes more than one ticket, fails.
+     `Closes #<n>` in a code block or in inline code does not count, because GitHub does not act on it either.
+   - The body comes from the event file of GitHub, `$GITHUB_EVENT_PATH`.
+     In `guard.yml` the guard reads the ticket with `gh api repos/$GITHUB_REPOSITORY/issues/<n>` and the token of the job, which has `issues: read`.
+     The ticket counts only when its `author_association` is `OWNER`, `MEMBER` or `COLLABORATOR`: any GitHub user can open an issue that names each changed test.
+     The guard step of `ci.yml` runs the `guard.sh` of the pull request, so it gets no token. It sets `GUARD_SKIP_TICKET=1`: the guard then checks `Closes #<n>`, lists the changes, and reads no ticket. `guard.yml` and the runner never set it.
+     The runner has no network in the guard container, so it writes the body (`Closes #<N>`) and the ticket to `guard-input/` of the run directory and mounts that folder read-only at `/guard-input`.
+   - `guard.yml` runs again when the body of the pull request is edited.
+   - When the base branch has no `ci/guard.py`, the guard of the base branch fails.
+     The one exception is the guard of `ci.yml` on the pull request that adds `ci/guard.py`: its `guard.sh` is not the one of the base branch, so it skips check 4 and says so. The guard that counts is in `guard.yml`.
+   - The guard container of the runner, `golang:1.23`, needs `python3` for check 4. Without it the guard stops with `guard: python3 is not here`.
+     So a run does not start when `command -v git && command -v sha256sum && command -v python3` fails in that image, with no network: the preconditions ask the image before the first write to GitHub.
+
+### The check of test code
+
+Rule 7 of `AGENTS.md` has the rule. `ci/guard.py` has the one implementation, for the runner and for the guard.
+
+- Test code is each Rust file named `tests.rs` or under a `tests/` folder, each `#[cfg(test)]` module, and each Python file `test_*.py`.
+  A Rust file that its parent declares with `#[cfg(test)] mod <name>;`, on the base side or the head side, is test code as a whole.
+- A function of the test code of the base changes when its text in the head differs, or when it is gone.
+  Its text runs from the comment lines directly above it, over its attributes or decorators, to its last line.
+  In Python, a new function with the same name after it, in the same class or module, replaces it at run time, so that changes it too.
+  Python is read with `ast`. Rust is read with a small lexer that knows strings, raw strings, characters, lifetimes and nested comments.
+  A file that the guard cannot read, for example with brackets that do not match, fails the check. A test reads each Rust and Python test file of the repo.
+- A changed line outside a function, that is not blank, names the path of its file.
+  The lines of a class, `mod`, `impl` or `trait` that the base does not have are new code, like a new function.
+- A `#[cfg(test)] mod <name>;` of the base, from its first attribute to its `;`, that is gone or changed names the path of its parent file.
+  Without it the tests of the declared file stop running, and that file itself shows no change. A new declaration is new code.
+- The runner runs it before each commit, on the paths that differ from the last commit, against `origin/main`.
+  When the ticket does not name a change, the run stops at `needs-human`, with no commit, and the comment lists each name.
+  The work stays in the clone of the run directory.
+
+### The tests of yantra/ of origin/main
+
+A ticket that changes `yantra/` can change the tests of `yantra/` that judge it.
+So for such a ticket, after the five build checks passed, the runner runs one more check, `tests of yantra/ of origin/main`.
+
+- The runner writes each `test_*.py` and each folder `testdata/` of `yantra/` of `origin/main`, at each depth, to `main-tests/` of the run directory.
+  For a test in a folder below `yantra/`, it writes the `__init__.py` of `origin/main` of each folder above the test too, because discovery needs them.
+- The Python container, `python:3.13-slim`, mounts the clone and `main-tests/`, each one read-only, with no network.
+  It copies the clone to `/tmp/w`, removes each `test_*.py` and each `testdata/` of the candidate at each depth, puts the files of `origin/main` in their place, and runs `python3 -m unittest discover -s yantra -p 'test_*.py' -v`.
+- Exit code 0 passes.
+  With exit code 1, the runner reads the lines `FAIL: <test> (<module>.<class>.<test>)` and `ERROR: ...` of the summary.
+  A module of a package, `pkg.test_x`, is the file `yantra/pkg/test_x.py`.
+  Each test that failed must be named on the line `Tests that may change:`, by `<class>.<test>` or `<test>`.
+  A module that did not import, and a `setUpClass` that failed, need the path of the file, for example `yantra/test_runner.py`.
+- When a test is not named, the run stops at `needs-human` with the list.
+  When the runner cannot tell which tests failed, the run stops at `needs-human` too.
+  The output is in `main-tests.txt` of the run directory.
+- A test of `origin/main` that needs `git` is skipped there, as in the build check.
+- The tests import the `runner.py` of the candidate, so a candidate that changes `unittest` at import can hide a failure.
+  A person reads each change to `yantra/`.
 
 ### The comparison with SQLite
 
@@ -439,6 +522,7 @@ The candidate must not change the checks that check it.
 - The guard is `ci/guard.sh` of `origin/main`.
   The runner mounts it over the guard of the candidate.
   So a candidate with a changed guard is checked by the guard of the base.
+  That guard takes `ci/guard.py` of `origin/main` with `git show`, and the runner imports `ci/guard.py` from its own checkout.
 - The build checks execute the candidate by design: `cargo fmt`, `cargo clippy` and `cargo test` run its code, its tests, `tests/slt.rs` and its cargo and toolchain files, for the engine crate, `server/` and `site/wasm/`.
   The Python tests of `site/` run the Python files of the candidate.
   The Python tests of `yantra/` run `yantra/test_runner.py` and `yantra/runner.py` of the candidate.
@@ -447,7 +531,8 @@ The candidate must not change the checks that check it.
   That happens in containers with no network and with the clone mounted read-only.
   The scope check runs before it, so each of those files is the file of `origin/main` unless the Scope of the ticket names it.
 - So a ticket with `yantra/` in its Scope can change the tests of the runner, and with them the result of the check `tests of the runner`.
-  No check stops that, as no check stops a ticket with `site/` in its Scope from a change to the tests of the site.
+  Two checks stop a change to an existing test that the ticket does not name: the check of test code before the commit, and the guard.
+  For a change to `yantra/`, the tests of `origin/main` also run on the candidate. See "The tests of yantra/ of origin/main".
   A ticket with `yantra/` in its Scope changes the measuring side, and a person reads each such pull request (rule 3 of `AGENTS.md`).
 - `runner.py` and `yt` are not in the clone.
   `brief.md` is read from the clone before the first agent starts.
@@ -523,7 +608,7 @@ docker tag python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea72923919
 ```
 
 `yantra-rust:1.96.1` runs the build checks of the three crates, and it builds lekha for the comparison with SQLite.
-`golang:1.23` runs the guard, because it has git and sha256sum.
+`golang:1.23` runs the guard, because it has git and sha256sum. Check 4 of the guard also needs `python3` in it. A run does not start when the image lacks one of the three.
 `python:3.13-slim` runs the Python tests of `site/` and of `yantra/`, and it is for `yt sqlite`.
 The comparison with SQLite uses it with the digest of CI.
 A pull by the digest does not set the tag, so the last command gives the tag to that same image.
@@ -598,6 +683,8 @@ With white space, a quote or a different special character in the real path, the
 - `runs/<branch>-<UTC time>/local-review-<k>.json` and `local-review-context.json`: the result of local review `<k>`, and its context file.
 - `runs/<branch>-<UTC time>/bin/yt` and `guard.sh`: the command of the agent, and the guard of `origin/main`.
 - `runs/<branch>-<UTC time>/compare/` and `lekha-bin/`: `ci/compare/` of `origin/main`, and the lekha binary of the last comparison.
+- `runs/<branch>-<UTC time>/guard-input/`: the body and the ticket for check 4 of the guard.
+- `runs/<branch>-<UTC time>/main-tests/` and `main-tests.txt`: the tests of `yantra/` of `origin/main`, and the output of their last run on the candidate.
 - `runs/<branch>-<UTC time>/HANDOFF_FAILED`: only when a last write to GitHub failed.
 - `runs/<branch>-<UTC time>/repo`: the clone.
 

@@ -13,7 +13,10 @@ use crate::lexer::{Token, is_blank, lex, lex_from};
 use crate::{Error, Value};
 
 mod aggregate;
+mod changes;
 mod compute;
+mod conflict;
+mod defaults;
 mod group;
 mod index;
 mod keywords;
@@ -23,14 +26,17 @@ mod remove;
 mod rules;
 mod subquery;
 mod tables;
+mod target;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
 mod tests;
 mod transaction;
 mod tree;
+mod update;
 mod value;
 
+use changes::{Changes, Failed};
 use compute::Compute;
 use keywords::is_keyword;
 pub use tables::Table;
@@ -468,6 +474,15 @@ impl<'a> Parser<'a> {
             if !self.keyword("ALL") {
                 self.keyword("DISTINCT");
             }
+        } else if function == Function::Changes && self.peek() == Some(Token::RightParen) {
+            // `changes()` has no argument: the module `changes`.
+            self.pos += 1;
+            return self.start(Start::Call {
+                name,
+                function,
+                args: Vec::new(),
+                distinct,
+            });
         }
         // `rules` has the errors for the number of arguments, and for an aggregate function
         // where it is an error.
@@ -685,9 +700,9 @@ fn too_deep() -> Error {
     Error("the expression is nested too deep".to_string())
 }
 
-/// The two limits of a database on its `SELECT`s, and the count for the first one.
-/// They are limits of this engine, for a caller that runs the SQL of a stranger. They are not
-/// limits of SQLite. A new database has no limit.
+/// The two limits of a database on its `SELECT`s, the count for the first one, and the count
+/// of `changes()`. The limits are limits of this engine, for a caller that runs the SQL of a
+/// stranger. They are not limits of SQLite. A new database has no limit.
 #[derive(Default)]
 pub struct Limits {
     /// The highest number of row combinations that the `SELECT`s of the database read.
@@ -699,6 +714,9 @@ pub struct Limits {
     /// The highest number of rows in the result of one `SELECT`. The rows of a subquery are
     /// not counted.
     pub result_row_limit: Option<usize>,
+    /// The count of `changes()`. It is no limit: it is the other state of the database that
+    /// each statement reads, and the write statements set it. The module `changes` has it.
+    changes: Changes,
 }
 
 impl Limits {
@@ -881,21 +899,52 @@ fn statement(
             tables::create(tables, transaction, tokens)?;
             Ok(Vec::new())
         }
-        "INSERT" => {
-            tables::insert(tables, limits, transaction, tokens)?;
-            Ok(Vec::new())
+        // The write statements also set the count of `changes()`: `written` has the rule.
+        "INSERT" | "REPLACE" => {
+            let done = tables::insert(tables, limits, transaction, tokens);
+            written(tables, limits, transaction, done)
+        }
+        "UPDATE" => {
+            let done = update::update(tables, limits, transaction, tokens);
+            written(tables, limits, transaction, done)
         }
         "DROP" => {
             remove::drop(tables, transaction, tokens)?;
             Ok(Vec::new())
         }
         "DELETE" => {
-            remove::delete(tables, transaction, tokens)?;
-            Ok(Vec::new())
+            let done = remove::delete(tables, limits, transaction, tokens);
+            written(tables, limits, transaction, done)
         }
         // A `SELECT` without `FROM` reads no table, so it adds only the row combinations of
         // its subqueries to the count. Its result has one row.
         _ => tables::select_from(tables, limits, tokens),
+    }
+}
+
+/// The end of a write statement: `INSERT`, `REPLACE`, `UPDATE` or `DELETE`. It gives no rows
+/// and sets the count of `changes()`: the number of rows of the statement, or for an error the
+/// count of `Failed`. A constraint error of `OR ROLLBACK` then rolls back the open transaction,
+/// as the `ROLLBACK` statement does, and with no open transaction it is the error alone.
+/// Measurements: `docs/sqlite-measurements.md`, sections `mod changes` and `mod conflict`.
+fn written(
+    tables: &mut Vec<Table>,
+    limits: &mut Limits,
+    transaction: &mut Transaction,
+    done: Result<usize, Failed>,
+) -> Result<Vec<Vec<Value>>, Error> {
+    match done {
+        Ok(count) => {
+            limits.changes = Changes::of(count);
+            Ok(Vec::new())
+        }
+        Err(failed) => {
+            limits.changes = failed.changes;
+            if failed.rollback && transaction.is_open() {
+                transaction::roll_back(tables, transaction)?;
+            }
+            Err(failed.error)
+        }
     }
 }
 

@@ -43,7 +43,7 @@
 <h3>Not built yet: these give a clear error, never a guess</h3>
 <ul class="examples">
 <li><span class="name">The operator &lt;&lt;</span><button type="button">SELECT 1 &lt;&lt; 2</button></li>
-<li><span class="name">Change a row with UPDATE</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); UPDATE t SET a = 2; SELECT a FROM t</button></li>
+<li><span class="name">A join with ON</span><button type="button">CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); SELECT * FROM t JOIN t AS u ON t.a = u.a</button></li>
 <li><span class="name">A savepoint</span><button type="button">SAVEPOINT s</button></li>
 </ul>
 </section>

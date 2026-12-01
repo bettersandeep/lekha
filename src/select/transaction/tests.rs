@@ -464,6 +464,10 @@ fn entries(transaction: &Transaction) -> Option<Vec<String>> {
             let places: Vec<usize> = removed.iter().map(|(at, _)| *at).collect();
             format!("delete {table} {places:?}")
         }
+        Undo::Update { table, changed } => {
+            let places: Vec<usize> = changed.iter().map(|(at, _)| *at).collect();
+            format!("update {table} {places:?}")
+        }
         Undo::CreateTable => "create table".to_string(),
         Undo::DropTable { at, table } => format!("drop table {at} {}", table.name),
         Undo::CreateIndex { table } => format!("create index {table}"),
@@ -720,7 +724,8 @@ fn generated(numbers: &mut Numbers) -> String {
     }
 }
 
-/// The kind of each entry of the log, as an index of the six kinds.
+/// The kind of each entry of the log, as an index of the seven kinds. The kind 6, an
+/// `UPDATE`, comes after the six of ticket #215, so their numbers stay.
 fn kinds(transaction: &Transaction) -> Vec<usize> {
     let kind = |undo: &Undo| match undo {
         Undo::Insert { .. } => 0,
@@ -729,6 +734,7 @@ fn kinds(transaction: &Transaction) -> Vec<usize> {
         Undo::DropTable { .. } => 3,
         Undo::CreateIndex { .. } => 4,
         Undo::DropIndex { .. } => 5,
+        Undo::Update { .. } => 6,
     };
     transaction.log.iter().flatten().map(kind).collect()
 }
@@ -1021,4 +1027,163 @@ fn insert_entry_holds_no_key_and_its_undo_takes_the_keys_from_the_rows() {
         assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
     }
     assert!(tables == begin);
+}
+
+// Tests of ticket #158: the oracle of ticket #215 with the statements of ticket #158.
+
+/// One statement of a generated script with the statements of ticket #158: each statement
+/// of `generated`, an `UPDATE` of a plain column, of the primary key and of a column with a
+/// unique index, an `UPDATE` that fails at its third row, each `INSERT OR` form, `REPLACE`,
+/// `DEFAULT`, and `DELETE` and `UPDATE` with `ORDER BY` and `LIMIT`.
+fn generated_158(numbers: &mut Numbers) -> String {
+    let table = format!("t{}", numbers.below(3));
+    let rule = numbers.pick(&[
+        "",
+        "OR ROLLBACK ",
+        "OR ABORT ",
+        "OR FAIL ",
+        "OR IGNORE ",
+        "OR REPLACE ",
+    ]);
+    let filter = numbers.pick(&["", " WHERE b > 10", " WHERE a < 6", " WHERE a = b"]);
+    match numbers.below(24) {
+        0..=7 => generated(numbers),
+        8 => {
+            let value = numbers.below(4);
+            format!("UPDATE {rule}{table} SET c = 'u{value}'{filter}")
+        }
+        9 | 10 => {
+            let add = numbers.below(4);
+            format!("UPDATE {rule}{table} SET a = a + {add}{filter}")
+        }
+        11 | 12 => {
+            let add = numbers.below(3);
+            format!("UPDATE {rule}{table} SET b = b + {add}{filter}")
+        }
+        // The rows of the setup have `a` 1, 2, 3 and 4: in the order of the rowids the third
+        // row clashes with the first one, or its value is an error.
+        13 => format!("UPDATE {rule}{table} SET b = b + 1, a = CASE WHEN a = 3 THEN 1 ELSE a END"),
+        14 => format!(
+            "UPDATE {rule}{table} SET b = CASE WHEN a = 3 THEN abs(-9223372036854775807 - 1) \
+             ELSE b + 1 END"
+        ),
+        15 | 16 => {
+            let count = 1 + numbers.below(3);
+            let rows: Vec<String> = (0..count).map(|_| values(numbers)).collect();
+            format!("INSERT {rule}INTO {table} VALUES{}", rows.join(", "))
+        }
+        17 => format!("REPLACE INTO {table} VALUES{}", values(numbers)),
+        18 => format!("CREATE TABLE {table}(a INTEGER, b INTEGER DEFAULT 7, c TEXT DEFAULT 'd')"),
+        19 => match numbers.below(2) {
+            0 => {
+                let a = numbers.below(12);
+                format!("INSERT {rule}INTO {table}(a) VALUES ({a})")
+            }
+            _ => format!("INSERT {rule}INTO {table} DEFAULT VALUES"),
+        },
+        20 => {
+            let count = numbers.below(3);
+            format!("DELETE FROM {table}{filter} ORDER BY a DESC LIMIT {count}")
+        }
+        21 => {
+            let sql = format!("UPDATE {rule}{table} SET b = b * 2{filter}");
+            sql + " ORDER BY a LIMIT 2"
+        }
+        22 => "BEGIN".to_string(),
+        _ => "ROLLBACK".to_string(),
+    }
+}
+
+/// The oracle of `rollback_gives_back_the_copy_of_the_begin_in_1000_generated_scripts`, with
+/// the statements of `generated_158`. Two errors change the tables, as in SQLite: a constraint
+/// error of `OR FAIL` keeps the changes of the rows before the row that failed, with their
+/// entries in the log, and a constraint error of `OR ROLLBACK` in a transaction gives back the
+/// tables of its `BEGIN` and ends it. Each other error changes no table and adds no entry.
+#[test]
+fn rollback_gives_back_the_copy_of_the_begin_with_the_statements_of_ticket_158() {
+    let mut numbers = Numbers(158);
+    let mut undone = 0;
+    let mut undone_kinds = [0usize; 7];
+    let mut errors = 0;
+    let mut kept_by_fail = 0;
+    let mut rolled_back = 0;
+    let setup = [
+        "CREATE TABLE t0(a INTEGER PRIMARY KEY, b INTEGER, c TEXT)",
+        "CREATE TABLE t1(a INTEGER, b INTEGER, c TEXT)",
+        "CREATE UNIQUE INDEX iu ON t1(b)",
+        "INSERT INTO t0 VALUES(1, 1, 'c1'), (2, 12, 'c2'), (3, 3, 'c3'), (4, 14, NULL)",
+        "INSERT INTO t1 VALUES(1, 1, 'c1'), (2, 12, 'c2'), (3, 3, 'c3'), (4, NULL, 'c1')",
+    ];
+    for script in 0..1000 {
+        let mut tables: Vec<Table> = Vec::new();
+        let mut transaction = Transaction::default();
+        let mut copy: Option<Vec<Table>> = None;
+        let mut statements: Vec<String> = Vec::new();
+        let script_sql = setup
+            .iter()
+            .map(|sql| sql.to_string())
+            .chain(std::iter::repeat_with(|| generated_158(&mut numbers)))
+            .take(setup.len() + 60);
+        for sql in script_sql {
+            statements.push(sql.clone());
+            let at = format!("script {script}: {}", statements.join("; "));
+            let before = tables.clone();
+            let logged = kinds(&transaction);
+            let was_open = transaction.is_open();
+            let upper = sql.to_ascii_uppercase();
+            if let Err(error) = step(&mut tables, &mut transaction, &sql) {
+                errors += 1;
+                let constraint = error.starts_with("UNIQUE constraint failed");
+                if constraint && upper.contains(" OR ROLLBACK ") && was_open {
+                    let copy = copy.take().expect("a copy for each BEGIN");
+                    assert!(!transaction.is_open(), "{at}");
+                    assert!(tables == copy, "{at}");
+                    rolled_back += 1;
+                    continue;
+                }
+                assert_eq!(transaction.is_open(), was_open, "{at}");
+                if constraint && upper.contains(" OR FAIL ") {
+                    // The log has the entries of before and the entries of this statement.
+                    assert!(kinds(&transaction).starts_with(&logged), "{at}");
+                    kept_by_fail += usize::from(tables != before);
+                    continue;
+                }
+                assert!(tables == before, "{at}");
+                assert_eq!(kinds(&transaction), logged, "{at}");
+                continue;
+            }
+            match (was_open, transaction.is_open()) {
+                (false, true) => copy = Some(tables.clone()),
+                (true, false) => {
+                    let copy = copy.take().expect("a copy for each BEGIN");
+                    if upper.starts_with("ROLLBACK") {
+                        assert!(tables == copy, "{at}");
+                        if before != copy {
+                            undone += 1;
+                        }
+                        for kind in logged {
+                            undone_kinds[kind] += 1;
+                        }
+                    } else {
+                        assert!(tables == before, "{at}");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    println!(
+        "undo log oracle of ticket 158: undone {undone}, kinds {undone_kinds:?}, errors \
+         {errors}, kept by OR FAIL {kept_by_fail}, OR ROLLBACK {rolled_back}"
+    );
+    assert!(
+        undone >= 1000
+            && undone_kinds[0] >= 100
+            && undone_kinds[1] >= 100
+            && undone_kinds[6] >= 100
+            && kept_by_fail >= 10
+            && rolled_back >= 10,
+        "undone {undone}, kinds {undone_kinds:?}, errors {errors}, kept by OR FAIL \
+         {kept_by_fail}, OR ROLLBACK {rolled_back}"
+    );
 }

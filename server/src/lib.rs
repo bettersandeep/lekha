@@ -1335,16 +1335,16 @@ mod tests {
             between(PAGE_HTML, "autocomplete=\"off\">", "</textarea>"),
             [between(works, "<button type=\"button\">", "</button>")[0]]
         );
-        // SQLite 3.46.1 gives 4 for the first one, the row 2 for the second one, and no row
+        // SQLite 3.46.1 gives 4 for the first one, the row 1, 1 for the second one, and no row
         // and no error for the third one.
         assert_eq!(
             examples(not_built),
             [
                 ("The operator <<", "SELECT 1 << 2"),
                 (
-                    "Change a row with UPDATE",
+                    "A join with ON",
                     "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
-                     UPDATE t SET a = 2; SELECT a FROM t"
+                     SELECT * FROM t JOIN t AS u ON t.a = u.a"
                 ),
                 ("A savepoint", "SAVEPOINT s")
             ]
@@ -1355,7 +1355,7 @@ mod tests {
         }
         assert_eq!(
             query_json(&examples(not_built)[1].1),
-            r#"{"ok":false,"error":"statement 3: unsupported syntax at Word(\"UPDATE\")"}"#
+            r#"{"ok":false,"error":"statement 3: unsupported syntax at Word(\"JOIN\")"}"#
         );
     }
 

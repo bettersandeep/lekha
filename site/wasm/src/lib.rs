@@ -385,7 +385,7 @@ mod tests {
             between(page, "autocomplete=\"off\">", "</textarea>"),
             [works[0].1.as_str()]
         );
-        // SQLite 3.46.1 gives 4 for the first one, the row 2 for the second one, and no row
+        // SQLite 3.46.1 gives 4 for the first one, the row 1, 1 for the second one, and no row
         // and no error for the third one.
         let not_built: Vec<String> = examples(not_built)
             .into_iter()
@@ -396,7 +396,7 @@ mod tests {
             [
                 "SELECT 1 << 2",
                 "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); \
-                 UPDATE t SET a = 2; SELECT a FROM t",
+                 SELECT * FROM t JOIN t AS u ON t.a = u.a",
                 "SAVEPOINT s"
             ]
         );

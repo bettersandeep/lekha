@@ -50,6 +50,10 @@ CUT_LINE = "[The text was cut here, at %d characters. The file `%s` in the run d
 # The agent and the local review of Qodo do not get the GitHub tokens of the runner.
 TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 LOCAL_REVIEW_LIMIT_S = 10 * 60
+# A local review that is not complete runs again with --full, up to this number of tries with --full in all.
+LOCAL_REVIEW_FULL_TRIES = 3
+# The wait in seconds before the 2nd and the 3rd try with --full. A test sets them to 0.
+LOCAL_REVIEW_WAITS_S = (60, 120)
 RUST_IMAGE = "yantra-rust:1.96.1"
 GUARD_IMAGE = "golang:1.23"
 PYTHON_IMAGE = "python:3.13-slim"  # the Python tests of site/ and of yantra/, and real SQLite for `yt sqlite`
@@ -722,10 +726,53 @@ def sort_findings(record):
     return blocking, flagged, dismissed, after_merge
 
 
+class IncompleteReview(ValueError):
+    """A local review that ran and gave a result of the known shape, but the result is not complete.
+
+    It is never clean, and its findings are never read: not as open, not as fixed. `fields` is review_fields of it.
+    """
+
+    def __init__(self, fields):
+        ValueError.__init__(self, "the local review is not complete: " + fields)
+        self.fields = fields
+
+
+def review_fields(review):
+    """The fields of a local review that tell how complete it is, as one line for run.log and for a person.
+
+    A field that is not there prints as null. `warnings` prints the `code` of each warning.
+    """
+
+    def part(record, key):
+        value = record.get(key) if isinstance(record, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    def show(value):
+        return json.dumps(value)[:100]
+
+    meta = part(review, "meta")
+    analysis, coverage, state = part(meta, "analysis"), part(meta, "coverage"), part(review, "finding_state")
+    warnings = review.get("warnings")
+    if isinstance(warnings, list):
+        codes = "[%s]" % ", ".join(
+            show(item.get("code")) if isinstance(item, dict) else show(item) for item in warnings
+        )
+    else:
+        codes = show(warnings)
+    return "meta.analysis.mode=%s meta.analysis.reason=%s finding_state.complete=%s meta.coverage.complete=%s warnings=%s" % (
+        show(analysis.get("mode")),
+        show(analysis.get("reason")),
+        show(state.get("complete")),
+        show(coverage.get("complete")),
+        codes,
+    )
+
+
 def parse_local_review(text):
     """The JSON that `qodo review --json` prints. ValueError when the review did not run or is not complete.
 
-    The findings have the fields of the pull request record, so sort_findings reads them too.
+    IncompleteReview, a ValueError, when the result has the known shape and `finding_state.complete` or
+    `meta.coverage.complete` is not true. The findings have the fields of the pull request record, so sort_findings reads them too.
     """
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
@@ -741,7 +788,7 @@ def parse_local_review(text):
     if not isinstance(review.get("findings"), list) or not isinstance(state, dict) or not isinstance(coverage, dict):
         raise ValueError("the local review has no list `findings`, no `finding_state` or no `meta.coverage`")
     if state.get("complete") is not True or coverage.get("complete") is not True:
-        raise ValueError("the local review is not complete")
+        raise IncompleteReview(review_fields(review))
     return review
 
 
@@ -1762,6 +1809,8 @@ class Run:
         """Qodo's review of the snapshot `tree` of the work. Return the open findings at the threshold.
 
         The runner runs it, not the agent. NeedsHuman when it could not run or its output is not understood.
+        A result that is not complete is never read. A review without --full runs again with --full,
+        and one with --full runs again, up to LOCAL_REVIEW_FULL_TRIES tries with --full in all.
         """
         copy = self.review_copy(tree)
         if os.path.lexists(os.path.join(copy, ".qodo", "session-context.json")):
@@ -1771,24 +1820,56 @@ class Run:
         context = os.path.join(self.dir, "local-review-context.json")
         with open(context, "w", encoding="utf-8") as f:
             json.dump(local_context(self.issue, criteria, recent_work), f)
-        # The first review of a run is a full one, so that no result of an older run of this ticket counts.
-        command = local_review_command(self.issue["url"], context, full=number == 1)
         # Qodo gets the environment of the agent: no GitHub token. It finds its own login in the home directory.
         env = dict(GIT_ENV, **dict.fromkeys(TOKEN_NAMES))
-        started = time.time()
-        code, out, err = self.sh(command, cwd=copy, timeout=LOCAL_REVIEW_LIMIT_S, env=env)
-        seconds = time.time() - started
-        try:
-            review = parse_local_review(out)
-            if code != 0:
-                raise ValueError("exit code %d" % code)
-            blocking, flagged, dismissed, _ = sort_findings(review)
-            check_local_state(review, self.local_seen)
-        except ValueError as error:
-            raise NeedsHuman(
-                "the Qodo local review did not run, or the runner cannot read its result: %s %s"
-                % (error, err.strip()[-300:])
+        # The first review of a run is a full one, so that no result of an older run of this ticket counts.
+        full = number == 1
+        tries = full_tries = 0
+        while True:
+            tries += 1
+            full_tries += full
+            what = "local review %d, try %d, %s" % (number, tries, "with --full" if full else "without --full")
+            started = time.time()
+            code, out, err = self.sh(
+                local_review_command(self.issue["url"], context, full=full), cwd=copy, timeout=LOCAL_REVIEW_LIMIT_S, env=env
             )
+            seconds = time.time() - started
+            try:
+                try:
+                    review = parse_local_review(out)
+                except IncompleteReview as error:
+                    # A failed exit code is an error of qodo, also with a result that is not complete: no new try.
+                    if code != 0:
+                        raise ValueError("exit code %d, and %s" % (code, error)) from error
+                    raise
+                if code != 0:
+                    raise ValueError("exit code %d" % code)
+                # The same match as for each review: an id that an earlier review had as open must be in this result.
+                blocking, flagged, dismissed, _ = sort_findings(review)
+                check_local_state(review, self.local_seen)
+            except IncompleteReview as error:
+                # Not read at all: its findings do not go to local_seen, so none of them counts as open or fixed.
+                self.log("%s: %d seconds, not complete: %s" % (what, seconds, error.fields))
+                if full_tries >= LOCAL_REVIEW_FULL_TRIES:
+                    raise NeedsHuman(
+                        "the Qodo local review is not complete after %d tries with --full (%d tries in all). "
+                        "A review that is not complete is never read as clean. The last try: %s"
+                        % (full_tries, tries, error.fields)
+                    )
+                if full:
+                    wait = LOCAL_REVIEW_WAITS_S[min(full_tries, len(LOCAL_REVIEW_WAITS_S)) - 1]
+                    self.log("local review %d: the next try with --full starts after a wait of %s seconds" % (number, wait))
+                    time.sleep(wait)
+                full = True
+                continue
+            except ValueError as error:
+                self.log("%s: %d seconds, the runner cannot read the result: %s" % (what, seconds, error))
+                raise NeedsHuman(
+                    "the Qodo local review did not run, or the runner cannot read its result: %s %s"
+                    % (error, err.strip()[-300:])
+                )
+            self.log("%s: %d seconds, complete: %s" % (what, seconds, review_fields(review)))
+            break
         self.local_reviews = number  # only a review that ran counts
         try:  # the full result, for a person. The run does not need this file.
             with open(os.path.join(self.dir, "local-review-%d.json" % number), "w", encoding="utf-8") as f:

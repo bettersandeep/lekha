@@ -272,6 +272,21 @@ After each agent start the runner kills each process that the agent left behind.
 - The time limit is 10 minutes.
   One review took 8 to 51 seconds in the tests.
 - The first review of a run has `--full`, so that no result of an older run of the ticket counts.
+- A result is not complete when `finding_state.complete` or `meta.coverage.complete` is not `true`.
+  Such a result is never read: it is never clean, and none of its findings counts as open or as fixed.
+  The runner runs the review again (ticket #226: runs #219, #222 and #224 lost the work of the agent at the first partial result):
+  - A review without `--full` that is not complete runs again at once, with `--full`.
+    Its result goes through the same checks as each review: an id that an earlier review of the run had as open must be in it, or the run needs a human.
+  - A review with `--full` that is not complete runs again with `--full`, up to `LOCAL_REVIEW_FULL_TRIES` (3) tries with `--full` in all.
+    The waits between them are `LOCAL_REVIEW_WAITS_S`: 60 seconds, then 120 seconds. A test sets them to 0.
+  - Each try is a line of `run.log`: `local review <n>, try <k>, with --full` or `without --full`, the seconds, `complete` or `not complete`, and the fields
+    `meta.analysis.mode`, `meta.analysis.reason`, `finding_state.complete`, `meta.coverage.complete` and the `code` of each item of `warnings`.
+    A field that is not there shows as `null`.
+  - When the last try with `--full` is still not complete, the run ends `needs-human` with no commit.
+    The note names the number of tries with `--full`, the number of tries in all, and the fields of the last try.
+  - Only a result that is complete counts as a local review: it gets the number `<n>` and the file `local-review-<n>.json`.
+  - A time limit, an error of `qodo` or a result of an unknown shape does not run again. It needs a human at once, as below.
+    An exit code that is not 0 is an error of `qodo`, also when the output is a result that is not complete.
 - The findings have the same fields and the same words as the review record of a pull request, and the same rules apply.
   The threshold is an open finding with the level `action_required` or `remediation_recommended`.
 - When the review has findings at the threshold, they go to a file in `input/`, and the agent gets a round to fix them.
@@ -291,7 +306,7 @@ After each agent start the runner kills each process that the agent left behind.
   Only a finding that Qodo closed as `implemented` counts as fixed.
   A finding with a different closed status is counted under that word, for example `1 dismissed` or `1 outdated`.
   The titles of the open ones, of the open `informational` ones and of the `dismissed` ones are listed too.
-- The run needs a human, and there is no commit, when the review cannot run: an error of `qodo`, the time limit, a result that is not complete, or a result that the runner cannot read.
+- The run needs a human, and there is no commit, when the review cannot run: an error of `qodo`, the time limit, a result that is not complete after the last try, or a result that the runner cannot read.
   That includes a finding with no text `id`, an id in `finding_state.still_open` or `finding_state.introduced` that has no open finding in `findings`, and a finding that the review before had as open and that the next result does not list.
   A finding that an earlier review closed can be absent from a later result: Qodo leaves it out of an incremental review.
   It also needs a human when the clone has the file `.qodo/session-context.json`, because Qodo reads that file as context and the agent could write it.

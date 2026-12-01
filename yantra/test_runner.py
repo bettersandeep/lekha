@@ -1916,8 +1916,6 @@ class LocalFlowTest(unittest.TestCase):
             ((1, "", "error: unknown option '--nosuchflag'"), "unknown option"),
             ((0, "Nothing to report", ""), "no JSON object"),
             ((1, fixture("local-review-clean.json"), ""), "exit code 1"),  # HAND-MADE: a result with a failed exit code
-            ((0, json.dumps(dict(json.loads(fixture("local-review-clean.json")), finding_state={"complete": False})), ""),
-             "the local review is not complete"),
         ]
         for one, reason in cases:
             state, note, run = self.flow([one])
@@ -1929,6 +1927,125 @@ class LocalFlowTest(unittest.TestCase):
         state, note, run = self.flow([self.FOUND, (124, "", "timeout after 600 seconds")])
         self.assertEqual((state, self.steps), ("needs", self.ROUND * 2))
         self.assertIn(self.LINE % (1, 0, 1), self.comments[-1])  # what the first review found
+
+    # HAND-MADE from real answers, with the fields that ticket #226 quotes from the runs of #222 and #219:
+    # an incremental review with `finding_state.complete: false`, and a full one with `meta.coverage.complete: false`.
+    PARTIAL = (0, fixture("local-review-incremental-incomplete.json"), "")
+    NOT_COVERED = (0, fixture("local-review-full-incomplete.json"), "")
+
+    def no_waits(self):
+        """The waits between two tries with --full are 0 in a test. Return the list of the waits that the runner asked for."""
+        self.addCleanup(setattr, runner, "LOCAL_REVIEW_WAITS_S", runner.LOCAL_REVIEW_WAITS_S)
+        runner.LOCAL_REVIEW_WAITS_S = (0, 0)
+        waits = []
+        patch = unittest.mock.patch.object(runner.time, "sleep", side_effect=waits.append)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return waits
+
+    def log_lines(self, run, part):
+        with open(run.logpath, encoding="utf-8") as f:
+            return [line for line in f.read().splitlines() if part in line]
+
+    def test_the_waits_between_two_tries_with_full(self):
+        self.assertEqual((runner.LOCAL_REVIEW_FULL_TRIES, runner.LOCAL_REVIEW_WAITS_S), (3, (60, 120)))
+
+    def test_an_incremental_review_that_is_not_complete_runs_again_with_full(self):
+        waits = self.no_waits()
+        state, note, run = self.flow([self.FOUND, self.PARTIAL, self.FIXED])
+        self.assertEqual((state, run.starts), ("ready", 2))
+        self.assertEqual(self.steps, self.ROUND + ["agent", "local review", "local review", "commit", "push"])
+        self.assertEqual(["--full" in cmd for cmd, _, _, _ in self.qodo], [True, False, True])
+        self.assertEqual(waits, [])  # no wait before the try with --full after an incremental one
+        self.assertEqual(run.local_reviews, 2)  # the try that was not complete does not count as a review
+        self.assertEqual(self.contexts[2], self.contexts[1])  # the try with --full gets the same context
+        self.assertIn(self.LINE % (1, 1, 0), self.body)
+        tries = self.log_lines(run, "local review 2, try ")
+        self.assertEqual(len(tries), 2)
+        self.assertIn("local review 2, try 1, without --full: ", tries[0])
+        self.assertIn(
+            " seconds, not complete: meta.analysis.mode=\"incremental\" meta.analysis.reason=\"superseded\" "
+            "finding_state.complete=false meta.coverage.complete=true warnings=[\"finding_state_unavailable\"]",
+            tries[0],
+        )
+        self.assertIn("local review 2, try 2, with --full: ", tries[1])
+        self.assertIn(" seconds, complete: meta.analysis.mode=\"full\" meta.analysis.reason=\"delta_scope_unavailable\" "
+                      "finding_state.complete=true meta.coverage.complete=true warnings=null", tries[1])
+
+    def test_a_not_complete_review_never_reads_a_finding_as_fixed(self):
+        # The incremental result that is not complete calls the finding `implemented`. The full one has it open.
+        self.no_waits()
+        state, note, run = self.flow([self.FOUND, self.PARTIAL, self.STILL_OPEN])
+        self.assertEqual(state, "needs")
+        self.assertEqual(run.local_seen[MODULO]["attribution_status"], "pending")
+        for text in (self.body, self.comments[-1]):
+            self.assertIn(self.LINE % (1, 0, 1), text)
+        # The full result does not list the open finding: that is not "fixed" either.
+        state, note, run = self.flow([self.FOUND, self.PARTIAL, self.CLEAN])
+        self.assertEqual((state, self.steps), ("needs", self.ROUND * 2 + ["local review"]))
+        self.assertIn("does not list the finding(s) " + MODULO, note)
+        self.assertEqual(run.local_seen[MODULO]["attribution_status"], "pending")
+        # Only the partial result: the runner never reads it, so nothing counts as fixed.
+        state, note, run = self.flow([self.FOUND] + [self.PARTIAL] * 4)
+        self.assertEqual(state, "needs")
+        self.assertIn(self.LINE % (1, 0, 1), self.comments[-1])
+
+    def test_a_not_complete_review_is_never_read_as_clean(self):
+        # The result has no finding. Only `meta.coverage.complete` is false.
+        self.assertEqual(json.loads(self.NOT_COVERED[1])["findings"], [])
+        with self.assertRaises(runner.IncompleteReview):
+            runner.parse_local_review(self.NOT_COVERED[1])
+        waits = self.no_waits()
+        state, note, run = self.flow([self.NOT_COVERED, self.CLEAN])
+        self.assertEqual((state, self.steps), ("ready", self.ROUND + ["local review", "commit", "push"]))
+        self.assertEqual(["--full" in cmd for cmd, _, _, _ in self.qodo], [True, True])
+        self.assertEqual(waits, [0])
+
+    def test_three_full_reviews_that_are_not_complete_need_a_human(self):
+        waits = self.no_waits()
+        state, note, run = self.flow([self.NOT_COVERED] * 3)
+        self.assertEqual((state, self.steps), ("needs", self.ROUND + ["local review"] * 2))  # no commit, no push
+        self.assertEqual(["--full" in cmd for cmd, _, _, _ in self.qodo], [True] * 3)
+        self.assertEqual(waits, [0, 0])  # LOCAL_REVIEW_WAITS_S, set to 0 by the test
+        last = ("meta.analysis.mode=\"full\" meta.analysis.reason=\"full_review_requested\" "
+                "finding_state.complete=true meta.coverage.complete=false warnings=[]")
+        self.assertIn("the Qodo local review is not complete after 3 tries with --full (3 tries in all)", note)
+        self.assertIn("The last try: " + last, note)
+        self.assertIn("not complete after 3 tries with --full", self.comments[-1])
+        self.assertIn(last, self.comments[-1])
+        self.assertEqual(self.labels[-1], (13, "needs-human"))
+        self.assertEqual((run.local_reviews, run.local_last), (0, None))  # not read as a review
+        self.assertNotIn("Local review before the commit", self.comments[-1])
+        self.assertEqual(len(self.log_lines(run, " seconds, not complete: ")), 3)
+        self.assertEqual(len(self.log_lines(run, "the next try with --full starts after a wait of 0 seconds")), 2)
+        # After a fix round: one incremental try and three full tries, so 4 in all.
+        state, note, run = self.flow([self.FOUND, self.PARTIAL] + [self.NOT_COVERED] * 3)
+        self.assertEqual(state, "needs")
+        self.assertEqual(["--full" in cmd for cmd, _, _, _ in self.qodo], [True, False, True, True, True])
+        self.assertIn("not complete after 3 tries with --full (4 tries in all)", note)
+
+    def test_a_failed_exit_code_with_a_not_complete_result_does_not_run_again(self):
+        # HAND-MADE: qodo exits with an error after it printed a result that is not complete.
+        # That is an error of qodo: a human at once, and the complete result after it is never asked for.
+        waits = self.no_waits()
+        for failed in ((1, self.NOT_COVERED[1], "boom"), (1, self.PARTIAL[1], "boom")):
+            first = [failed] if failed[1] == self.NOT_COVERED[1] else [self.FOUND, failed]
+            state, note, run = self.flow(first + [self.CLEAN])
+            self.assertEqual(state, "needs")
+            self.assertEqual(len(self.qodo), len(first))  # no new try
+            self.assertIn("the Qodo local review did not run, or the runner cannot read its result", note)
+            self.assertIn("exit code 1, and the local review is not complete", note)
+            self.assertNotIn("commit", self.steps)
+            self.assertEqual(len(self.log_lines(run, " seconds, not complete: ")), 0)
+        self.assertEqual(waits, [])
+
+    def test_the_waits_come_from_the_setting(self):
+        self.no_waits()
+        runner.LOCAL_REVIEW_WAITS_S = (7, 11)
+        waits = []
+        with unittest.mock.patch.object(runner.time, "sleep", side_effect=waits.append):
+            self.flow([self.NOT_COVERED] * 3)
+        self.assertEqual(waits, [7, 11])
 
     def test_a_result_with_a_wrong_shape_needs_a_human_and_the_handoff_works(self):
         """HAND-MADE from real results: the tool did not give these shapes."""

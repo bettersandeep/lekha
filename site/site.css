@@ -73,12 +73,16 @@ h3 {
   margin-top: 20px;
   font-size: 1rem;
 }
+/* text-wrap: pretty keeps a last line of more than one word, where the browser has it. */
 header p {
   margin-top: 8px;
+  text-wrap: pretty;
 }
-.links a {
-  display: inline-block;
-  margin-right: 16px;
+/* The links have a gap between them, also when they wrap. */
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
 }
 .lead {
   font-size: 1.125rem;
@@ -104,13 +108,9 @@ img {
 }
 figcaption,
 .hint,
-.commit,
 .count {
   color: var(--dim);
   font-size: 0.875rem;
-}
-.commit {
-  font-size: 0.8125rem;
 }
 .count {
   margin-bottom: 4px;
@@ -149,19 +149,18 @@ button {
 button:hover {
   border-color: var(--link);
 }
-#run {
+/* "Run" and "Ask the Pi": one style, and a gap of 12px. */
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+#run,
+#pi {
   padding: 6px 20px;
   border-color: var(--link);
   background: var(--link);
   color: var(--back);
-  font-family: inherit;
-  font-weight: 600;
-}
-#pi {
-  padding: 6px 20px;
-  border-color: var(--link);
-  background: var(--back);
-  color: var(--link);
   font-family: inherit;
   font-weight: 600;
 }
@@ -207,10 +206,9 @@ td {
 #journey-body > * {
   margin-top: 12px;
 }
+/* The chart keeps its width: on a narrow screen its box scrolls, so the marks stay apart. */
 .chart svg {
   display: block;
-  max-width: 100%;
-  height: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--box);
@@ -310,7 +308,8 @@ details > .scroll {
   text-align: left;
   overflow-wrap: anywhere;
 }
-/* On a small screen the first screen holds the box, the buttons and the result of the SQL that runs on load. */
+/* On a small screen the first screen holds the lead, the box and the two buttons. */
+/* The line on the factory and the score line are smaller there. Each keeps one text size. */
 @media (max-width: 599px) {
   main {
     gap: 16px;
@@ -318,6 +317,10 @@ details > .scroll {
   }
   .lead {
     font-size: 1rem;
+  }
+  .made,
+  #score {
+    font-size: 0.875rem;
   }
   #result-title {
     margin-top: 12px;

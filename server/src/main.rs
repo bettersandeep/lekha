@@ -12,7 +12,9 @@ use lekha_server::{Config, serve};
 
 fn main() {
     // A panic message can hold text from a request. Print only the place.
+    // The time comes first: the time of the engine stops at the panic, before this message.
     std::panic::set_hook(Box::new(|info| {
+        lekha_server::note_panic();
         if let Some(place) = info.location() {
             let _ = writeln!(std::io::stderr(), "lekha-server: panic at {place}");
         }

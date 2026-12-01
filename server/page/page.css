@@ -55,12 +55,16 @@ h3 {
   margin-top: 20px;
   font-size: 1rem;
 }
+/* text-wrap: pretty keeps a last line of more than one word, where the browser has it. */
 header p {
   margin-top: 8px;
+  text-wrap: pretty;
 }
-.links a {
-  display: inline-block;
-  margin-right: 16px;
+/* The links have a gap between them, also when they wrap. */
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
 }
 .lead {
   font-size: 1.125rem;
@@ -161,12 +165,26 @@ td {
   text-align: left;
   overflow-wrap: anywhere;
 }
-/* The curl command. A long line scrolls inside the box, not the page. */
+/* The curl command. A long line wraps inside the box, with the padding on each side, so the box does not scroll. */
 pre {
   margin-top: 6px;
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--box);
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* On a small screen the first screen holds the lead, the box and the button. The same as site/site.css. */
+@media (max-width: 599px) {
+  main {
+    gap: 16px;
+    padding-top: 16px;
+  }
+  .lead {
+    font-size: 1rem;
+  }
+  .made {
+    font-size: 0.875rem;
+  }
 }

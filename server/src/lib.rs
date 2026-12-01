@@ -5,10 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -171,25 +172,66 @@ pub fn query_json(sql: &str) -> String {
 }
 
 /// `query_json`, with the time of the engine: from the start of the script to the end of its
-/// last statement. It does not count the read of the request, the JSON or the write.
-/// After a panic it is the time to the panic.
+/// last statement. It does not count the new database, its limits, the read of the request,
+/// the JSON or the write.
+/// After a panic it is the time from the start of the script to the panic (see `note_panic`).
 pub fn query_timed(sql: &str) -> (String, Duration) {
     // There is no time limit. The engine limits the nesting and the size of an expression,
     // and the two limits below bound the work and the memory of the `SELECT`s of a script
     // of MAX_BODY bytes. The first one is one budget for the whole script.
-    let outer = Instant::now();
-    let result = catch_unwind(|| {
-        let mut database = lekha::Database::new();
-        database.set_row_combination_limit(MAX_COMBINATIONS);
-        database.set_result_row_limit(MAX_ROWS);
-        let start = Instant::now();
-        let rows = database.execute_script(sql);
-        (rows, start.elapsed())
-    });
+    engine_timed(
+        || {
+            let mut database = lekha::Database::new();
+            database.set_row_combination_limit(MAX_COMBINATIONS);
+            database.set_result_row_limit(MAX_ROWS);
+            database
+        },
+        |database| database.execute_script(sql),
+    )
+}
+
+thread_local! {
+    /// The time of the newest panic of this thread, from `note_panic`.
+    static PANIC_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Notes the time of a panic of this thread. The panic hook of `main.rs` calls it first,
+/// before it writes the message, so the time of the engine after a panic stops at the panic.
+/// Without such a hook, the time of a panic runs to the end of the unwind.
+pub fn note_panic() {
+    PANIC_AT.with(|at| at.set(Some(Instant::now())));
+}
+
+/// Makes the database with `setup`, and times `script` on it. Each panic is caught.
+/// The time of a script that panics ends at the time of `note_panic`.
+fn engine_timed<D>(
+    setup: impl FnOnce() -> D,
+    script: impl FnOnce(&mut D) -> Result<Rows, lekha::Error>,
+) -> (String, Duration) {
+    let start = Cell::new(None);
+    PANIC_AT.with(|at| at.set(None));
+    // The closure holds a `Cell`, so the compiler cannot prove that it is unwind safe. After a
+    // panic, only `start` is read, and the database of the closure is dropped.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut database = setup();
+        let begin = Instant::now();
+        start.set(Some(begin));
+        let rows = script(&mut database);
+        (rows, begin.elapsed())
+    }));
     match result {
         Ok((rows, took)) => (result_json(Ok(rows)), took),
-        Err(panic) => (result_json(Err(panic)), outer.elapsed()),
+        Err(panic) => {
+            let end = PANIC_AT.with(Cell::take).unwrap_or_else(Instant::now);
+            (result_json(Err(panic)), panic_time(start.get(), end))
+        }
     }
+}
+
+/// The time of a script that panicked: from its start to `end`. Zero when the panic came
+/// before the script started.
+fn panic_time(start: Option<Instant>, end: Instant) -> Duration {
+    start.map_or(Duration::ZERO, |start| end.saturating_duration_since(start))
 }
 
 /// The header `Server-Timing` with the time of the engine, in milliseconds with 3 decimals.
@@ -896,6 +938,73 @@ mod tests {
         assert!(long > short, "{long:?} {short:?}");
     }
 
+    thread_local! {
+        /// When true, the hook of the tests waits before it writes the message of a panic.
+        static SLOW_MESSAGE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The step of `PAUSE` that a test puts in each part that the time must not count.
+    const PAUSE: Duration = Duration::from_millis(100);
+
+    /// The first step of the panic hook of `main.rs`: `note_panic`. Then the hook of the test
+    /// harness writes the message, after a wait of `PAUSE` on a thread with `SLOW_MESSAGE`.
+    fn hook_that_notes_the_panic() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let message = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                note_panic();
+                if SLOW_MESSAGE.get() {
+                    thread::sleep(PAUSE);
+                }
+                message(info);
+            }));
+        });
+    }
+
+    /// The time of the engine does not count the new database and its limits: a setup of
+    /// `PAUSE` is not in it.
+    #[test]
+    fn engine_time_does_not_count_the_database() {
+        let (body, took) = engine_timed(|| thread::sleep(PAUSE), |_| Ok(vec![]));
+        assert_eq!(body, r#"{"ok":true,"rows":[]}"#);
+        assert!(took < PAUSE, "{took:?}");
+    }
+
+    /// After a panic, the time runs from the start of the script to the panic. The setup
+    /// before it and the message of the panic after it each take `PAUSE`, and the time has
+    /// neither.
+    #[test]
+    fn engine_time_of_a_panic_stops_at_the_panic() {
+        hook_that_notes_the_panic();
+        SLOW_MESSAGE.set(true);
+        let (body, took) = engine_timed(
+            || thread::sleep(PAUSE),
+            |_| -> Result<Rows, lekha::Error> {
+                thread::sleep(PAUSE);
+                panic!("a test panic");
+            },
+        );
+        SLOW_MESSAGE.set(false);
+        assert_eq!(
+            body,
+            r#"{"ok":false,"error":"the engine stopped on this input"}"#
+        );
+        assert!(took >= PAUSE, "{took:?}");
+        assert!(took < PAUSE * 2, "{took:?}");
+    }
+
+    /// The time of a panic is from the start of the script to the panic, and zero when the
+    /// script did not start.
+    #[test]
+    fn panic_time_is_from_the_start_of_the_script() {
+        let start = Instant::now();
+        let end = start + Duration::from_micros(250);
+        assert_eq!(panic_time(Some(start), end), Duration::from_micros(250));
+        assert_eq!(panic_time(None, end), Duration::ZERO);
+        assert_eq!(panic_time(Some(end), start), Duration::ZERO);
+    }
+
     const PAGE_ROUTES: [(&str, &str, &str); 3] = [
         ("/", "text/html; charset=utf-8", PAGE_HTML),
         ("/page.css", "text/css; charset=utf-8", PAGE_CSS),
@@ -1024,8 +1133,8 @@ mod tests {
         for part in [
             "const match = /(?:^|,)\\s*engine;dur=(\\d+\\.\\d{3})\\s*(?:,|$)/.exec(header ?? \"\");",
             "return { answer, ms, engine: engineTime(response.headers.get(\"Server-Timing\")) };",
-            "const took = engine === null ? \"\" : ` The engine took ${engine} ms.`;",
-            "return `Answered by the Raspberry Pi.${took} The whole request took ${ms} ms.`;",
+            "const took = engine === null ? \"\" : ` The engine took ${engine}\\u00a0ms.`;",
+            "return `Answered by the Raspberry Pi.${took} The whole request took ${wholeTime(ms, engine)}\\u00a0ms.`;",
             "parts.push(paragraph(\"hint source\", timeNote(engine, ms)));",
             "show(reply.answer, reply.ms, reply.engine);",
         ] {
@@ -1039,6 +1148,58 @@ mod tests {
             "document.write",
         ] {
             assert!(!PAGE_JS.contains(part), "{part}");
+        }
+    }
+
+    /// Each time has the digits of its clock: the time of the engine is the text of the header,
+    /// with 3 decimals, and the whole request is a time of the browser, with 1 decimal. The
+    /// whole time is never shown lower than the time of the engine.
+    #[test]
+    fn page_shows_each_time_with_the_digits_of_its_clock() {
+        for part in [
+            "const ms = performance.now() - start;",
+            "function wholeTime(ms, engine) {\n  \
+             const tenths = engine === null ? 0 : Math.ceil(Math.round(Number(engine) * 1000) / 100);\n  \
+             return Math.max(ms, tenths / 10).toFixed(1);\n}",
+        ] {
+            assert!(PAGE_JS.contains(part), "{part}");
+        }
+        assert!(!PAGE_JS.contains("Math.round(performance.now()"));
+        assert!(!PAGE_JS.contains("toFixed(3)"));
+        // The whole time and its unit are never on two lines, and nor is the time of the
+        // engine or the limit of the size.
+        assert_eq!(PAGE_JS.matches("\\u00a0ms.`").count(), 2);
+        assert!(PAGE_JS.contains("\\u00a0bytes`"));
+        assert!(PAGE_JS.contains("\\u00a0seconds`"));
+        assert!(!PAGE_JS.contains(" ms."));
+    }
+
+    /// At 390 pixels the curl command wraps inside its box, with the padding on each side, the
+    /// two links have a gap, and the first screen holds the box and the button.
+    #[test]
+    fn page_fits_a_small_screen() {
+        // The rule of the curl command. Two lists of selectors before it also end with `pre`.
+        let pre = between(PAGE_CSS, "so the box does not scroll. */\npre {", "}");
+        assert_eq!(pre.len(), 1);
+        for part in [
+            "padding: 8px 12px;",
+            "white-space: pre-wrap;",
+            "overflow-wrap: anywhere;",
+        ] {
+            assert!(pre[0].contains(part), "{part}");
+        }
+        assert!(!pre[0].contains("overflow-x"));
+        let links = "\n.links {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px 16px;\n}";
+        assert!(PAGE_CSS.contains(links));
+        assert!(!PAGE_CSS.contains(".links a"));
+        let at = PAGE_CSS.find("@media (max-width: 599px) {").unwrap();
+        let small = &PAGE_CSS[at..];
+        for part in [
+            "padding-top: 16px;",
+            ".lead {\n    font-size: 1rem;",
+            ".made {\n    font-size: 0.875rem;",
+        ] {
+            assert!(small.contains(part), "{part}");
         }
     }
 
@@ -1254,21 +1415,23 @@ mod tests {
         assert_eq!(made(PAGE_HTML), made(site));
         // The lead of this page: what a person can do, where the engine runs, the time, and
         // the rule.
+        // A space that does not break keeps each number with its unit, and the last two words
+        // on one line.
         assert_eq!(
             between(PAGE_HTML, "<p class=\"lead\">", "</p>")[0],
-            "Type SQL and get an answer, with no install. A Raspberry Pi 5 with 8 GB in the \
-             project owner's home serves this page and runs each script, and each answer shows \
-             how long the engine took. lekha gives the same answer as SQLite, and when it cannot \
-             answer, it says so and never guesses."
+            "Type SQL and get an answer, with no install. A Raspberry Pi&nbsp;5 with 8&nbsp;GB in \
+             the project owner's home serves this page and runs each script, and each answer \
+             shows how long the engine took. lekha gives the same answer as SQLite, and when it \
+             cannot answer, it says so and never&nbsp;guesses."
         );
         // The lead of the project page names both places where the engine runs.
         assert_eq!(
             between(site, "<p class=\"lead\">", "</p>")[0],
             "Type SQL and get an answer, with no install. The engine runs in two places: in your \
-             browser for \"Run\", and on a Raspberry Pi 5 with 8 GB in the project owner's home, \
-             which serves each \"Ask the Pi\". Each answer shows how long the engine took. lekha \
-             gives the same answer as SQLite, and when it cannot answer, it says so and never \
-             guesses."
+             browser for \"Run\", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB in the project \
+             owner's home, which serves each \"Ask the Pi\". Each answer shows how long the \
+             engine took. lekha gives the same answer as SQLite, and when it cannot answer, it \
+             says so and never&nbsp;guesses."
         );
         // Each name is there one time.
         let mut names: Vec<String> = examples(works)

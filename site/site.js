@@ -13,33 +13,52 @@ const compiled = fetch("lekha.wasm")
 let engine = null;
 let newest = 0; // The number of the newest run.
 
-// Returns { ok: true, rows } or { ok: false, error }.
-// When the engine ran, the answer also has engineMs: the milliseconds of the call of `run` of
-// lekha.wasm, which runs the script and writes the JSON of the answer.
-// The browser rounds performance.now(), for example to 0.1 ms or to 1 ms, so a short script can give 0.
+// One run of the script in the engine, in three calls of lekha.wasm:
+// `load` copies the script and makes a new database with the two limits, `run` runs the statements,
+// and `take_answer` writes the JSON of the answer and frees the database.
+// engineMs is the time of `run` alone: from the start of the script to the end of its last statement,
+// as the Pi measures it. It is not there when the script did not run.
+function call(bytes) {
+  const { memory, alloc, dealloc, load, run, take_answer: takeAnswer } = engine;
+  const input = alloc(bytes.length);
+  new Uint8Array(memory.buffer, input, bytes.length).set(bytes);
+  const ready = load(input, bytes.length);
+  dealloc(input, bytes.length);
+  let engineMs;
+  if (ready === 1) {
+    const start = performance.now();
+    run();
+    engineMs = performance.now() - start;
+  }
+  const packed = takeAnswer();
+  const output = Number(packed >> 32n);
+  const length = Number(packed & 0xffffffffn);
+  const json = new TextDecoder().decode(new Uint8Array(memory.buffer, output, length));
+  dealloc(output, length);
+  const answer = JSON.parse(json);
+  return engineMs === undefined ? answer : { ...answer, engineMs };
+}
+
+// Returns { ok: true, rows } or { ok: false, error }, and engineMs when the engine ran (see call).
+// The first call of a new instance is slow: the browser prepares the code of the module on its first use.
+// So a new instance runs the script once with no time, and the answer and its time come from the second run.
 async function execute(text) {
   const bytes = new TextEncoder().encode(text);
   if (bytes.length > MAX_SQL) {
-    return { ok: false, error: `The SQL is longer than ${MAX_SQL} bytes.` };
+    return { ok: false, error: `The SQL is longer than ${MAX_SQL}\u00a0bytes.` };
   }
+  let fresh = false;
   try {
-    engine ??= (await WebAssembly.instantiate(await compiled)).exports;
+    if (engine === null) {
+      engine = (await WebAssembly.instantiate(await compiled)).exports;
+      fresh = true;
+    }
   } catch (error) {
     return { ok: false, error: `The engine did not load: ${error.message}` };
   }
-  const { memory, alloc, dealloc, run } = engine;
   try {
-    const input = alloc(bytes.length);
-    new Uint8Array(memory.buffer, input, bytes.length).set(bytes);
-    const start = performance.now();
-    const packed = run(input, bytes.length);
-    const engineMs = performance.now() - start;
-    dealloc(input, bytes.length);
-    const output = Number(packed >> 32n);
-    const length = Number(packed & 0xffffffffn);
-    const json = new TextDecoder().decode(new Uint8Array(memory.buffer, output, length));
-    dealloc(output, length);
-    return { ...JSON.parse(json), engineMs };
+    if (fresh) call(bytes); // The warm-up. Its answer and its time are not shown.
+    return call(bytes);
   } catch (error) {
     // A panic of the engine is a trap. The next run gets a new instance.
     engine = null;
@@ -69,7 +88,7 @@ function engineTime(header) {
 
 // Sends the SQL to the engine on the Raspberry Pi.
 // Returns { answer, ms, engine } with an answer in the form of execute(), the milliseconds of the
-// whole request and the time of the engine on the Pi (null when the header is missing),
+// whole request as the browser measured them, and the time of the engine on the Pi (null when the header is missing),
 // or { reason } when the Pi did not answer.
 // The body is a string, so the request is a simple CORS request with no preflight.
 async function askPi(text) {
@@ -91,7 +110,7 @@ async function askPi(text) {
     });
     if (response.status !== 200) return { reason: `the status was ${response.status}` };
     const body = await response.text();
-    const ms = Math.round(performance.now() - start);
+    const ms = performance.now() - start;
     let answer;
     try {
       answer = JSON.parse(body);
@@ -101,7 +120,7 @@ async function askPi(text) {
     if (!isAnswer(answer)) return { reason: "the response was not in the expected form" };
     return { answer, ms, engine: engineTime(response.headers.get("Server-Timing")) };
   } catch (error) {
-    if (late) return { reason: `no answer in ${PI_TIMEOUT_MS / 1000} seconds` };
+    if (late) return { reason: `no answer in ${PI_TIMEOUT_MS / 1000}\u00a0seconds` };
     return { reason: `the request failed (${error.message})` };
   } finally {
     clearTimeout(timer);
@@ -150,11 +169,21 @@ function show(answer, note) {
   result.replaceChildren(...parts);
 }
 
+// The whole time of a run or a request, in ms of the clock of the browser, with 1 decimal: that clock moves in
+// steps of 0.1 ms or more. `engine` is the time of the engine of the same answer as text, or null.
+// The whole time is never shown lower than it: the step of the clock can make a whole time measure short.
+function wholeTime(ms, engine) {
+  const tenths = engine === null ? 0 : Math.ceil(Math.round(Number(engine) * 1000) / 100);
+  return Math.max(ms, tenths / 10).toFixed(1);
+}
+
 // The line below an answer: who answered, the time of the engine, and the time of the whole run or request.
 // Without a time of the engine, only the whole time. The Pi and the browser have the same form, so a visitor can compare.
+// `engine` is text with the digits of its clock: 1 decimal in the browser, 3 from Server-Timing of the Pi.
+// A space that does not break keeps each number on the line of its unit.
 function timeNote(who, engine, whole, ms) {
-  const took = engine === null ? "" : ` The engine took ${engine} ms.`;
-  return `Answered by ${who}.${took} The whole ${whole} took ${ms} ms.`;
+  const took = engine === null ? "" : ` The engine took ${engine}\u00a0ms.`;
+  return `Answered by ${who}.${took} The whole ${whole} took ${wholeTime(ms, engine)}\u00a0ms.`;
 }
 
 // Runs the SQL in the engine of the browser.
@@ -163,10 +192,10 @@ async function run() {
   const number = ++newest;
   const start = performance.now();
   const answer = await execute(sql.value);
-  const ms = Math.round(performance.now() - start);
+  const ms = performance.now() - start;
   // An older run that ends late does not replace the answer of a newer run.
   if (number !== newest) return false;
-  const engine = typeof answer.engineMs === "number" ? answer.engineMs.toFixed(3) : null;
+  const engine = typeof answer.engineMs === "number" ? answer.engineMs.toFixed(1) : null;
   show(answer, timeNote("your browser", engine, "run", ms));
   return true;
 }
@@ -209,6 +238,7 @@ for (const button of document.querySelectorAll(".examples button")) {
 // score.json comes from make_map.py: the run of the test files in this repo.
 // The line leads with the whole suite. It calls each counted thing a record, and one sentence says what a record is:
 // a record of the harness is a query with its expected rows, or a statement that must work or must fail.
+// The line has one text size. A space that does not break keeps each number with its unit, and the last two words together.
 Promise.all(
   ["fullsuite.json", "score.json"].map((name) =>
     fetch(name).then((response) => {
@@ -219,39 +249,34 @@ Promise.all(
 )
   .then(([suite, score]) => {
     const count = (n) => n.toLocaleString("en-US");
-    const percent = (part) => ((100 * part.passed) / part.applicable).toFixed(2);
+    const percent = (part, digits) => ((100 * part.passed) / part.applicable).toFixed(digits);
     const link = (path, text) => {
       const a = document.createElement("a");
       a.href = `https://github.com/bettersandeep/lekha/${path}`;
       a.textContent = text;
       return a;
     };
-    const small = (...parts) => {
-      const note = document.createElement("small");
-      note.className = "commit";
-      note.append(...parts);
-      return note;
-    };
-    // The deployment measured only the repo's test files, at this commit. So the commit follows that score
-    // only. The counts of the whole suite are the checked-in tests/slt/fullsuite.txt, with no commit of their
-    // measurement, so their note links to that file at this commit.
+    // Each score names where its numbers come from.
+    // The build of this page ran the test files of this repo at its commit, so that score links to the commit.
+    // The runner measured the whole suite on a ticket before, and wrote tests/slt/fullsuite.txt. So that score
+    // links to the history of the file up to this commit: its newest change is the measurement.
     const commit = encodeURIComponent(score.generated_from_commit);
-    const measured = small(" (measured at commit ", link(`commit/${commit}`, score.generated_from_commit.slice(0, 7)), ")");
-    const source = small(
-      "The counts of the whole suite are the ones of ",
-      link(`blob/${commit}/tests/slt/fullsuite.txt`, "tests/slt/fullsuite.txt"),
-      ".",
-    );
     document
       .getElementById("score")
       .append(
-        `${count(suite.passed)} of ${count(suite.applicable)} records of SQLite's whole test suite give SQLite's answer: ${percent(suite)}%, ` +
-          `in ${count(suite.files)} of its ${count(suite.suite_files)} files. ` +
-          `In the test files of this repo: ${count(score.passed)} of ${count(score.applicable)} records, ${percent(score)}%`,
-        measured,
-        ". A record is a query with its expected rows, or a statement that must work or must fail. ",
-        source,
+        `SQLite's whole test suite: ${count(suite.passed)} of ${count(suite.applicable)}\u00a0records give SQLite's answer, ` +
+          `${percent(suite, 2)}%, in ${count(suite.files)} of its ${count(suite.suite_files)}\u00a0files, `,
+        link(`commits/${commit}/tests/slt/fullsuite.txt`, "measured by the runner"),
+        `. The test files of this repo: ${count(score.passed)} of ${count(score.applicable)}\u00a0records, ${percent(score, 1)}%, `,
+        link(`commit/${commit}`, `measured at the build of ${score.generated_from_commit.slice(0, 7)}`),
+        ". A record is a query with its expected rows, or a statement that must work or must\u00a0fail.",
       );
+    // The caption of the score map gives the number of files of the map.
+    if (Number.isSafeInteger(score.files) && score.files > 0) {
+      const files = score.files === 1 ? "1\u00a0test file" : `${count(score.files)}\u00a0test files`;
+      document.getElementById("map-files").textContent =
+        `One square for each record of the ${files} of this repo, in file order.`;
+    }
   })
   .catch((error) => {
     console.error(error);
@@ -270,6 +295,7 @@ Promise.all(
   const POST_START = "https://github.com/qodo-hackathon/"; // A post is a link only when its address starts with this.
   const CHART_WIDTH = 652; // The width of the map in site.css.
   const CHART_MIN_WIDTH = 280;
+  const MIN_STEP = 6; // The pixels of one merge in the chart, at least. A mark of 4 pixels and a gap of 2.
   const body = document.getElementById("journey-body");
   const count = (n) => n.toLocaleString("en-US");
   const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -389,18 +415,22 @@ Promise.all(
     else if (change !== null) tail = `, ${count(-change)} fewer than before`;
     const records = measure.startsWith("added") ? "more records are" : "fewer records are";
     const note = measure === "" ? "" : ` This merge ${measure}, so ${records} counted.`;
-    return `Pull request #${merge.pr}${title}. ${count(merge.passed)} records pass${tail}.${note}`;
+    return `Pull request #${merge.pr}${title}. ${count(merge.passed)}\u00a0records pass${tail}.${note}`;
   }
 
-  // Draws the chart for a width in pixels. One unit of the SVG is one pixel, so the text keeps its size.
-  function chart(merges, width) {
+  // Draws the chart for a space in pixels. One unit of the SVG is one pixel, so the text keeps its size.
+  // Each merge has MIN_STEP pixels at least, so the chart can be wider than the space. Then its box scrolls.
+  // Each mark is at most `half` from its middle, so two marks next to each other have a gap of 2 pixels at least.
+  function chart(merges, space) {
     const height = 220;
     const left = 56;
     const right = 12;
     const top = 18;
     const bottom = 28;
     const most = Math.max(...merges.map((merge) => merge.passed));
-    const step = (width - left - right) / merges.length;
+    const step = Math.max(MIN_STEP, (space - left - right) / merges.length);
+    const width = Math.ceil(left + right + step * merges.length);
+    const half = Math.min(6, (step - 2) / 2);
     const fixed = (n) => String(Math.round(n * 10) / 10);
     const x = (i) => fixed(left + (i + 0.5) * step);
     // When each count is 0, the line is at the bottom.
@@ -426,10 +456,11 @@ Promise.all(
 
     // The axes. The marks have the same numbers, so a screen reader does not need this part.
     const axes = svg("g", { "aria-hidden": "true" });
+    // A label ends 10 pixels left of the line, and the first mark starts right of the line, so they never touch.
     for (const passed of most === 0 ? [0] : [0, most]) {
       axes.append(
         svg("line", { class: "axis", x1: left, x2: width - right, y1: y(passed), y2: y(passed) }),
-        svg("text", { x: left - 8, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed)),
+        svg("text", { x: left - 10, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed)),
       );
     }
     axes.append(svg("text", { x: left, y: height - 9 }, `#${first.pr}`));
@@ -455,11 +486,14 @@ Promise.all(
       );
       if (measure[i] !== "") {
         // A full square, also when the sum went up: the measure changed, so this is not a gain of the engine.
-        mark.append(svg("path", { class: "measure", d: `M${x(i)} ${y(merge.passed)}m-5 -5h10v10h-10z` }));
+        const s = fixed(Math.min(5, half));
+        const side = fixed(2 * Math.min(5, half));
+        mark.append(svg("path", { class: "measure", d: `M${x(i)} ${y(merge.passed)}m-${s} -${s}h${side}v${side}h-${side}z` }));
       } else if (delta[i] !== null && delta[i] > 0) {
-        mark.append(svg("path", { class: "up", d: `M${x(i)} ${y(merge.passed)}m0 -6l6 6l-6 6l-6 -6z` }));
+        const d = fixed(half);
+        mark.append(svg("path", { class: "up", d: `M${x(i)} ${y(merge.passed)}m0 -${d}l${d} ${d}l-${d} ${d}l-${d} -${d}z` }));
       } else {
-        mark.append(svg("circle", { class: "flat", cx: x(i), cy: y(merge.passed), r: 2.5 }));
+        mark.append(svg("circle", { class: "flat", cx: x(i), cy: y(merge.passed), r: fixed(Math.min(2.5, half)) }));
       }
       root.append(mark);
     });
@@ -467,9 +501,13 @@ Promise.all(
   }
 
   // The chart with its text. It draws again when the width of the page changes.
+  // On a narrow screen the chart is wider than its box, and the box scrolls. The keyboard can reach it.
   function chartFigure(merges) {
     const figure = html("figure", undefined, "chart");
-    const holder = html("div");
+    const holder = html("div", undefined, "scroll");
+    holder.tabIndex = 0;
+    holder.setAttribute("role", "region");
+    holder.setAttribute("aria-label", "The chart. The box scrolls when the chart is wider than the screen.");
     const first = merges[0];
     const last = merges[merges.length - 1];
     // The text of the square is there only when the file has the fields of the measure.
@@ -495,11 +533,11 @@ Promise.all(
     figure.append(holder, caption);
     let drawn = 0;
     const draw = () => {
-      const space = Math.floor(holder.clientWidth) || CHART_WIDTH;
-      const width = Math.max(CHART_MIN_WIDTH, Math.min(CHART_WIDTH, space));
-      if (width === drawn) return;
-      drawn = width;
-      holder.replaceChildren(chart(merges, width));
+      const box = Math.floor(holder.clientWidth) || CHART_WIDTH;
+      const space = Math.max(CHART_MIN_WIDTH, Math.min(CHART_WIDTH, box));
+      if (space === drawn) return;
+      drawn = space;
+      holder.replaceChildren(chart(merges, space));
     };
     return { figure, draw, holder };
   }

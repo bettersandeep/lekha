@@ -36,11 +36,15 @@ def render(text, commit):
         raise ValueError("the map file has no record")
     score = {
         "file": ", ".join(files),
+        "files": len(files),
         "passed": sum(cells),
         "applicable": len(cells),
         "generated_from_commit": commit,
     }
-    caption = f"lekha: {score['passed']:,} of {len(cells):,} SQLite test queries answered correctly"
+    # The harness counts records: a query with its expected rows, or a statement that must work or must fail.
+    # The page and the caption of the map say records too.
+    files_text = "1 test file" if len(files) == 1 else f"{len(files):,} test files"
+    caption = f"lekha: {score['passed']:,} of {len(cells):,} records pass, in {files_text}"
     rows = -(-len(cells) // COLUMNS)
     width, height = COLUMNS * PITCH + 2 * MARGIN, TOP + rows * PITCH + MARGIN
     # One green area for all the squares, then the squares that fail, then the gaps as lines on top.

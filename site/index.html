@@ -13,7 +13,7 @@
 <main>
 <header>
 <h1>lekha</h1>
-<p class="lead">Type SQL and get an answer, with no install. The engine runs in two places: in your browser for "Run", and on a Raspberry Pi 5 with 8 GB in the project owner's home, which serves each "Ask the Pi". Each answer shows how long the engine took. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>
+<p class="lead">Type SQL and get an answer, with no install. The engine runs in two places: in your browser for "Run", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB in the project owner's home, which serves each "Ask the Pi". Each answer shows how long the engine took. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never&nbsp;guesses.</p>
 <p class="made">AI coding agents wrote the code, in a <a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> named yantra.</p>
 <p id="score"></p>
 <p class="links"><a href="https://github.com/bettersandeep/lekha">Source on GitHub</a> <a href="https://github.com/bettersandeep/lekha/blob/main/AGENTS.md">Rules for the agents</a></p>
@@ -22,7 +22,7 @@
 <h2 id="try">Try it</h2>
 <label for="sql">SQL script: one statement, or more with a ; between them</label>
 <textarea id="sql" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10</textarea>
-<p><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> <button id="pi" type="button">Ask the Pi</button></p>
+<p class="buttons"><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> <button id="pi" type="button">Ask the Pi</button></p>
 <p class="hint">"Ask the Pi" runs it on a Raspberry Pi.</p>
 <h3 id="result-title">Result</h3>
 <div id="result" role="status" aria-labelledby="result-title"></div>
@@ -51,7 +51,7 @@
 <div class="map" tabindex="0" role="region" aria-label="The score map. The box scrolls.">
 <img src="score-map.svg" alt="The score map: one square for each test record, green when lekha gives the same answer as SQLite.">
 </div>
-<figcaption>One square for each record of SQLite's test file, in file order. A green square passes. An amber square fails. Scroll the box to see all of them.</figcaption>
+<figcaption><span id="map-files">One square for each record of the test files of this repo, in file order.</span> A green square passes. An amber square fails. Scroll the box to see all of them.</figcaption>
 </figure>
 <section class="journey" aria-labelledby="journey">
 <h2 id="journey">How the score grew</h2>

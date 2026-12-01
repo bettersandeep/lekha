@@ -4,6 +4,8 @@ No check runs site.js or opens the page, so this test reads the files as text.
 It fixes that a text is in the code. It does not fix what the page draws.
 """
 
+import math
+import re
 import unittest
 from pathlib import Path
 
@@ -64,7 +66,10 @@ class PageOrderTest(unittest.TestCase):
     def test_the_score_map_keeps_its_text_alternative_and_its_caption(self):
         figure = INDEX_HTML[INDEX_HTML.index("<figure>") : INDEX_HTML.index("</figure>")]
         self.assertIn('<img src="score-map.svg" alt="The score map: ', figure)
-        self.assertIn("<figcaption>One square for each record of SQLite's test file", figure)
+        self.assertIn(
+            '<figcaption><span id="map-files">One square for each record of the test files of this repo, in file order.</span>',
+            figure,
+        )
 
     def test_the_score_map_is_in_a_box_of_360_pixels_at_most_that_scrolls(self):
         figure = INDEX_HTML[INDEX_HTML.index("<figure>") : INDEX_HTML.index("</figure>")]
@@ -83,10 +88,10 @@ class PageOrderTest(unittest.TestCase):
     def test_the_lead_names_both_places_of_the_engine_and_a_line_names_the_factory(self):
         self.assertIn(
             '<p class="lead">Type SQL and get an answer, with no install. '
-            'The engine runs in two places: in your browser for "Run", and on a Raspberry Pi 5 with 8 GB '
+            'The engine runs in two places: in your browser for "Run", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB '
             "in the project owner's home, which serves each \"Ask the Pi\". "
             "Each answer shows how long the engine took. "
-            "lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>\n"
+            "lekha gives the same answer as SQLite, and when it cannot answer, it says so and never&nbsp;guesses.</p>\n"
             '<p class="made">AI coding agents wrote the code, in a '
             '<a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> '
             "named yantra.</p>\n",
@@ -102,54 +107,66 @@ def between(text, start, end):
 
 class FirstScreenTest(unittest.TestCase):
     def score_line(self):
-        """The text of the score line in site.js, from its first number to the note on the whole suite."""
-        start = SITE_JS.index("`${count(suite.passed)} of ${count(suite.applicable)}")
-        return SITE_JS[start : SITE_JS.index("source,", start)]
+        """The text of the score line in site.js: the parts of its append, from the whole suite to the record."""
+        start = SITE_JS.index("`SQLite's whole test suite: ")
+        end = SITE_JS.index("\n      );", start)
+        return SITE_JS[start:end]
 
-    def test_the_score_line_leads_with_the_whole_suite_and_keeps_the_commit_in_smaller_text(self):
+    def test_the_score_line_leads_with_the_whole_suite(self):
         line = self.score_line()
         self.assertTrue(
             line.startswith(
-                "`${count(suite.passed)} of ${count(suite.applicable)} records of SQLite's whole test suite "
-                "give SQLite's answer: ${percent(suite)}%, `"
+                "`SQLite's whole test suite: ${count(suite.passed)} of ${count(suite.applicable)}\\u00a0records "
+                "give SQLite's answer, ` +\n"
+                "          `${percent(suite, 2)}%, in ${count(suite.files)} of its ${count(suite.suite_files)}\\u00a0files, `,"
             ),
             line,
         )
-        self.assertIn("`in ${count(suite.files)} of its ${count(suite.suite_files)} files. `", line)
         self.assertIn(
-            "`In the test files of this repo: ${count(score.passed)} of ${count(score.applicable)} records, "
-            "${percent(score)}%`",
+            "`. The test files of this repo: ${count(score.passed)} of ${count(score.applicable)}\\u00a0records, "
+            "${percent(score, 1)}%, `,",
             line,
         )
         self.assertLess(line.index("suite.passed"), line.index("score.passed"))
         self.assertIn('["fullsuite.json", "score.json"].map(', SITE_JS)
-        self.assertIn("const percent = (part) => ((100 * part.passed) / part.applicable).toFixed(2);", SITE_JS)
-        self.assertIn('note.className = "commit";', SITE_JS)
-        self.assertIn('document.createElement("small")', SITE_JS)
+        self.assertIn("const percent = (part, digits) => ((100 * part.passed) / part.applicable).toFixed(digits);", SITE_JS)
         self.assertNotIn("Score: ", SITE_JS)
 
-    def test_the_commit_follows_only_the_score_of_the_repo_files(self):
-        # The deployment runs the repo's test files at its commit. The counts of the whole suite are the
-        # checked-in tests/slt/fullsuite.txt, so the commit does not stand after both scores, and the note on
-        # the whole suite names that file.
+    def test_the_score_of_the_repo_files_has_1_decimal_and_the_whole_suite_2(self):
+        # 94.4%, as before #222. The whole suite keeps the 2 decimals of #222: 98.31%.
         line = self.score_line()
-        self.assertNotIn("Measured at commit", SITE_JS)
-        self.assertIn('small(" (measured at commit ", link(`commit/${commit}`, score.generated_from_commit.slice(0, 7)), ")")', SITE_JS)
-        repo_score = line.index("In the test files of this repo: ")
-        self.assertLess(repo_score, line.index("measured,"))
-        self.assertLess(line.index("measured,"), line.index('". A record is a query'))
-        self.assertNotIn("measured,", line[:repo_score])
-        self.assertIn('"The counts of the whole suite are the ones of ",', SITE_JS)
-        self.assertIn('link(`blob/${commit}/tests/slt/fullsuite.txt`, "tests/slt/fullsuite.txt"),', SITE_JS)
-        end = SITE_JS.index("source,", SITE_JS.index("In the test files of this repo: ")) + len("source,")
-        self.assertTrue(SITE_JS[end:].lstrip().startswith(");"), SITE_JS[end : end + 40])
+        self.assertEqual(line.count("${percent(score, 1)}%"), 1)
+        self.assertEqual(line.count("${percent(suite, 2)}%"), 1)
+        self.assertEqual(line.count("percent("), 2)
+
+    def test_each_score_links_to_where_its_numbers_come_from(self):
+        line = self.score_line()
+        # The whole suite: the history of tests/slt/fullsuite.txt up to the commit of the build. The runner wrote it.
+        whole = 'link(`commits/${commit}/tests/slt/fullsuite.txt`, "measured by the runner"),'
+        # The test files of this repo: the build of the page ran them at its commit.
+        repo = "link(`commit/${commit}`, `measured at the build of ${score.generated_from_commit.slice(0, 7)}`),"
+        self.assertIn(whole, line)
+        self.assertIn(repo, line)
+        self.assertLess(line.index("suite.suite_files"), line.index(whole))
+        self.assertLess(line.index(whole), line.index("score.passed"))
+        self.assertLess(line.index("${percent(score, 1)}%"), line.index(repo))
+        self.assertLess(line.index(repo), line.index('". A record is a query'))
+        self.assertIn("const commit = encodeURIComponent(score.generated_from_commit);", SITE_JS)
+        self.assertEqual(line.count("link("), 2)
+        self.assertIn("a.href = `https://github.com/bettersandeep/lekha/${path}`;", SITE_JS)
+
+    def test_the_score_line_keeps_one_text_size(self):
+        # No <small> and no rule of a smaller text inside the line.
+        self.assertNotIn('createElement("small")', SITE_JS)
+        self.assertNotIn(".commit", SITE_CSS)
+        self.assertNotIn("<small", INDEX_HTML)
 
     def test_the_score_line_calls_them_records_and_says_what_a_record_is(self):
         # The count has each record of the harness: a query, and also a `statement ok` or a
         # `statement error`. So the line does not call them test queries or SQL statements.
         line = self.score_line()
-        self.assertEqual(line.count(" records"), 2)
-        self.assertIn('". A record is a query with its expected rows, or a statement that must work or must fail. "', line)
+        self.assertEqual(line.count("\\u00a0records"), 2)
+        self.assertIn('". A record is a query with its expected rows, or a statement that must work or must\\u00a0fail.",', line)
         self.assertNotIn("test quer", line)
         self.assertNotIn("SQL statements", line)
 
@@ -170,7 +187,7 @@ class FirstScreenTest(unittest.TestCase):
 
     def test_the_hint_under_the_buttons_is_one_paragraph_and_names_the_pi(self):
         buttons = (
-            '<p><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" '
+            '<p class="buttons"><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" '
             'aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> '
             '<button id="pi" type="button">Ask the Pi</button></p>\n'
         )
@@ -205,16 +222,29 @@ class FirstScreenTest(unittest.TestCase):
             for item in items:
                 self.assertRegex(item, r'^<span class="name">[^<>]+</span><button type="button">[^<>]+</button>$')
 
-    def test_ask_the_pi_is_next_to_run_with_the_same_weight(self):
+    def test_ask_the_pi_is_next_to_run_with_the_same_style_and_a_set_gap(self):
         self.assertIn(
             'aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> <button id="pi" type="button">Ask the Pi</button>',
             INDEX_HTML,
         )
-        for button in ["#run", "#pi"]:
-            rule = SITE_CSS[SITE_CSS.index(f"{button} {{") :]
-            rule = rule[: rule.index("}")]
-            self.assertIn("padding: 6px 20px;", rule, button)
-            self.assertIn("font-weight: 600;", rule, button)
+        # One rule for both: the same fill, border, size and weight.
+        rule = SITE_CSS[SITE_CSS.index("#run,\n#pi {") :]
+        rule = rule[: rule.index("}")]
+        for part in [
+            "padding: 6px 20px;",
+            "border-color: var(--link);",
+            "background: var(--link);",
+            "color: var(--back);",
+            "font-family: inherit;",
+            "font-weight: 600;",
+        ]:
+            self.assertIn(part, rule)
+        # No other rule names one of the two buttons.
+        self.assertEqual(SITE_CSS.count("#run"), 1)
+        self.assertEqual(SITE_CSS.count("#pi"), 1)
+        # The gap is set by the rule of the paragraph, not by the space between the two buttons.
+        self.assertIn('<p class="buttons"><button id="run"', INDEX_HTML)
+        self.assertIn(".buttons {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 12px;\n}", SITE_CSS)
 
     def test_the_page_runs_the_sql_of_the_box_on_load(self):
         self.assertIn("for (const query of queries.length ? queries : [sql.value]) {", SITE_JS)
@@ -222,14 +252,16 @@ class FirstScreenTest(unittest.TestCase):
 
 class TimeTest(unittest.TestCase):
     def test_the_answer_of_the_pi_has_the_time_of_the_engine_and_of_the_request(self):
-        # "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms."
+        # "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182.4 ms."
+        # A space that does not break is between each number and "ms".
         self.assertIn(
             "function timeNote(who, engine, whole, ms) {\n"
-            '  const took = engine === null ? "" : ` The engine took ${engine} ms.`;\n'
-            "  return `Answered by ${who}.${took} The whole ${whole} took ${ms} ms.`;\n"
+            '  const took = engine === null ? "" : ` The engine took ${engine}\\u00a0ms.`;\n'
+            "  return `Answered by ${who}.${took} The whole ${whole} took ${wholeTime(ms, engine)}\\u00a0ms.`;\n"
             "}\n",
             SITE_JS,
         )
+        self.assertNotIn(" ms.", SITE_JS)
         self.assertIn('show(reply.answer, timeNote("the Raspberry Pi", reply.engine, "request", reply.ms));', SITE_JS)
         self.assertIn('return { answer, ms, engine: engineTime(response.headers.get("Server-Timing")) };', SITE_JS)
         self.assertNotIn("This answer came from", SITE_JS)
@@ -241,10 +273,161 @@ class TimeTest(unittest.TestCase):
         self.assertIn("return match === null ? null : match[1];", SITE_JS)
 
     def test_a_run_in_the_browser_has_the_time_of_the_engine_in_the_same_form(self):
-        self.assertIn("const packed = run(input, bytes.length);\n    const engineMs = performance.now() - start;", SITE_JS)
-        self.assertIn("return { ...JSON.parse(json), engineMs };", SITE_JS)
-        self.assertIn('const engine = typeof answer.engineMs === "number" ? answer.engineMs.toFixed(3) : null;', SITE_JS)
+        self.assertIn('const engine = typeof answer.engineMs === "number" ? answer.engineMs.toFixed(1) : null;', SITE_JS)
         self.assertIn('show(answer, timeNote("your browser", engine, "run", ms));', SITE_JS)
+
+    def call(self):
+        """The text of the function call of site.js: one run of the script in the module."""
+        start = SITE_JS.index("function call(bytes) {")
+        return SITE_JS[start : SITE_JS.index("\n}\n", start)]
+
+    def test_the_time_of_the_module_counts_only_the_statements(self):
+        # The clock reads are right before and after `run`, which runs only the statements (wasm/src/lib.rs).
+        # `load` (the copy and the new database) is before them, and `take_answer` (the JSON) and the parse after them.
+        body = self.call()
+        self.assertIn(
+            "  if (ready === 1) {\n"
+            "    const start = performance.now();\n"
+            "    run();\n"
+            "    engineMs = performance.now() - start;\n"
+            "  }\n",
+            body,
+        )
+        self.assertEqual(body.count("performance.now()"), 2)
+        timed = body[body.index("const start = performance.now();") : body.index("engineMs = performance.now() - start;")]
+        self.assertEqual(timed, "const start = performance.now();\n    run();\n    ")
+        self.assertLess(body.index("const ready = load(input, bytes.length);"), body.index("const start"))
+        self.assertLess(body.index("engineMs = performance.now() - start;"), body.index("const packed = takeAnswer();"))
+        self.assertLess(body.index("const packed = takeAnswer();"), body.index("JSON.parse(json)"))
+        self.assertIn("const { memory, alloc, dealloc, load, run, take_answer: takeAnswer } = engine;", body)
+        self.assertIn("return engineMs === undefined ? answer : { ...answer, engineMs };", body)
+
+    def test_a_new_instance_of_the_module_is_warmed_with_no_time(self):
+        # The first call of a new instance is slow. The page runs the script once on it and shows neither its
+        # answer nor its time: the answer and the time come from the second call.
+        start = SITE_JS.index("async function execute(text) {")
+        body = SITE_JS[start : SITE_JS.index("\n}\n", start)]
+        self.assertIn(
+            "    if (engine === null) {\n"
+            "      engine = (await WebAssembly.instantiate(await compiled)).exports;\n"
+            "      fresh = true;\n"
+            "    }\n",
+            body,
+        )
+        self.assertIn("    if (fresh) call(bytes); // The warm-up. Its answer and its time are not shown.\n    return call(bytes);\n", body)
+        self.assertEqual(body.count("call(bytes)"), 2)
+        # A trap gives a new instance, and the next run warms that one too.
+        self.assertIn("engine = null;", body)
+
+    def test_each_time_has_the_digits_of_its_clock(self):
+        # A time of the browser has 1 decimal: the clock moves in steps of 0.1 ms. The time of the Pi is the text
+        # of Server-Timing, with its 3 decimals. No time is rounded to whole ms.
+        self.assertIn(
+            "function wholeTime(ms, engine) {\n"
+            "  const tenths = engine === null ? 0 : Math.ceil(Math.round(Number(engine) * 1000) / 100);\n"
+            "  return Math.max(ms, tenths / 10).toFixed(1);\n"
+            "}\n",
+            SITE_JS,
+        )
+        self.assertEqual(SITE_JS.count("toFixed(1)"), 2)
+        self.assertNotIn("toFixed(3)", SITE_JS)
+        self.assertNotIn("Math.round(performance.now()", SITE_JS)
+        self.assertEqual(SITE_JS.count("const ms = performance.now() - start;"), 2)
+
+    def test_the_whole_time_is_never_lower_than_the_engine_time(self):
+        # The rule of wholeTime in Python, on the cases at the edge of a step of 0.1 ms.
+        def whole_time(ms, engine):
+            tenths = 0 if engine is None else math.ceil(round(float(engine) * 1000) / 100)
+            return f"{max(ms, tenths / 10):.1f}"
+
+        for ms, engine, shown in [
+            (0.04, "0.200", "0.2"),
+            (1.04, "1.030", "1.1"),
+            (1.04, "1.000", "1.0"),
+            (182.44, "0.412", "182.4"),
+            (0.3, None, "0.3"),
+            (0.2, "0.2", "0.2"),
+        ]:
+            self.assertEqual(whole_time(ms, engine), shown, (ms, engine))
+            if engine is not None:
+                self.assertGreaterEqual(float(shown), float(engine))
+
+
+class SmallScreenTest(unittest.TestCase):
+    """The texts and rules for 390 pixels. These are estimates from the text. A person checks the page in a browser."""
+
+    def test_no_number_is_on_a_line_without_its_unit(self):
+        # The lead: a space that does not break in "Pi 5" and "8 GB", and in the last two words.
+        lead = between(INDEX_HTML, '<p class="lead">', "</p>")[0]
+        self.assertIn("Raspberry Pi&nbsp;5 with 8&nbsp;GB", lead)
+        self.assertTrue(lead.endswith("never&nbsp;guesses."), lead)
+        # A number and a word after it with a plain space: none in the visible text of the page.
+        text = re.sub(r"<[^>]*>", " ", INDEX_HTML[INDEX_HTML.index("<body>") :])
+        for match in re.finditer(r"\d (GB|ms|bytes|seconds|records|files|test files)\b", text):
+            self.fail(f"a number and its unit with a plain space: {match.group(0)!r}")
+        # site.js: each time, size and count with its unit.
+        for part in ["\\u00a0bytes.`", "\\u00a0seconds`", "\\u00a0records", "\\u00a0files, `", "\\u00a0test file"]:
+            self.assertIn(part, SITE_JS)
+        self.assertIsNone(re.search(r"\} (ms|bytes|seconds|records|files)\b", SITE_JS))
+
+    def test_the_lead_and_the_score_line_keep_a_last_line_of_two_words(self):
+        rule = SITE_CSS[SITE_CSS.index("header p {") :]
+        self.assertIn("text-wrap: pretty;", rule[: rule.index("}")])
+        self.assertIn("or must\\u00a0fail.", SITE_JS)
+
+    def test_the_first_screen_at_390_pixels_holds_the_lead_the_box_and_the_buttons(self):
+        # Below 600 pixels the line on the factory and the score line have one smaller size, and the gaps are smaller.
+        small = SITE_CSS[SITE_CSS.index("@media (max-width: 599px) {") :]
+        for part in ["gap: 16px;", "padding-top: 16px;", ".lead {\n    font-size: 1rem;", ".made,\n  #score {\n    font-size: 0.875rem;"]:
+            self.assertIn(part, small)
+        # The header has, in order: the name, the lead, the line on the factory, the score line and the links.
+        header = INDEX_HTML[INDEX_HTML.index("<header>") : INDEX_HTML.index("</header>")]
+        order = ["<h1>", '<p class="lead">', '<p class="made">', '<p id="score">', '<p class="links">']
+        self.assertEqual([header.index(part) for part in order], sorted(header.index(part) for part in order))
+
+    def test_the_two_links_of_the_header_have_a_gap(self):
+        self.assertIn(".links {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 4px 16px;\n}", SITE_CSS)
+        self.assertNotIn(".links a", SITE_CSS)
+
+
+class ChartTest(unittest.TestCase):
+    def test_each_merge_has_6_pixels_at_least_and_the_box_scrolls(self):
+        body = function("chart")
+        self.assertIn("const MIN_STEP = 6;", SITE_JS)
+        self.assertIn("const step = Math.max(MIN_STEP, (space - left - right) / merges.length);", body)
+        self.assertIn("const width = Math.ceil(left + right + step * merges.length);", body)
+        figure = function("chartFigure")
+        self.assertIn('const holder = html("div", undefined, "scroll");', figure)
+        self.assertIn("holder.tabIndex = 0;", figure)
+        # The chart keeps its width: no rule makes it narrower than the width that site.js gives it.
+        rule = SITE_CSS[SITE_CSS.index(".chart svg {") :]
+        self.assertNotIn("max-width", rule[: rule.index("}")])
+
+    def test_two_marks_next_to_each_other_do_not_touch(self):
+        # Each mark is at most `half` from the middle of its merge, and half is at most (step - 2) / 2.
+        body = function("chart")
+        self.assertIn("const half = Math.min(6, (step - 2) / 2);", body)
+        self.assertIn("const s = fixed(Math.min(5, half));", body)
+        self.assertIn("const d = fixed(half);", body)
+        self.assertIn("r: fixed(Math.min(2.5, half))", body)
+        self.assertNotIn("m0 -6l6 6", body)
+        self.assertNotIn("m-5 -5h10", body)
+        for step in [6, 7.3, 14, 40]:
+            half = min(6, (step - 2) / 2)
+            self.assertGreaterEqual(step - 2 * half, 2, step)
+
+    def test_the_labels_of_the_axis_do_not_touch_the_first_mark(self):
+        # A label ends 10 pixels left of the line. The first mark starts at least 1 pixel right of it.
+        body = function("chart")
+        self.assertIn('svg("text", { x: left - 10, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed))', body)
+
+
+class MapCaptionTest(unittest.TestCase):
+    def test_the_caption_says_records_and_gives_the_number_of_files(self):
+        self.assertIn('document.getElementById("map-files").textContent =', SITE_JS)
+        self.assertIn("`One square for each record of the ${files} of this repo, in file order.`", SITE_JS)
+        self.assertIn('const files = score.files === 1 ? "1\\u00a0test file" : `${count(score.files)}\\u00a0test files`;', SITE_JS)
+        self.assertNotIn("SQLite's test file", INDEX_HTML)
 
 
 if __name__ == "__main__":

@@ -1835,13 +1835,9 @@ class Run:
             )
             seconds = time.time() - started
             try:
-                try:
-                    review = parse_local_review(out)
-                except IncompleteReview as error:
-                    # A failed exit code is an error of qodo, also with a result that is not complete: no new try.
-                    if code != 0:
-                        raise ValueError("exit code %d, and %s" % (code, error)) from error
-                    raise
+                # A result that is not complete runs again, with any exit code: it is never read, and only a
+                # complete result with exit code 0 lets the run go on. A complete result with another exit code is an error.
+                review = parse_local_review(out)
                 if code != 0:
                     raise ValueError("exit code %d" % code)
                 # The same match as for each review: an id that an earlier review had as open must be in this result.
@@ -1849,7 +1845,7 @@ class Run:
                 check_local_state(review, self.local_seen)
             except IncompleteReview as error:
                 # Not read at all: its findings do not go to local_seen, so none of them counts as open or fixed.
-                self.log("%s: %d seconds, not complete: %s" % (what, seconds, error.fields))
+                self.log("%s: %d seconds, not complete: %s, exit code %d" % (what, seconds, error.fields, code))
                 if full_tries >= LOCAL_REVIEW_FULL_TRIES:
                     raise NeedsHuman(
                         "the Qodo local review is not complete after %d tries with --full (%d tries in all). "

@@ -2024,20 +2024,34 @@ class LocalFlowTest(unittest.TestCase):
         self.assertEqual(["--full" in cmd for cmd, _, _, _ in self.qodo], [True, False, True, True, True])
         self.assertIn("not complete after 3 tries with --full (4 tries in all)", note)
 
-    def test_a_failed_exit_code_with_a_not_complete_result_does_not_run_again(self):
+    def test_a_failed_exit_code_with_a_not_complete_result_runs_again(self):
         # HAND-MADE: qodo exits with an error after it printed a result that is not complete.
-        # That is an error of qodo: a human at once, and the complete result after it is never asked for.
+        # The result is not read, so it runs again like each result that is not complete.
         waits = self.no_waits()
-        for failed in ((1, self.NOT_COVERED[1], "boom"), (1, self.PARTIAL[1], "boom")):
-            first = [failed] if failed[1] == self.NOT_COVERED[1] else [self.FOUND, failed]
-            state, note, run = self.flow(first + [self.CLEAN])
-            self.assertEqual(state, "needs")
-            self.assertEqual(len(self.qodo), len(first))  # no new try
-            self.assertIn("the Qodo local review did not run, or the runner cannot read its result", note)
-            self.assertIn("exit code 1, and the local review is not complete", note)
-            self.assertNotIn("commit", self.steps)
-            self.assertEqual(len(self.log_lines(run, " seconds, not complete: ")), 0)
-        self.assertEqual(waits, [])
+        # The first review, with --full: the next try with --full, after a wait.
+        state, note, run = self.flow([(1, self.NOT_COVERED[1], "boom"), self.CLEAN])
+        self.assertEqual((state, self.steps), ("ready", self.ROUND + ["local review", "commit", "push"]))
+        self.assertEqual(["--full" in cmd for cmd, _, _, _ in self.qodo], [True, True])
+        self.assertEqual(waits, [0])
+        tries = self.log_lines(run, " seconds, not complete: ")
+        self.assertEqual(len(tries), 1)
+        self.assertTrue(tries[0].endswith(", exit code 1"), tries[0])
+        # A review without --full after a fix round: the try with --full at once. Its findings are not read as fixed.
+        state, note, run = self.flow([self.FOUND, (1, self.PARTIAL[1], "boom"), self.FIXED])
+        self.assertEqual((state, run.starts), ("ready", 2))
+        self.assertEqual(["--full" in cmd for cmd, _, _, _ in self.qodo], [True, False, True])
+        self.assertEqual(waits, [0])
+        state, note, run = self.flow([self.FOUND, (1, self.PARTIAL[1], "boom"), self.STILL_OPEN])
+        self.assertEqual(state, "needs")
+        self.assertEqual(run.local_seen[MODULO]["attribution_status"], "pending")
+        # Three full tries with a failed exit code and a result that is not complete: a human, with the count of tries.
+        state, note, run = self.flow([(1, self.NOT_COVERED[1], "boom")] * 3)
+        self.assertEqual((state, self.steps), ("needs", self.ROUND + ["local review"] * 2))
+        self.assertIn("the Qodo local review is not complete after 3 tries with --full (3 tries in all)", note)
+        # A complete result with a failed exit code is still an error of qodo: no new try.
+        state, note, run = self.flow([(1, self.CLEAN[1], "boom"), self.CLEAN])
+        self.assertEqual((state, len(self.qodo)), ("needs", 1))
+        self.assertIn("the Qodo local review did not run, or the runner cannot read its result", note)
 
     def test_the_waits_come_from_the_setting(self):
         self.no_waits()

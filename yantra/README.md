@@ -285,8 +285,10 @@ After each agent start the runner kills each process that the agent left behind.
   - When the last try with `--full` is still not complete, the run ends `needs-human` with no commit.
     The note names the number of tries with `--full`, the number of tries in all, and the fields of the last try.
   - Only a result that is complete counts as a local review: it gets the number `<n>` and the file `local-review-<n>.json`.
-  - A time limit, an error of `qodo` or a result of an unknown shape does not run again. It needs a human at once, as below.
-    An exit code that is not 0 is an error of `qodo`, also when the output is a result that is not complete.
+  - A result that is not complete runs again with each exit code, and the line of the try in `run.log` ends with the exit code.
+    The result of that try is never read, and only a complete result with exit code 0 lets the run go on.
+  - A time limit, an output with no result, a result of an unknown shape, or a complete result with an exit code that is not 0 does not run again.
+    It needs a human at once, as below.
 - The findings have the same fields and the same words as the review record of a pull request, and the same rules apply.
   The threshold is an open finding with the level `action_required` or `remediation_recommended`.
 - When the review has findings at the threshold, they go to a file in `input/`, and the agent gets a round to fix them.

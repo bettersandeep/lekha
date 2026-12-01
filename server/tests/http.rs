@@ -95,6 +95,36 @@ fn query() {
     );
 }
 
+/// The number of the header `Server-Timing: engine;dur=<n>`, when it has 3 decimals.
+fn engine_ms(answer: &str) -> Option<f64> {
+    let head = answer.split_once("\r\n\r\n")?.0;
+    let value = head
+        .split("\r\n")
+        .find_map(|line| line.strip_prefix("Server-Timing: engine;dur="))?;
+    let (whole, decimals) = value.split_once('.')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !digits(decimals) || decimals.len() != 3 {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// An answer that works and an answer that is an error both have the time of the engine.
+/// The body is the same as without the header.
+#[test]
+fn query_answers_have_the_time_of_the_engine() {
+    let addr = start("", LONG);
+    let answer = post(addr, "SELECT 7 / 2");
+    assert!(engine_ms(&answer).is_some(), "{answer}");
+    assert_eq!(body(&answer), r#"{"ok":true,"rows":[["3"]]}"#);
+    let answer = post(addr, "SELECT 1 FROM t");
+    assert!(engine_ms(&answer).is_some(), "{answer}");
+    assert_eq!(body(&answer), r#"{"ok":false,"error":"no such table: t"}"#);
+    // A request that the engine does not run has no time.
+    assert!(engine_ms(&send(addr, HEALTH)).is_none());
+    assert!(engine_ms(&post(addr, &" ".repeat(2001))).is_none());
+}
+
 /// A request is a script: its statements run on one new database, and the next request
 /// starts with no table. The rows are the answer of SQLite 3.46.1 for the same statements.
 #[test]
@@ -249,14 +279,23 @@ fn cors_headers_only_when_configured() {
         assert!(answer.contains(header), "{answer}");
     }
     let allow = "Access-Control-Allow-Origin: https://a.example\r\n";
-    assert!(post(addr, "SELECT 1").contains(allow));
+    let expose = "Access-Control-Expose-Headers: Server-Timing\r\n";
+    // The answer of POST /query lets the project page read the time of the engine.
+    for sql in ["SELECT 1", "SELECT 1 FROM t"] {
+        let answer = post(addr, sql);
+        assert!(answer.contains(allow), "{answer}");
+        assert!(answer.contains(expose), "{answer}");
+        assert!(engine_ms(&answer).is_some(), "{answer}");
+    }
     assert!(send(addr, b"garbage\r\n\r\n").contains(allow));
 
     let addr = start("", LONG);
     let answer = send(addr, preflight);
     assert_eq!(status(&answer), "HTTP/1.1 204");
     assert!(!answer.contains("Access-Control"), "{answer}");
-    assert!(!post(addr, "SELECT 1").contains("Access-Control"));
+    let answer = post(addr, "SELECT 1");
+    assert!(!answer.contains("Access-Control"), "{answer}");
+    assert!(engine_ms(&answer).is_some(), "{answer}");
 }
 
 #[test]

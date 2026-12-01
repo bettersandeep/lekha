@@ -10,6 +10,7 @@
 //! `docs/sqlite-measurements.md` with the measurements of the values of its expression.
 
 use super::Limits;
+use super::changes::Changes;
 use super::subquery::Subquery;
 use super::tree::{After, Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Deferred, Num, apply, compare, equal, overflow};
@@ -49,6 +50,9 @@ pub(super) struct Compute<'t, 'a> {
     pub(super) subqueries: &'t [Subquery<'a>],
     /// The row of the query around this one, when this one is a subquery.
     pub(super) outer: &'t [Cell],
+    /// The value of `changes()` for this statement: the count of before it. `Unknown` where
+    /// the caller sets none, so `changes()` is an error there.
+    pub(super) changes: Changes,
 }
 
 impl<'t, 'a> Compute<'t, 'a> {
@@ -66,6 +70,7 @@ impl<'t, 'a> Compute<'t, 'a> {
             result_limit: false,
             subqueries: &[],
             outer: &[],
+            changes: Changes::Unknown,
         }
     }
 
@@ -461,6 +466,14 @@ impl<'t, 'a> Compute<'t, 'a> {
                     && let Some(value) = self.aggregated(at)
                 {
                     return value;
+                }
+                // The count of the database. With no count it is an error that stays, as a
+                // text value is: SQLite gives a value. The module `changes` has the rule.
+                if *function == Function::Changes {
+                    let count = self.changes.value();
+                    return self
+                        .deferred
+                        .stays(count.map(|count| Some(Num::Int(count))));
                 }
                 // The first argument that is not NULL, as in SQLite: no argument after it is
                 // computed. An argument with an error stops it too, and no `IN`, `AND` or `OR`

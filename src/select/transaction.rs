@@ -10,6 +10,7 @@
 //! Measurements: `docs/sqlite-measurements.md`, section `mod transaction`.
 
 use super::Parser;
+use super::conflict;
 use super::index::Index;
 use super::tables::Table;
 use super::value::Cell;
@@ -30,7 +31,10 @@ pub struct Transaction {
 /// `Transaction::record` while a transaction is open, after the change and only when the
 /// statement is done, so a statement that is an error records nothing. The entry moves what
 /// the change removed into the log, with no copy, or says how to remove what the change
-/// added. A future `UPDATE` (ticket #158) follows the same rule.
+/// added. An `UPDATE` moves the old value of each changed row into its entry. A statement of
+/// the module `conflict` records up to three entries, in this order: the rows that it
+/// removed, the rows that it changed and the rows that it added. `OR FAIL` records them for
+/// the rows before the row that failed. `Done::apply` in the module `conflict` has the rule.
 ///
 /// `ROLLBACK` applies the entries in reverse order, so the tables before each entry are the
 /// tables just after its change: each place in a list is right at that time. Before it
@@ -49,6 +53,14 @@ pub(super) enum Undo {
     Delete {
         table: usize,
         removed: Vec<(usize, Vec<Cell>)>,
+    },
+    /// An `UPDATE` on the table at `table`: the place of each changed row with its old value,
+    /// in the order of the places, after the rows that a `REPLACE` of the same statement
+    /// removed. The rows stay at their places, so the undo puts each old value back at its
+    /// place, with its primary key value and its unique index keys.
+    Update {
+        table: usize,
+        changed: Vec<(usize, Vec<Cell>)>,
     },
     /// A `CREATE TABLE`: the new table is the last one of the list.
     CreateTable,
@@ -119,20 +131,32 @@ pub(super) fn run(
         transaction.log = Some(Vec::new());
         return Ok(());
     }
-    let Some(log) = &transaction.log else {
+    if !transaction.is_open() {
         let what = if commit { "commit" } else { "rollback" };
         return Err(Error(format!("cannot {what} - no transaction is active")));
     };
-    // A log that does not fit is an error before any change: the tables and the log stay as
-    // they are, and the transaction stays open.
-    if !commit {
-        fits(tables, log)?;
+    if commit {
+        transaction.log = None;
+        return Ok(());
     }
+    roll_back(tables, transaction)
+}
+
+/// The work of `ROLLBACK`, also for a constraint error of `OR ROLLBACK`: the tables of the
+/// `BEGIN` come back and the transaction ends. A log that does not fit is an error before any
+/// change: the tables and the log stay as they are, and the transaction stays open. With no
+/// open transaction it changes nothing.
+pub(super) fn roll_back(
+    tables: &mut Vec<Table>,
+    transaction: &mut Transaction,
+) -> Result<(), Error> {
+    let Some(log) = &transaction.log else {
+        return Ok(());
+    };
+    fits(tables, log)?;
     let log = transaction.log.take().unwrap_or_default();
-    if !commit {
-        for undo in log.into_iter().rev() {
-            apply(tables, undo);
-        }
+    for undo in log.into_iter().rev() {
+        apply(tables, undo);
     }
     Ok(())
 }
@@ -198,6 +222,17 @@ fn fit(shapes: &mut Vec<Shape>, undo: &Undo) -> bool {
             shape.rows = total;
             ascending && inside && wide
         }
+        // The places go up, each one is a place of the table, and each old row has one cell
+        // for each column. The shape stays.
+        Undo::Update { table, changed } => {
+            let Some(shape) = shapes.get(*table) else {
+                return false;
+            };
+            let ascending = changed.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let inside = changed.last().is_none_or(|(at, _)| *at < shape.rows);
+            let wide = changed.iter().all(|(_, row)| row.len() == shape.columns);
+            ascending && inside && wide
+        }
         Undo::CreateTable => shapes.pop().is_some(),
         Undo::DropTable { at, table } => {
             if *at > shapes.len() {
@@ -236,6 +271,13 @@ fn name(undo: &Undo) -> String {
             };
             format!("the undo of a DELETE of {rows} on the table at place {table}")
         }
+        Undo::Update { table, changed } => {
+            let rows = match changed.len() {
+                1 => "1 row".to_string(),
+                count => format!("{count} rows"),
+            };
+            format!("the undo of an UPDATE of {rows} on the table at place {table}")
+        }
         Undo::CreateTable => "the undo of a CREATE TABLE".to_string(),
         Undo::DropTable { at, table } => {
             format!("the undo of a DROP TABLE of {} at place {at}", table.name)
@@ -271,6 +313,7 @@ fn apply(tables: &mut Vec<Table>, undo: Undo) {
             }
         }
         Undo::Delete { table, removed } => put_back(&mut tables[table], removed),
+        Undo::Update { table, changed } => conflict::restore(&mut tables[table], changed),
         Undo::CreateTable => {
             tables.pop();
         }

@@ -3,14 +3,16 @@
 //! The syntax is from https://www.sqlite.org/lang_droptable.html,
 //! https://www.sqlite.org/lang_dropindex.html and https://www.sqlite.org/lang_delete.html.
 //! An index lives in its table, so a table that is dropped takes its indexes with it.
+//! The module `target` reads the table, the `WHERE`, the `ORDER BY` and the `LIMIT` of a
+//! `DELETE`.
 //! Measurements: `docs/sqlite-measurements.md`, sections `drop`, `delete` and `kept`.
 
-use super::compute::where_terms;
 use super::index;
-use super::tables::{Source, Table, no_index};
+use super::tables::Table;
+use super::target::Target;
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
-use super::{Compute, Parser};
+use super::{Compute, Failed, Limits, Parser};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -66,21 +68,22 @@ pub(super) fn drop(
     Ok(())
 }
 
-/// Runs `DELETE FROM <table> [WHERE <expr>]`: removes each row for which the expression is
-/// true, or each row when there is no `WHERE`. When the `WHERE` is an error for one row,
-/// the statement removes no row. Then the keys of the primary key and of each unique index
-/// are made again from the rows that stay, so a new row can have the values of a row that
-/// is gone. An alias, `INDEXED BY`, `ORDER BY`, `LIMIT` and `RETURNING` are errors here.
+/// Runs `DELETE FROM <table> [AS <alias>] [WHERE <expr>] [ORDER BY <terms>] [LIMIT <limit>]`
+/// and gives the number of rows that it removed. The module `target` picks the rows. The
+/// keys of the primary key and of each unique index are made again from the rows that stay.
 /// In an open transaction the removed rows move into its undo log, with their places.
-/// Measurements: `docs/sqlite-measurements.md`, section `delete`.
+/// `INDEXED BY` and `RETURNING` are errors here.
+/// Measurements: `docs/sqlite-measurements.md`, sections `delete` and `mod target`.
 pub(super) fn delete(
     tables: &mut [Table],
+    limits: &Limits,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
-) -> Result<(), Error> {
-    let (at, stays) = kept(tables, tokens)?;
-    if stays.iter().all(|stays| *stays) {
-        return Ok(());
+) -> Result<usize, Failed> {
+    let (at, stays) = kept(tables, limits, tokens)?;
+    let count = stays.iter().filter(|stays| !**stays).count();
+    if count == 0 {
+        return Ok(0);
     }
     let table = &mut tables[at];
     let mut stays = stays.into_iter();
@@ -118,65 +121,35 @@ pub(super) fn delete(
         index.refill(&table.rows);
     }
     transaction.record(Undo::Delete { table: at, removed });
-    Ok(())
+    Ok(count)
 }
 
 /// The table of a `DELETE` as its place in `tables`, and for each of its rows whether the
-/// row stays. The `WHERE` follows the rules of the `WHERE` of a `SELECT` on that one table:
-/// a name is a column of the table, an aggregate function and a text value are errors, and
-/// a row goes when the value is not 0 and not NULL. A table with no index computes the terms
-/// in the order of SQLite, as a `SELECT` does: `compute::where_terms`.
+/// row stays. The `WHERE` follows the rules of the `WHERE` of a `SELECT` on that one table,
+/// and a row goes when the value is not 0 and not NULL: `target::decisions`. With no `LIMIT`
+/// the `WHERE` reads the rows in the order of the inserts.
 /// Measurements: `docs/sqlite-measurements.md`, sections `kept` and `where_terms`.
-fn kept<'a>(tables: &'a [Table], tokens: Vec<Token<'a>>) -> Result<(usize, Vec<bool>), Error> {
-    let end = tokens.len();
+fn kept<'a>(
+    tables: &'a [Table],
+    limits: &Limits,
+    tokens: Vec<Token<'a>>,
+) -> Result<(usize, Vec<bool>), Error> {
     let mut parser = Parser::new(tokens);
     if !(parser.keyword("DELETE") && parser.keyword("FROM")) {
         return Err(parser.unexpected());
     }
-    let name = parser.name()?;
-    let found = tables
-        .iter()
-        .position(|table| table.name.eq_ignore_ascii_case(name));
-    let Some(at) = found else {
-        return Err(Error(format!("no such table: {name}")));
-    };
-    let table = &tables[at];
-    let filter = if parser.keyword("WHERE") {
-        parser.sources.push(Source::of(table));
-        Some(parser.checked(true)?)
-    } else {
-        None
-    };
-    if parser.pos < end {
-        return Err(parser.unexpected());
-    }
-    let Some(filter) = filter else {
+    let Target { at, table } = parser.target(tables)?;
+    let choice = parser.choice("DELETE")?;
+    if choice.filter.is_none() && !choice.limited() {
         return Ok((at, vec![false; table.rows.len()]));
-    };
+    }
     let mut compute = Compute::new(&parser.tree);
-    // A `DELETE` puts no constant in place of a column: `compute::where_terms`.
-    let ordered = no_index(table)
-        .then(|| where_terms(&parser.tree, filter, false))
-        .flatten();
-    let mut each = ordered.as_ref().map(|(terms, _, _)| &terms[..]);
-    if let Some((terms, first, _)) = &ordered {
-        match compute.before_rows(&terms[..*first])? {
-            Some(false) => return Ok((at, vec![true; table.rows.len()])),
-            Some(true) => each = Some(&terms[*first..]),
-            None => {}
-        }
+    compute.changes = limits.changes;
+    let mut stays = vec![true; table.rows.len()];
+    for place in choice.chosen(&mut compute, &parser.tree, table, false)? {
+        stays[place] = false;
     }
-    let mut kept = Vec::with_capacity(table.rows.len());
-    for row in &table.rows {
-        compute.row.clear();
-        compute.row.extend_from_slice(row);
-        let goes = match each {
-            Some(terms) => compute.keeps(terms)?,
-            None => compute.holds(filter)?,
-        };
-        kept.push(!goes);
-    }
-    Ok((at, kept))
+    Ok((at, stays))
 }
 
 #[cfg(test)]

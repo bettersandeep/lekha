@@ -82,6 +82,16 @@ impl Index {
         }
     }
 
+    /// The columns of the index, as indexes of the columns of its table, in their order.
+    pub(super) fn columns(&self) -> &[usize] {
+        &self.columns
+    }
+
+    /// True for a unique index.
+    pub(super) fn is_unique(&self) -> bool {
+        self.unique.is_some()
+    }
+
     /// True when each column of the index is a column of a table with `columns` columns:
     /// the check of the undo log before a `ROLLBACK` puts the index back in a table.
     pub(super) fn fits(&self, columns: usize) -> bool {

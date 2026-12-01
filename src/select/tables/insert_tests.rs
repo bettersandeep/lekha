@@ -249,11 +249,11 @@ fn other_forms_of_insert_stay_errors() {
     let mut tables = check(&TU);
     for sql in [
         // SQLite adds a row for each one up to `rowid`.
-        "INSERT INTO t DEFAULT VALUES",
-        "INSERT OR REPLACE INTO t VALUES(1, 2)",
-        "INSERT OR IGNORE INTO t SELECT 1, 2",
-        "REPLACE INTO t VALUES(1, 2)",
-        "REPLACE INTO t SELECT 1, 2",
+        "INSERT INTO main.t DEFAULT VALUES",
+        "INSERT OR REPLACE INTO main.t VALUES(1, 2)",
+        "INSERT OR IGNORE INTO main.t SELECT 1, 2",
+        "REPLACE INTO t VALUES(1, 2) RETURNING a",
+        "REPLACE INTO main.t SELECT 1, 2",
         "INSERT INTO main.t VALUES(1, 2)",
         "INSERT INTO main.t SELECT 1, 2",
         "INSERT INTO main.t(a, b) VALUES(1, 2)",

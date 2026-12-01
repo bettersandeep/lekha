@@ -31,6 +31,10 @@ They are not in this run, because the run gives its files to the code of the age
 Each file parses.
 1 file has no record that applies to SQLite: `index/view/10/slt_good_0.test`.
 
+Ticket #158 (`UPDATE`, `REPLACE`, conflict rules and `DEFAULT`), measured with `yt fullsuite` on 1 Dec 2026: `evidence/slt_lang_replace.test` went from 6 to 14 of 14 and `evidence/slt_lang_update.test` from 10 to 22 of 27, and each other file kept its count.
+So the part `evidence` is 216 of 489 (44.17%) with 2 files that pass in full, and the whole run is 5,799,875 of 5,899,831 (98.31%) with 414 files that pass in full.
+The table above and the list of errors below are of commit `9a79383`.
+
 ## The failed records, by the error of the engine
 
 A record that fails gives an error text, so the missing parts can be counted.

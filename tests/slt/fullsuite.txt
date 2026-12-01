@@ -8,8 +8,8 @@ evidence/slt_lang_droptable.test 12
 evidence/slt_lang_droptrigger.test 9
 evidence/slt_lang_dropview.test 8
 evidence/slt_lang_reindex.test 6
-evidence/slt_lang_replace.test 6
-evidence/slt_lang_update.test 10
+evidence/slt_lang_replace.test 14
+evidence/slt_lang_update.test 22
 index/between/1/slt_good_0.test 10022
 index/between/10/slt_good_0.test 10033
 index/between/10/slt_good_1.test 10029

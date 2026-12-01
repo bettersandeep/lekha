@@ -8,8 +8,8 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 
 | | |
 |---|---|
-| Score on the test files in the repo | **290,617 of 307,849** records of 47 SQLite test files give the same answer as SQLite. `cargo test` prints it |
-| Score on SQLite's whole test suite | **5,799,855 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.31%. 413 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
+| Score on the test files in the repo | **290,637 of 307,849** records of 47 SQLite test files give the same answer as SQLite. `cargo test` prints it |
+| Score on SQLite's whole test suite | **5,799,875 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.31%. 414 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
 | Test files that the agents never saw | **40,048 of 40,048** records of four files, with 0 wrong values, on `main` at `9a79383`. The check of `.claude/skills/unseen-check/` runs two of the files. A person runs the other two by hand with the same harness |
 | Generated SQL compared with real SQLite | **2,736 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,149 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
 | When the engine cannot answer | An error. Never a guessed value |
@@ -79,9 +79,9 @@ fn main() -> Result<(), lekha::Error> {
 
 | Area | Built | Not built yet |
 |---|---|---|
-| Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns and an `INTEGER PRIMARY KEY`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT` with a column list, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, a script of statements with `;` between them, and transactions in memory with `BEGIN`, `COMMIT`, `END` and `ROLLBACK` | `UPDATE`, views, triggers, savepoints, storage on disk |
+| Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns, an `INTEGER PRIMARY KEY` and `DEFAULT`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT ... DEFAULT VALUES`, `INSERT` with a column list, `INSERT OR ROLLBACK`, `OR ABORT`, `OR FAIL`, `OR IGNORE` and `OR REPLACE`, `REPLACE`, `UPDATE` with `OR <rule>`, an alias, row values, `FROM`, `WHERE`, `ORDER BY` and `LIMIT`, `DELETE` with an alias, `WHERE`, `ORDER BY` and `LIMIT`, `DROP TABLE`, `DROP INDEX`, `SELECT`, a script of statements with `;` between them, and transactions in memory with `BEGIN`, `COMMIT`, `END` and `ROLLBACK` | `NOT NULL`, `UNIQUE` and `CHECK` in a column, `RETURNING`, upserts, views, triggers, savepoints, storage on disk |
 | `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table and of each group, `GROUP BY` with a number, an alias or an expression in each term, `HAVING` with and without `GROUP BY`, `ORDER BY` with a number, an alias or an expression in each term and with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`, `LIMIT` and `OFFSET`, subqueries in an expression | `JOIN ... ON`, `COLLATE`, a column outside an aggregate function when the `SELECT` has no single `MIN` or `MAX`, a `LIMIT` that cuts between two rows with no sure order, `UNION`, a subquery in `FROM` |
-| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list or a subquery, a subquery as an operand, `EXISTS`, `CASE`, `CAST`, `COALESCE`, `NULLIF`, `abs`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
+| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list or a subquery, a subquery as an operand, `EXISTS`, `CASE`, `CAST`, `COALESCE`, `NULLIF`, `abs`, `changes()`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
 | Values | Integers, real numbers, NULL, and text that a table stores and a `SELECT` gives back | Text as an operand, and blobs |
 
 Each thing that is not built gives an error.
@@ -365,23 +365,24 @@ The author offers GPL, BSD, MIT or CC0, and this repo uses the files under MIT.
 
 ### Statements
 
-The engine runs twelve statements: `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, `BEGIN`, `COMMIT`, `END` and `ROLLBACK`.
+The engine runs fourteen statements: `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `DROP TABLE`, `DROP INDEX`, `SELECT`, `BEGIN`, `COMMIT`, `END` and `ROLLBACK`.
 It runs one statement, or a script of statements with a `;` between them.
-Each other statement is an error, for example `UPDATE`, `DROP VIEW`, `DROP TRIGGER`, `SAVEPOINT` and `RELEASE`.
+Each other statement is an error, for example `DROP VIEW`, `DROP TRIGGER`, `SAVEPOINT`, `RELEASE` and a statement that starts with `WITH`.
 
 #### Tables
 
 The tables and their indexes live in the `Database` value, in memory.
 A new `Database` has no tables, and nothing is written to a file.
 `Database::execute` gives an empty list of rows for each statement that is not a `SELECT`.
-The rules of this part are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections of the items of `src/select/tables.rs`, `src/select/index.rs` and `src/select/remove.rs`.
+The rules of this part are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has the queries, in the sections of the items of `src/select/tables.rs`, `src/select/index.rs` and `src/select/remove.rs`, and in the sections `mod update`, `mod target`, `mod conflict`, `mod defaults` and `mod changes`.
 
 #### CREATE TABLE
 
 `CREATE TABLE <name> ( <column> <type> {, <column> <type>} )` makes a table with no rows.
 A `<type>` is `INTEGER`, `FLOAT`, `TEXT` or `VARCHAR(<n>)`, where `<n>` is an integer literal. `VARCHAR(<n>)` is `TEXT`: the `<n>` has no effect, as in SQLite.
 One column at most is `<column> INTEGER PRIMARY KEY`.
-Each other form is an error: another type name such as `INT`, `REAL` and `BLOB`, no type, `VARCHAR` with no `(<n>)`, `UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY` after a type that is not `INTEGER`, `PRIMARY KEY` on two columns, `PRIMARY KEY (<columns>)` as a table constraint, `AUTOINCREMENT`, `IF NOT EXISTS`, `TEMP`, `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`.
+A column can have `DEFAULT`, before or after `PRIMARY KEY`: the section "DEFAULT".
+Each other form is an error: another type name such as `INT`, `REAL` and `BLOB`, no type, `VARCHAR` with no `(<n>)`, `UNIQUE`, `NOT NULL`, `CHECK`, `PRIMARY KEY` after a type that is not `INTEGER`, `PRIMARY KEY` on two columns, `PRIMARY KEY (<columns>)` as a table constraint, `AUTOINCREMENT`, `IF NOT EXISTS`, `TEMP`, `AS SELECT`, a schema name, `WITHOUT ROWID` and `STRICT`.
 A table name that exists, a table name that an index has, the same column name two times, and a table name that starts with `sqlite_` are errors, as in SQLite.
 A name that is a SQLite keyword is an error for a table and for a column. SQLite accepts some keywords as a name, for example `key`.
 
@@ -397,7 +398,10 @@ A subquery in `VALUES` is an error. SQLite gives a value.
 The `SELECT` must give one value for each column of the table, also when it gives no row.
 The engine reads the rows of the `SELECT` before the table gets a row, so `INSERT INTO t SELECT * FROM t` adds each row of the table one time, as in SQLite.
 
-`INSERT INTO <name> ( <column> {, <column>} )` with `VALUES` or with a `SELECT` puts each value in the column with its name, and a column that the list does not name gets NULL.
+`INSERT INTO <name> ( <column> {, <column>} )` with `VALUES` or with a `SELECT` puts each value in the column with its name, and a column that the list does not name gets its default: the section "DEFAULT". A column with no `DEFAULT` gets NULL.
+`INSERT INTO <name> DEFAULT VALUES` adds one row with the default of each column. With a column list it is the error `0 values for <n> columns`, as in SQLite.
+`INSERT INTO <name> AS <alias>` takes the alias. It has no effect: in SQLite it names the table in an upsert, and the engine has no upsert.
+The `SELECT` of an `INSERT` is each `SELECT` that the engine runs. A compound `SELECT` and a `WITH` are errors there, as in each other place. SQLite adds their rows.
 A name that is no column of the table and a wrong number of values are errors, as in SQLite.
 A column two times in the list is no error: the column gets the first of its values, as in SQLite.
 A list that does not name the `INTEGER PRIMARY KEY` column is an error. SQLite gives a new number to that column.
@@ -412,8 +416,9 @@ A text in a column of the type `INTEGER` or `FLOAT`, and a number in a column of
 In the `INTEGER PRIMARY KEY` column, a value that another row of the table has is the error `UNIQUE constraint failed: <table>.<column>`, as in SQLite.
 A NULL, a real number and a text in that column are errors. SQLite gives a new number for NULL, and stores a real number with no fraction.
 
-`DEFAULT VALUES`, `INSERT OR REPLACE`, `REPLACE INTO`, a schema name and `RETURNING` are errors.
-When one row of a statement is an error, the statement adds no row.
+`INSERT OR <rule>` and `REPLACE INTO` follow the section "Conflict rules".
+A schema name, `RETURNING` and an upsert (`ON CONFLICT`) are errors.
+With no rule, and with `OR ABORT`, when one row of a statement is an error, the statement adds no row.
 
 #### CREATE INDEX
 
@@ -446,7 +451,72 @@ The expression follows the rules of the `WHERE` of a `SELECT` on that one table:
 A subquery in the `WHERE` of a `DELETE` is an error. SQLite gives a value.
 When the `WHERE` is an error for one row, the statement removes no row.
 After a `DELETE`, a new row can have the primary key value and the unique index values of a row that is gone.
-An alias for the table, `INDEXED BY`, `ORDER BY`, `LIMIT`, `RETURNING` and a schema name are errors.
+`DELETE FROM <table> AS <alias>` gives the table the alias as its only name: `t.a` is then an error, as in SQLite.
+`ORDER BY <terms> LIMIT <limit>` and `LIMIT <limit>` after the `WHERE` remove the rows that `SELECT rowid FROM <table> WHERE ... ORDER BY ... LIMIT ...` gives in SQLite, which has the option `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`: the section "ORDER BY and LIMIT in UPDATE and DELETE".
+`INDEXED BY`, `RETURNING` and a schema name are errors.
+
+#### UPDATE
+
+`UPDATE [OR <rule>] <table> [AS <alias>] SET <assignment> {, <assignment>} [FROM <tables>] [WHERE <expr>] [ORDER BY <terms>] [LIMIT <limit>]` changes the rows for which the `WHERE` is true, or each row with no `WHERE`.
+An assignment is `<column> = <value>` or `( <column> {, <column>} ) = ( <value> {, <value>} )`. A value is an expression, or a string literal as the whole value, as in `VALUES`. A value that is only a column copies its value, also a text.
+Of two assignments of one column the last one counts, as in SQLite. Each value comes from the row before its change: `SET a = b, b = a` swaps two columns.
+The column stores the value as an `INSERT` stores it (section "INSERT"). A column that the table does not have is `no such column`, and a list of columns with another number of values is `2 columns assigned 3 values`, as in SQLite.
+The `WHERE` follows the rules of the `WHERE` of a `DELETE`. A subquery, an aggregate function and a text in an expression are errors.
+The alias is the only name of the table, as in a `DELETE`.
+
+The rows change one at a time, and each row is checked against the rows of the table of that time, so `UPDATE t SET a = a + 1` on a unique column with the values 1, 2 and 3 is `UNIQUE constraint failed` there and here. The order of the rows is the order of SQLite 3.46.1:
+- With no `WHERE`, on a table with no index, when the statement changes the `INTEGER PRIMARY KEY`, with `OR REPLACE`, and with a `LIMIT`: the order of the rowids, which is the order of the `INTEGER PRIMARY KEY` or of the inserts.
+- When the statement changes the `INTEGER PRIMARY KEY` or has `OR REPLACE`, SQLite first makes the list of the rowids of the `WHERE`, and then finds the row of each rowid in the table of that time. After a `REPLACE` that can be a row that the statement changed before: `UPDATE OR REPLACE p SET a = a + 1` on the keys 1, 2 and 3 leaves the one row with the key 4, there and here.
+- With a `WHERE` on a table with an index, SQLite can read the rows in the order of an index. The engine does not follow it. When two rows or more change and can clash in a unique index of a changed column, that order decides the result, and the statement is an error. SQLite gives a result.
+
+`FROM <tables>` takes the tables of a `FROM` of a `SELECT`: a comma and `CROSS JOIN`, with aliases. A name in an expression is a column of the table of the `UPDATE` or of a table of the `FROM`. The table of the `UPDATE` in the `FROM` is the error `target object/alias may not appear in FROM clause`, as in SQLite.
+Each row changes one time. A row that matches two rows of the `FROM` with other values is an error: lang_update.html says that SQLite takes one of them, and not which one. Two matches with the same values are one change.
+The `FROM` reads the rows of before the statement. The order of a join is not known, so an `UPDATE` with `FROM` whose rows can clash in a unique index is an error.
+An `UPDATE` with `FROM` counts its row combinations for the limit of the database, as a `SELECT` does.
+These are errors, and SQLite gives a result: `JOIN` without `CROSS`, an `ORDER BY` or a `LIMIT` with `FROM`, and an `UPDATE` with `FROM` of the `INTEGER PRIMARY KEY` column.
+`RETURNING`, `INDEXED BY`, a schema name, an upsert and a subquery are errors.
+
+#### ORDER BY and LIMIT in UPDATE and DELETE
+
+SQLite 3.46.1 of the comparison has the option `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`.
+An `UPDATE` or a `DELETE` with `LIMIT` changes the rows that `SELECT rowid FROM <table> WHERE ... ORDER BY ... LIMIT ...` gives, and an `UPDATE` changes them in the order of their rowids.
+The terms are expressions of the columns of the table, with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`. A number as a term is an error: SQLite reads `1` as the rowid.
+`ORDER BY` with no `LIMIT` is the error `ORDER BY without LIMIT on DELETE` or `... on UPDATE`, as in SQLite. An aggregate function in a term is `misuse of aggregate: max()`.
+The `LIMIT` and its `OFFSET` follow the section "LIMIT and OFFSET". Of two rows with equal terms the row with the lower rowid comes first there and here.
+On a table with an index SQLite can read the rows in the order of the index, so a cut between two rows with no sure order is the error `a LIMIT or an OFFSET between two rows with no sure order is not supported`.
+
+#### Conflict rules
+
+`INSERT OR <rule>`, `REPLACE` and `UPDATE OR <rule>` follow https://www.sqlite.org/lang_conflict.html for the constraints of the engine: the `INTEGER PRIMARY KEY` and the unique indexes. A row with NULL in a column of a unique index clashes with no row.
+A statement with no rule has `ABORT`. `REPLACE INTO` is `INSERT OR REPLACE INTO`.
+- `ABORT`: the constraint error, and the statement changes no row.
+- `ROLLBACK`: as `ABORT`, and then the open transaction ends with a rollback: the tables of the `BEGIN` come back, and a later `COMMIT` is `cannot commit - no transaction is active`. With no transaction it is `ABORT`.
+- `FAIL`: the constraint error, and the rows that the statement changed or added before the row that failed stay.
+- `IGNORE`: the row that clashes is not added or not changed, and the statement goes on.
+- `REPLACE`: each row that the row clashes with is removed, and the row goes in. A new row can remove a row of the same statement.
+
+Each row is checked against the table with the changes of the rows before it, in the order of SQLite: the primary key first, then the newest unique index first.
+A statement with a rule computes the rows of its `VALUES` one at a time, as SQLite does: `INSERT OR FAIL INTO t VALUES (4, 4), (1, 1), (5, abs(-9223372036854775807 - 1))` keeps the row 4 and gives the constraint error, because the third row is never computed.
+An error that is no constraint error stops the statement with each rule, and the statement changes nothing. SQLite does so for `integer overflow` in a value. A value that a column does not store here (section "INSERT") is such an error too.
+The rows of the `SELECT` of an `INSERT ... SELECT` are computed before the first row goes in. When the `SELECT` is an error, the statement changes nothing. With `OR FAIL` and `OR ROLLBACK`, SQLite can reach a constraint error of an earlier row first.
+The constraints `NOT NULL`, `CHECK` and `UNIQUE` in a column are not built, so their rules are not either.
+
+#### DEFAULT
+
+A column of `CREATE TABLE` can have `DEFAULT <default>`: a number with or without `+` or `-`, a string literal, `NULL`, `( <expr> )`, `CURRENT_TIME`, `CURRENT_DATE` or `CURRENT_TIMESTAMP`. Of two `DEFAULT`s the last one counts, as in SQLite.
+An `INSERT` that leaves out a column, and `DEFAULT VALUES`, give the column its default, and the column stores it as each other value. A column with no `DEFAULT` gets NULL.
+The expression of `( <expr> )` names no column. It is computed one time at the `CREATE TABLE`, and its error comes at each `INSERT` that needs the value: `DEFAULT (abs(-9223372036854775807 - 1))` makes the table, and `INSERT INTO t(b) VALUES (1)` is then `integer overflow`, there and here. SQLite computes such a default one time for each `INSERT`, also for one that adds no row.
+`CURRENT_TIME`, `CURRENT_DATE` and `CURRENT_TIMESTAMP` are texts of the UTC time of the clock of the machine, read one time for a statement: `HH:MM:SS`, `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS`. The page in the browser has no clock, so they are an error there.
+These are errors, and SQLite makes the table: a name, `TRUE`, `FALSE`, a blob and a sign before a string as a default, and in `( <expr> )` a text, an aggregate function, a subquery and `CURRENT_TIME`. `DEFAULT (changes())` makes the table, and its value is an error at each `INSERT` that needs it.
+The `INTEGER PRIMARY KEY` gets no default: SQLite gives it a new number, and an `INSERT` that leaves it out is an error here (section "INSERT").
+
+#### changes()
+
+`changes()` gives the number of rows that the last `INSERT`, `REPLACE`, `UPDATE` or `DELETE` of the database added, changed or removed: https://www.sqlite.org/lang_corefunc.html#changes. A new database gives 0.
+A row that `REPLACE` removes does not count, and a row that `IGNORE` skips does not count.
+A statement reads the count of before it. `CREATE`, `DROP`, `BEGIN`, `COMMIT`, `END`, `ROLLBACK` and `SELECT` keep the count.
+After a constraint error the count is 0, or with `OR FAIL` the number of rows before the row that failed, as in SQLite. After each other error of a write statement the engine does not know the count of SQLite, and `changes()` is the error `changes() after a write statement that is an error is not supported` until the next write statement.
+`changes()` with an argument is `wrong number of arguments to function changes`.
 
 #### SELECT with FROM
 
@@ -655,7 +725,7 @@ The count of `Database::set_row_combination_limit` adds the row combinations of 
 The limit of `Database::set_result_row_limit` does not count the rows of a subquery: with a limit of 1,000, `SELECT 1 IN (SELECT a FROM big)` gives one row for each number of rows of `big`. The limit of row combinations is the bound of a subquery.
 
 These are errors, and SQLite gives a value for each one:
-- A subquery in the `VALUES` of an `INSERT` and in the `WHERE` of a `DELETE`, and a subquery in `FROM`.
+- A subquery in the `VALUES` of an `INSERT`, in the `WHERE` of a `DELETE`, in an `UPDATE` and in a `DEFAULT`, and a subquery in `FROM`.
 - `IN <table>` such as `1 IN t1`, and a row value such as `(1, 2) IN (SELECT 1, 2)`.
 - An aggregate function in a subquery whose argument names a column of the outer query and no column of the subquery, such as `SELECT (SELECT MAX(t.a) FROM u) FROM t`. SQLite computes it over the rows of the outer query.
 - A subquery that names a column of the outer query, next to an aggregate function of the outer query: `SELECT (SELECT COUNT(*) FROM u WHERE u.a = t.a), COUNT(*) FROM t`. With `GROUP BY`, such a subquery can name only the terms.
@@ -667,6 +737,7 @@ The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has t
 The engine has no limit on the number of tables, of columns of a table or of rows.
 The check of a primary key value and of a unique index for a new row is one lookup. It does not read the rows of the table.
 A `DELETE` reads each row of its table one time.
+An `UPDATE`, and an `INSERT` with a rule other than `ABORT`, read the rows of the table one time more for each unique index or primary key that they can break, to make a map from its keys to the rows. Then the check of each row is one lookup in each map.
 A `BEGIN` and a `COMMIT` copy no row, no table and no index, so their work does not depend on the size of the database. Inside a transaction each change keeps what undoes it (section "Transactions"), so a `ROLLBACK` works on the rows that changed since the `BEGIN`. The undo of a `DELETE` puts its rows back at their places, in place: the rows before its first place stay where they are, and each row after it moves one time, as in the `DELETE`.
 The engine reads the tokens of each expression one time and computes its value from a tree for each row combination, so a `SELECT` on large tables is slow.
 A subquery that names a column of the outer query reads its tables again for each row of the outer query.
@@ -696,10 +767,10 @@ So a script with a `;` inside a string literal is an error: `INSERT INTO t VALUE
 
 The rules are from https://www.sqlite.org/lang_transaction.html and are measured on SQLite 3.46.1. `docs/sqlite-measurements.md` has the queries in the sections `mod transaction` and `execute_script`.
 A transaction holds the changes of the tables in memory. There is no file.
-An open transaction keeps an undo log in memory: for each change since the `BEGIN`, what undoes it. `COMMIT` and `END` drop the log, and `ROLLBACK` applies it in reverse order. An `INSERT` keeps the number of rows before it and no key: its undo takes the primary key values and the keys of the unique indexes from the rows that it removes. A `DELETE` moves its rows into the log with their places, `DROP TABLE` and `DROP INDEX` move the table or the index into the log with its place, and `CREATE TABLE` and `CREATE INDEX` keep what removes them. Nothing is copied. SQLite does the same with pages: for a database in memory it keeps the original of each page that the transaction changes, in its rollback journal in memory (section `mod transaction` of `docs/sqlite-measurements.md`).
-The rule for the code: each code path that changes stored data records its undo entry while a transaction is open. A future `UPDATE` (#158) follows the same rule.
-The log holds each row that a `DELETE` removed and each table and index that a `DROP` removed until the transaction ends: `COMMIT` and `END` free them, `ROLLBACK` puts them back in the tables, and a `Database` that goes away frees them with it. So a `DELETE FROM t` on a table of a million rows inside a transaction keeps the million rows in memory until then.
-The two limits (section "The two limits") do not count the log: they count row combinations and the rows of a result, not memory. A `DELETE`, a `DROP` and an `INSERT ... VALUES` read no row combination, so no limit bounds the size of the log. An `INSERT ... SELECT` adds to the count of row combinations as each `SELECT` does, and its entry in the log is one number of rows, whatever it inserts.
+An open transaction keeps an undo log in memory: for each change since the `BEGIN`, what undoes it. `COMMIT` and `END` drop the log, and `ROLLBACK` applies it in reverse order. An `INSERT` keeps the number of rows before it and no key: its undo takes the primary key values and the keys of the unique indexes from the rows that it removes. A `DELETE` moves its rows into the log with their places, an `UPDATE` moves the old value of each changed row into the log with its place, `DROP TABLE` and `DROP INDEX` move the table or the index into the log with its place, and `CREATE TABLE` and `CREATE INDEX` keep what removes them. A statement with a conflict rule keeps up to three entries, in this order: the rows that a `REPLACE` removed, the old values of the changed rows, and the number of rows before its new rows. Nothing is copied. SQLite does the same with pages: for a database in memory it keeps the original of each page that the transaction changes, in its rollback journal in memory (section `mod transaction` of `docs/sqlite-measurements.md`).
+The rule for the code: each code path that changes stored data records its undo entry while a transaction is open. `UPDATE`, `REPLACE` and `INSERT OR <rule>` follow it.
+The log holds each row that a `DELETE` or a `REPLACE` removed, each old value of an `UPDATE`, and each table and index that a `DROP` removed until the transaction ends: `COMMIT` and `END` free them, `ROLLBACK` puts them back in the tables, and a `Database` that goes away frees them with it. So a `DELETE FROM t` on a table of a million rows inside a transaction keeps the million rows in memory until then.
+The two limits (section "The two limits") do not count the log: they count row combinations and the rows of a result, not memory. A `DELETE`, a `DROP`, an `INSERT ... VALUES` and an `UPDATE` with no `FROM` read no row combination, so no limit bounds the size of the log. An `INSERT ... SELECT` adds to the count of row combinations as each `SELECT` does, and its entry in the log is one number of rows, whatever it inserts.
 Before a `ROLLBACK` changes a table, it checks each entry of the log against the tables, in the order in which it applies them. An entry that does not fit is an error that names it, `the undo log does not fit the tables at entry 2 of 5: ...`: the `ROLLBACK` then changes nothing and the transaction stays open. No statement makes such a log. The check compares the places and the numbers of tables, rows, columns and indexes, so a code path that forgets to record its entry gives this error when the numbers no longer match, not tables that are half rolled back. A forgotten entry whose numbers still match is not found by the check.
 
 - `BEGIN [DEFERRED | IMMEDIATE | EXCLUSIVE] [TRANSACTION]` starts a transaction. In SQLite the three kinds differ in when the transaction starts to read and to write the database file, and so in its locks. A `Database` here has no file and no lock, so the three are one kind. The keywords are case-insensitive.
@@ -707,7 +778,7 @@ Before a `ROLLBACK` changes a table, it checks each entry of the log against the
 - `ROLLBACK [TRANSACTION]` ends it and undoes each change since the `BEGIN`: the rows of each table, the tables that were made or dropped, and the indexes that were made or dropped, with their unique checks. The rows come back in their order, so a `SELECT` with no `ORDER BY` gives them in the order of before, as in SQLite.
 - `BEGIN` inside a transaction is the error `cannot start a transaction within a transaction`, and the transaction stays open.
 - `COMMIT` and `END` with no transaction are the error `cannot commit - no transaction is active`, and `ROLLBACK` with no transaction is `cannot rollback - no transaction is active`.
-- A statement that is an error inside a transaction changes nothing, as outside one, and the transaction stays open. Measured on SQLite with a type error in the third row of an `INSERT` of five rows, `INSERT INTO p VALUES(1, 1), (2, 2), ('x', 3), (4, 4), (5, 5)` on `p(pk INTEGER PRIMARY KEY, a INTEGER)`: the error adds no row there and here, and a later `COMMIT` keeps the rows of the statements before it. The same holds for a `UNIQUE` error in the third row, and for an integer overflow in the third row of an `INSERT ... SELECT` and of a `DELETE`.
+- A statement that is an error inside a transaction changes nothing, as outside one, and the transaction stays open. There are two exceptions, as in SQLite (section "Conflict rules"): a constraint error of `OR FAIL` keeps the rows before the row that failed, and a constraint error of `OR ROLLBACK` ends the transaction with a rollback. Measured on SQLite with a type error in the third row of an `INSERT` of five rows, `INSERT INTO p VALUES(1, 1), (2, 2), ('x', 3), (4, 4), (5, 5)` on `p(pk INTEGER PRIMARY KEY, a INTEGER)`: the error adds no row there and here, and a later `COMMIT` keeps the rows of the statements before it. The same holds for a `UNIQUE` error in the third row, and for an integer overflow in the third row of an `INSERT ... SELECT` and of a `DELETE`.
 - `Database::in_transaction` is true between a `BEGIN` and its `COMMIT`, `END` or `ROLLBACK`.
 - A transaction that is open when the `Database` goes away ends with it. Nothing else holds its changes.
 - Each other form is an error here: a name after `TRANSACTION`, which SQLite accepts, and `SAVEPOINT`, `RELEASE` and `ROLLBACK TO`, which SQLite runs.
@@ -729,7 +800,7 @@ A `SELECT` that takes the count above the limit is an error that names the limit
 The `SELECT` of an `INSERT ... SELECT` counts as each other `SELECT` does, for this limit and for the limit on the rows of a result.
 Each run of a subquery counts for this limit as a `SELECT` does: the section "Subqueries" says how many times a subquery runs. A run of a subquery that takes the count above the limit is the same error, and the number after `the statements before it read` then has the row combinations that the statement counted before that run.
 A statement that is an error adds nothing to the count: the count goes back to the number of before the statement. That holds for each error, not only for this one, and also when the outer query or a subquery of the statement counted before the error. So the row combinations that such a statement read are not in the count.
-An `INSERT ... VALUES`, a `DELETE`, each `CREATE` and `DROP`, and `BEGIN`, `COMMIT`, `END` and `ROLLBACK` read no row combination.
+An `INSERT ... VALUES`, a `DELETE`, an `UPDATE` with no `FROM`, each `CREATE` and `DROP`, and `BEGIN`, `COMMIT`, `END` and `ROLLBACK` read no row combination. An `UPDATE` with `FROM` reads one for each combination of one row of its table and one row of each table of its `FROM`, and counts them as a `SELECT` does.
 The two limits count the statements inside a transaction as they count them outside one. A `ROLLBACK` undoes the changes of the tables and gives back none of the row combinations that were counted. This is a rule of this engine: SQLite has no such limit.
 A `SELECT` without `FROM` reads none of its own. It adds the row combinations of each run of its subqueries: `SELECT (SELECT COUNT(*) FROM t)` adds the rows of `t`.
 A `SELECT` with a table that has no row reads none too, so it is never this error.
@@ -826,7 +897,7 @@ An item is an expression with an optional alias.
 
 #### Operators and precedence
 
-An expression can use integer literals, real literals of the form `<digits>.<digits>`, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` and `NOT IN` with a list or with a subquery, a subquery in parentheses as an operand, `EXISTS`, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `abs`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
+An expression can use integer literals, real literals of the form `<digits>.<digits>`, `NULL`, unary `+` and `-`, binary `+ - * / %`, the comparisons `= == <> != < <= > >=`, `IS NULL`, `IS NOT NULL`, `BETWEEN`, `NOT BETWEEN`, `IN` and `NOT IN` with a list or with a subquery, a subquery in parentheses as an operand, `EXISTS`, `NOT`, `AND`, `OR`, parentheses, `COALESCE`, `NULLIF`, `abs`, `changes()`, `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `CAST(<expr> AS INTEGER)`, `CAST(<expr> AS REAL)` and `CASE`.
 The precedence of the operators is the table in section 2 of https://www.sqlite.org/lang_expr.html, and operators of one row group from left to right.
 
 #### Comparisons and logic

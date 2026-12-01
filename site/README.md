@@ -215,7 +215,7 @@ The list "Examples that work" has 10 examples:
 - "Undo with ROLLBACK": two rows in a transaction, undone, and the count 1.
 
 On load, the box holds the first example, and the page runs it, so the first screen shows a result.
-The list "Not built yet: these give a clear error, never a guess" has `SELECT 1 << 2`, an `UPDATE` of a table and `SAVEPOINT s`.
+The list "Not built yet: these give a clear error, never a guess" has `SELECT 1 << 2`, a `JOIN` with `ON` and `SAVEPOINT s`.
 A test of `wasm/` runs each example of the two lists, and checks the rows of each example that works against the answer of SQLite.
 The examples that left the page when the list became 10 keep a test in `server/src/lib.rs`: `examples_that_left_the_page_keep_their_answers`.
 

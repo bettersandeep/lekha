@@ -198,14 +198,14 @@ fn insert_with_an_error_adds_no_row() {
         // The other forms of INSERT. SQLite gives an error too for the three with a
         // column that the table does not have, or with a wrong number of values.
         "INSERT INTO t(a, nosuch) VALUES(1, 2)",
-        "INSERT INTO t DEFAULT VALUES",
+        "INSERT INTO main.t DEFAULT VALUES",
         "INSERT INTO t SELECT 1",
         "INSERT INTO t SELECT * FROM v",
-        "INSERT OR REPLACE INTO t VALUES(1, 2)",
-        "INSERT OR IGNORE INTO t VALUES(1, 2)",
-        "REPLACE INTO t VALUES(1, 2)",
+        "INSERT OR REPLACE INTO main.t VALUES(1, 2)",
+        "INSERT OR IGNORE INTO t VALUES(1, 2) RETURNING a",
+        "REPLACE INTO main.t VALUES(1, 2)",
         "INSERT INTO main.t VALUES(1, 2)",
-        "INSERT INTO t AS z VALUES(1, 2)",
+        "INSERT INTO t AS z VALUES(1, 2) ON CONFLICT DO NOTHING",
         "INSERT INTO t VALUES(1, 2) RETURNING a",
         "INSERT INTO t VALUES(1, 2) ON CONFLICT DO NOTHING",
     ] {

@@ -430,5 +430,143 @@ class MapCaptionTest(unittest.TestCase):
         self.assertNotIn("SQLite's test file", INDEX_HTML)
 
 
+def top_function(name):
+    """Returns the text of one function at the top level of site.js, from its first line to its closing brace."""
+    start = SITE_JS.index(f"\nfunction {name}(") + 1
+    return SITE_JS[start : SITE_JS.index("\n}\n", start) + 3]
+
+
+def css_rule(selector, after=0):
+    """The text of the first rule of site.css with this selector, from `after` on, and the check that it is not in
+    a media query."""
+    start = SITE_CSS.index(f"\n{selector} {{\n", after) + 1
+    before = SITE_CSS[:start]
+    assert before.count("{") == before.count("}"), selector
+    return SITE_CSS[start : SITE_CSS.index("}", start) + 1]
+
+
+class UnderOneStepTest(unittest.TestCase):
+    """A time of the browser under one step of its clock (0.1 ms) shows as "under 0.1 ms"."""
+
+    def under_step(self, note):
+        """underStep of site.js, run in Python: its pattern and its replacement, read from the file."""
+        match = re.fullmatch(
+            r'function underStep\(note\) \{\n  return note\.replace\(/(.+)/g, "\$1under 0\.1"\);\n\}\n',
+            top_function("underStep"),
+        )
+        self.assertIsNotNone(match, top_function("underStep"))
+        return re.sub(match.group(1), lambda found: f"{found.group(1)}under 0.1", note)
+
+    def test_a_time_of_the_browser_that_reads_0_0_shows_as_under_0_1_ms(self):
+        nbsp = " "
+        for note, shown in [
+            (
+                f"Answered by your browser. The engine took 0.0{nbsp}ms. The whole run took 0.3{nbsp}ms.",
+                f"Answered by your browser. The engine took under 0.1{nbsp}ms. The whole run took 0.3{nbsp}ms.",
+            ),
+            (
+                f"Answered by your browser. The engine took 0.0{nbsp}ms. The whole run took 0.0{nbsp}ms.",
+                f"Answered by your browser. The engine took under 0.1{nbsp}ms. The whole run took under 0.1{nbsp}ms.",
+            ),
+            # The time of the Pi has 3 decimals and keeps them. The whole request is a time of the browser.
+            (
+                f"Answered by the Raspberry Pi. The engine took 0.000{nbsp}ms. The whole request took 0.0{nbsp}ms.",
+                f"Answered by the Raspberry Pi. The engine took 0.000{nbsp}ms. The whole request took under 0.1{nbsp}ms.",
+            ),
+        ]:
+            self.assertEqual(self.under_step(note), shown)
+            self.assertIn(f"under 0.1{nbsp}ms.", self.under_step(note))
+
+    def test_other_times_keep_their_digits(self):
+        nbsp = " "
+        for note in [
+            f"Answered by your browser. The engine took 0.1{nbsp}ms. The whole run took 0.4{nbsp}ms.",
+            f"Answered by your browser. The engine took 10.0{nbsp}ms. The whole run took 100.0{nbsp}ms.",
+            f"Answered by the Raspberry Pi. The engine took 0.412{nbsp}ms. The whole request took 182.4{nbsp}ms.",
+            f"Answered by the Raspberry Pi. The engine took 0.040{nbsp}ms. The whole request took 20.0{nbsp}ms.",
+            f"Answered by the Raspberry Pi. The whole request took 1.0{nbsp}ms.",
+        ]:
+            self.assertEqual(self.under_step(note), note)
+
+    def test_the_line_below_each_answer_goes_through_under_step(self):
+        # show() writes the note of both "Run" and "Ask the Pi".
+        self.assertIn("    source.textContent = underStep(note);\n", SITE_JS)
+        self.assertEqual(SITE_JS.count("underStep("), 2)
+        self.assertEqual(SITE_JS.count("textContent = note"), 0)
+
+
+class ChartOpensAtTheNewestMergeTest(unittest.TestCase):
+    def test_the_box_scrolls_to_its_end_each_time_that_the_chart_is_drawn(self):
+        figure = function("chartFigure")
+        self.assertIn(
+            "      if (space !== drawn) {\n"
+            "        drawn = space;\n"
+            "        holder.replaceChildren(chart(merges, space));\n"
+            "        // The newest merge is on the right, so the box opens at its end.\n"
+            "        holder.scrollLeft = holder.scrollWidth;\n"
+            "      }\n",
+            figure,
+        )
+        # The page draws the chart on load, after the chart is in the page, so the box has its width.
+        loaded = SITE_JS[SITE_JS.index('Promise.all([load("journey.json"), load("challenges.json")])') :]
+        self.assertLess(loaded.index("body.replaceChildren(\n        figure,"), loaded.index("      draw();\n"))
+
+    def test_a_visible_line_says_that_the_chart_scrolls_sideways(self):
+        figure = function("chartFigure")
+        self.assertIn(
+            '"Scroll the chart sideways: it opens at the newest merge, and the older merges are on its left.",', figure
+        )
+        self.assertIn("sideways.hidden = holder.scrollWidth <= holder.clientWidth;", figure)
+        # The line is under the box and above the text of the chart.
+        self.assertIn("figure.append(holder, sideways, caption);", figure)
+        self.assertIn("margin-top: 8px;", css_rule(".chart > .hint"))
+
+    def test_the_border_is_on_the_box_so_the_box_has_its_whole_border(self):
+        self.assertNotIn("border", css_rule(".chart svg"))
+        box = css_rule(".chart .scroll")
+        for part in ["border: 1px solid var(--line);", "border-radius: 8px;", "background: var(--box);"]:
+            self.assertIn(part, box)
+
+
+class LargeDiamondTest(unittest.TestCase):
+    def test_a_diamond_is_12_pixels_high_at_each_step(self):
+        body = function("chart")
+        self.assertIn("const DIAMOND_HALF_HEIGHT = 6;", SITE_JS)
+        self.assertIn("const h = fixed(DIAMOND_HALF_HEIGHT);", body)
+        self.assertIn("m0 -${h}l${d} ${h}l-${d} ${h}l-${d} -${h}z", body)
+
+    def test_the_diamond_is_larger_than_a_circle_and_keeps_the_gap_at_each_step(self):
+        # The circle has the default line of 1 pixel: no rule of site.css sets its width.
+        self.assertNotIn("stroke-width", css_rule(".chart .flat"))
+        for step in [6, 7.3, 9, 14, 40, 582]:
+            half = min(6, (step - 2) / 2)
+            circle = 2 * min(2.5, half) + 1
+            diamond_high = 2 * 6
+            self.assertGreaterEqual(diamond_high, 2 * circle, step)
+            self.assertGreaterEqual(step - 2 * half, 2, step)
+
+    def test_the_text_under_the_chart_calls_the_diamond_large_and_the_circle_small(self):
+        self.assertIn(
+            '"◆ A large full diamond is a merge that raised the score. ○ A small open circle is a merge that did not. " +',
+            function("chartFigure"),
+        )
+
+
+class GapTest(unittest.TestCase):
+    def test_the_hint_line_has_a_gap_of_8_pixels_below_the_buttons(self):
+        self.assertIn('<p class="buttons">', INDEX_HTML)
+        buttons = INDEX_HTML.index('<p class="buttons">')
+        self.assertTrue(INDEX_HTML[INDEX_HTML.index("</p>\n", buttons) + 5 :].startswith('<p class="hint">'))
+        self.assertEqual(css_rule(".buttons + .hint"), ".buttons + .hint {\n  margin-top: 8px;\n}")
+
+    def test_the_links_of_the_header_have_the_gap_of_its_paragraphs_when_they_wrap(self):
+        self.assertIn("margin-top: 8px;", css_rule("header p"))
+        first = SITE_CSS.index("\n.links {\n")
+        self.assertEqual(css_rule(".links", first + 1), ".links {\n  row-gap: 8px;\n}")
+
+    def test_the_lead_wraps_each_line_as_far_as_it_fits(self):
+        self.assertIn("text-wrap: wrap;", css_rule(".lead"))
+
+
 if __name__ == "__main__":
     unittest.main()

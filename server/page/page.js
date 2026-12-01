@@ -107,6 +107,14 @@ function timeNote(engine, ms) {
   return `Answered by the Raspberry Pi.${took} The whole request took ${wholeTime(ms, engine)}\u00a0ms.`;
 }
 
+// A time of the clock of the browser has 1 decimal, and that clock moves in steps of 0.1 ms or more: a time that
+// reads 0.0 was under one step. So the line says "under 0.1" for it, and a short time never reads as no time.
+// The pattern takes only a whole 0.0 right before its unit: 10.0 does not match, and a time of the engine, with its
+// 3 decimals (0.000), keeps its digits. The same as site/site.js.
+function underStep(note) {
+  return note.replace(/(^|[^\d.])0\.0(?=\xa0ms)/g, "$1under 0.1");
+}
+
 // Shows the answer of the engine: a line with the row count and the rows as a table,
 // or the error in a box of its own.
 function show(answer, ms, engine) {
@@ -130,6 +138,9 @@ function show(answer, ms, engine) {
     }
   }
   parts.push(paragraph("hint source", timeNote(engine, ms)));
+  // The line of the times is the last part.
+  const note = parts[parts.length - 1];
+  note.textContent = underStep(note.textContent);
   result.replaceChildren(...parts);
 }
 

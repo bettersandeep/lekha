@@ -302,8 +302,10 @@ impl Aggregates {
 
     /// Adds the row combination of `compute` to each aggregate function.
     /// A NULL counts only for `COUNT(*)`.
+    /// Each aggregate function is one unit of work for each row combination that it adds.
     pub(super) fn add(&mut self, compute: &mut Compute<'_, '_>) -> Result<(), Error> {
         for aggregate in &mut self.list {
+            compute.tick();
             if let Some(arg) = aggregate.arg {
                 let Some(value) = compute.needed(arg)? else {
                     if let Some(bare) = &mut self.bare

@@ -16,7 +16,8 @@ use super::tables::{Entry, Slot, Table, from_at, store};
 use super::target::{decisions, rowid_order};
 use super::tree::Tree;
 use super::value::Cell;
-use super::{Compute, Limits, Parser, is_keyword};
+use super::work::units;
+use super::{Compute, Limits, Parser, Work, is_keyword};
 use crate::Error;
 use crate::lexer::{Token, string_text};
 
@@ -150,15 +151,19 @@ fn assign(
 /// unique index of a column that the statement changes, in each order of the rows: each new
 /// key is the key of no other row of the table, and no two new keys are equal. Then the rows
 /// change in each order with the same result, and the order of SQLite does not matter.
+/// For each such index it reads the key of each row and of each new value: that many units of
+/// `work`, counted before it reads them.
 fn independent(
     table: &Table,
     touched: &dyn Fn(usize) -> bool,
     updates: &[(usize, Vec<Cell>)],
-) -> bool {
+    work: &Work,
+) -> Result<bool, Error> {
     for index in &table.indexes {
         if !index.is_unique() || !index.columns().iter().any(|column| touched(*column)) {
             continue;
         }
+        work.charge(units(table.rows.len() + updates.len(), 1))?;
         let columns = index.columns();
         let mut keys = HashMap::new();
         for (place, row) in table.rows.iter().enumerate() {
@@ -172,11 +177,11 @@ fn independent(
                 continue;
             };
             if keys.get(&entry).is_some_and(|other| other != place) || !new.insert(entry) {
-                return false;
+                return Ok(false);
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// The error for an `UPDATE` whose result depends on an order of the rows that the engine
@@ -250,8 +255,6 @@ pub(super) fn update(
     let touched = |column: usize| assigned.iter().any(|(c, _)| *c == column);
     let primary = table.primary_key.is_some_and(touched);
     let tree = &parser.tree;
-    let mut compute = Compute::new(tree);
-    compute.changes = limits.changes;
 
     // `Visit` with `FROM`: SQLite joins the tables first, so each `WHERE` and each value is
     // computed before a row changes, and the rows change in the order of the join, which is
@@ -282,6 +285,14 @@ pub(super) fn update(
             }
             limits.count(combinations)?;
         }
+    }
+    // Each value and each `WHERE` counts its units of work, and so do the rows that the
+    // statement reads (`decisions`), checks (`Draft`) and writes (`conflict::end`).
+    let work = &limits.work;
+    let mut compute = Compute::new(tree);
+    compute.changes = limits.changes;
+    compute.work = Some(work);
+    if !picked.is_empty() {
         let mut updates = Vec::new();
         for place in rowid_order(table)? {
             let mut found: Option<Vec<Cell>> = None;
@@ -322,19 +333,20 @@ pub(super) fn update(
             }
             updates.extend(found.map(|row| (place, row)));
         }
-        if updates.len() >= 2 && !independent(table, &touched, &updates) {
+        if updates.len() >= 2 && !independent(table, &touched, &updates, work)? {
             return Err(order_not_known().into());
         }
-        let mut draft = Draft::new(table, rule, &touched);
+        let mut draft = Draft::new(table, rule, &touched, work)?;
         let mut failed = None;
         for (place, row) in updates {
+            work.charge(draft.checks())?;
             if let Err(error) = draft.update(Place::Old(place), row) {
                 failed = Some(error);
                 break;
             }
         }
         let done = draft.finish();
-        return conflict::end(tables, at, transaction, done, failed);
+        return conflict::end(tables, at, work, transaction, done, failed);
     }
 
     // `Visit` with no `FROM`. SQLite first makes the list of the rowids of the `WHERE` when the
@@ -367,7 +379,7 @@ pub(super) fn update(
                 Err(error) => return Err(Error(error.0.clone()).into()),
             }
         }
-        if updates.len() >= 2 && !independent(table, &touched, &updates) {
+        if updates.len() >= 2 && !independent(table, &touched, &updates, work)? {
             return Err(order_not_known().into());
         }
     }
@@ -376,7 +388,7 @@ pub(super) fn update(
         Some(Cell::Int(value)) => Some(*value),
         _ => None,
     };
-    let mut draft = Draft::new(table, rule, &touched);
+    let mut draft = Draft::new(table, rule, &touched, work)?;
     let mut failed = None;
     for (place, decision) in visits {
         if !decision? {
@@ -396,13 +408,14 @@ pub(super) fn update(
         compute.row.clear();
         compute.row.extend_from_slice(row);
         let row = assign(&mut compute, tree, table, &assigned)?;
+        work.charge(draft.checks())?;
         if let Err(error) = draft.update(place, row) {
             failed = Some(error);
             break;
         }
     }
     let done = draft.finish();
-    conflict::end(tables, at, transaction, done, failed)
+    conflict::end(tables, at, work, transaction, done, failed)
 }
 
 /// True when the two rows have the same values with the same types.

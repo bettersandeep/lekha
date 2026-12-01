@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use super::value::Cell;
-use super::{Compute, Parser};
+use super::{Compute, Parser, Work};
 use crate::Error;
 use crate::lexer::{Token, string_text};
 
@@ -39,8 +39,10 @@ impl Parser<'_> {
     /// literal, `NULL`, `CURRENT_TIME`, `CURRENT_DATE` or `CURRENT_TIMESTAMP`. The expression
     /// names no column, so its value is computed here, and its error waits for an `INSERT`
     /// that needs it. `changes()` has no count here. Each other form is an error here.
+    /// The expression counts its units of work in `work`, and the work limit is an error of
+    /// the statement, not of the default.
     /// Measurements: `docs/sqlite-measurements.md`, section `mod defaults`.
-    pub(super) fn column_default(&mut self) -> Result<ColumnDefault, Error> {
+    pub(super) fn column_default(&mut self, work: &Work) -> Result<ColumnDefault, Error> {
         let negative = match self.peek() {
             Some(Token::Plus) => Some(false),
             Some(Token::Minus) => Some(true),
@@ -66,7 +68,10 @@ impl Parser<'_> {
                     return Err(self.unexpected());
                 }
                 let mut compute = Compute::new(&self.tree);
-                match compute.needed(id) {
+                compute.work = Some(work);
+                let value = compute.needed(id);
+                work.check()?;
+                match value {
                     Ok(value) => ColumnDefault::Value(Cell::of(value)),
                     Err(error) => ColumnDefault::Error(error.0),
                 }

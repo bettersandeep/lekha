@@ -2189,7 +2189,8 @@ SQLite gives an error too for `DELETE FROM t x`, `DELETE t`, `DELETE FROM t WHER
 `DELETE FROM t WHERE a = 1 ORDER BY a` ("ORDER BY without LIMIT on DELETE").
 
 The engine does not count the rows that a `DELETE` reads for the limit on the row
-combinations. That limit is for the `SELECT`s of a database (`README.md`, "The two limits").
+combinations. That limit is for the `SELECT`s of a database (`README.md`, "The limits"). The
+work limit counts them: one unit for each row that the `DELETE` reads.
 
 ## kept
 

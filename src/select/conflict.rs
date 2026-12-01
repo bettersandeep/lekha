@@ -11,11 +11,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::Parser;
 use super::changes::Failed;
 use super::tables::{Key, Table, key, stored, unique_failed};
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
+use super::work::units;
+use super::{Parser, Work};
 use crate::Error;
 
 /// The conflict rule of a statement. A statement with no `OR` has `Abort`.
@@ -103,7 +104,14 @@ impl<'t> Draft<'t> {
     /// A draft of `table` with no change. `touched` is true for each column that the
     /// statement can change: each column for an `INSERT`, and the assigned ones for an
     /// `UPDATE`. A constraint with no such column cannot fail, so it is not checked.
-    pub(super) fn new(table: &'t Table, rule: Rule, touched: &dyn Fn(usize) -> bool) -> Self {
+    /// The draft reads the key of each row of the table for each constraint: that many units
+    /// of `work`, counted before it reads them.
+    pub(super) fn new(
+        table: &'t Table,
+        rule: Rule,
+        touched: &dyn Fn(usize) -> bool,
+        work: &Work,
+    ) -> Result<Self, Error> {
         let mut constraints = Vec::new();
         let primary = table.primary_key.filter(|column| touched(*column));
         constraints.extend(primary.map(|column| vec![column]));
@@ -112,6 +120,7 @@ impl<'t> Draft<'t> {
                 constraints.push(index.columns().to_vec());
             }
         }
+        work.charge(units(table.rows.len(), constraints.len()))?;
         let uniques = constraints
             .into_iter()
             .map(|columns| {
@@ -124,7 +133,7 @@ impl<'t> Draft<'t> {
                 Unique { columns, keys }
             })
             .collect();
-        Draft {
+        Ok(Draft {
             table,
             rule,
             changed: HashMap::new(),
@@ -132,11 +141,18 @@ impl<'t> Draft<'t> {
             uniques,
             primary: primary.is_some(),
             count: 0,
-        }
+        })
     }
 
     pub(super) fn table(&self) -> &'t Table {
         self.table
+    }
+
+    /// The units of work of the check of one row: one for each constraint of the draft. The
+    /// caller counts them before `insert` or `update`, so the error of the work limit is never
+    /// a constraint error of the row.
+    pub(super) fn checks(&self) -> u64 {
+        units(self.uniques.len(), 1)
     }
 
     /// The row at `place` now, or `None` for a row that the statement removed.
@@ -291,6 +307,25 @@ pub(super) struct Done {
 }
 
 impl Done {
+    /// The units of work of `apply` on `table`: one for each row that it writes (a changed row
+    /// and a new row), one for each key that it removes or adds (each unique constraint of
+    /// the table for each changed or removed row, and again for each changed or new row), and
+    /// in an open transaction one for each row that moves into the undo log and one for the
+    /// entry of the new rows.
+    fn cost(&self, table: &Table, open: bool) -> u64 {
+        let (changed, removed, added) = (self.changed.len(), self.removed.len(), self.added.len());
+        let keys = table.unique_constraints();
+        let mut cost = units(changed + added, 1)
+            .saturating_add(units(changed + removed, keys))
+            .saturating_add(units(changed + added, keys));
+        if open {
+            cost = cost
+                .saturating_add(units(removed + changed, 1))
+                .saturating_add(u64::from(added > 0));
+        }
+        cost
+    }
+
     /// Makes the changes in the table at the place `at` and gives the count of `changes()`.
     /// The keys of each changed or removed row leave first, so a new value can take the key
     /// of a row that goes. Then the removed rows leave, the changed rows get their new values
@@ -415,14 +450,20 @@ pub(super) fn restore(table: &mut Table, changed: Vec<(usize, Vec<Cell>)>) {
 /// `failed` is the constraint error of the row that stopped it. With no error the changes go
 /// in. With `FAIL` the changes of the rows before that row go in, and with each other rule
 /// none. `OR ROLLBACK` then rolls back the open transaction: `Failed::rollback`.
+/// Changes that go in count their units of work first (`Done::cost`): above the work limit
+/// the statement is that error, and it changes nothing.
 pub(super) fn end(
     tables: &mut [Table],
     at: usize,
+    work: &Work,
     transaction: &mut Transaction,
     done: Done,
     failed: Option<Error>,
 ) -> Result<usize, Failed> {
     let rule = done.rule;
+    if failed.is_none() || rule == Rule::Fail {
+        work.charge(done.cost(&tables[at], transaction.is_open()))?;
+    }
     match failed {
         None => Ok(done.apply(&mut tables[at], at, transaction)),
         Some(error) if rule == Rule::Fail => {
@@ -442,20 +483,22 @@ pub(super) fn insert_rows(
     tables: &mut [Table],
     at: usize,
     rule: Rule,
+    work: &Work,
     transaction: &mut Transaction,
     next: &mut dyn FnMut() -> Option<Result<Vec<Cell>, Error>>,
 ) -> Result<usize, Failed> {
-    let mut draft = Draft::new(&tables[at], rule, &|_| true);
+    let mut draft = Draft::new(&tables[at], rule, &|_| true, work)?;
     let mut failed = None;
     while let Some(row) = next() {
         let row = stored(draft.table(), row?)?;
+        work.charge(draft.checks())?;
         if let Err(error) = draft.insert(row) {
             failed = Some(error);
             break;
         }
     }
     let done = draft.finish();
-    end(tables, at, transaction, done, failed)
+    end(tables, at, work, transaction, done, failed)
 }
 
 #[cfg(test)]

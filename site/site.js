@@ -14,7 +14,7 @@ let engine = null;
 let newest = 0; // The number of the newest run.
 
 // One run of the script in the engine, in three calls of lekha.wasm:
-// `load` copies the script and makes a new database with the two limits, `run` runs the statements,
+// `load` copies the script and makes a new database with its limits, `run` runs the statements,
 // and `take_answer` writes the JSON of the answer and frees the database.
 // engineMs is the time of `run` alone: from the start of the script to the end of its last statement,
 // as the Pi measures it. It is not there when the script did not run.

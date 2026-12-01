@@ -26,7 +26,8 @@ use super::subquery;
 use super::transaction::{Transaction, Undo};
 use super::tree::Tree;
 use super::value::{Cell, Num, text_in_expression};
-use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, is_keyword};
+use super::work::units;
+use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, Work, is_keyword};
 use crate::lexer::{Token, string_text};
 use crate::{Error, Value};
 
@@ -58,6 +59,20 @@ pub struct Table {
     pub(super) rows: Vec<Vec<Cell>>,
     /// The indexes of the table, in the order of their `CREATE INDEX`.
     pub(super) indexes: Vec<Index>,
+}
+
+impl Table {
+    /// The number of unique constraints of the table: the `INTEGER PRIMARY KEY` and each unique
+    /// index. A row has one key for each of them, so a row that a statement writes, removes or
+    /// puts back is this many units of the work limit for its keys.
+    pub(super) fn unique_constraints(&self) -> usize {
+        usize::from(self.primary_key.is_some())
+            + self
+                .indexes
+                .iter()
+                .filter(|index| index.is_unique())
+                .count()
+    }
 }
 
 /// One table of a `FROM`.
@@ -535,15 +550,17 @@ impl<'a> Parser<'a> {
     /// The rows of the lists of a `VALUES`, one value for each entry.
     /// A value has no column in it, so it is computed with no row. The error is the first
     /// value of the statement that the engine did not compute: `Deferred::computed` has it.
-    /// `changes` is the count of `changes()` of before the statement.
+    /// `changes` is the count of `changes()` of before the statement, and `work` the work limit
+    /// of the database: an error of the work limit comes before each error of a value.
     pub(super) fn computed(
         &self,
         lists: &[Vec<Entry<'a>>],
         changes: Changes,
+        work: &Work,
     ) -> Result<Vec<Vec<Cell>>, Error> {
         lists
             .iter()
-            .map(|list| self.computed_list(list, changes))
+            .map(|list| self.computed_list(list, changes, work))
             .collect()
     }
 
@@ -553,6 +570,7 @@ impl<'a> Parser<'a> {
         &self,
         list: &[Entry<'a>],
         changes: Changes,
+        work: &Work,
     ) -> Result<Vec<Cell>, Error> {
         let mut row = Vec::with_capacity(list.len());
         for entry in list {
@@ -561,7 +579,9 @@ impl<'a> Parser<'a> {
                 Entry::Expr(id) => {
                     let mut compute = Compute::new(&self.tree);
                     compute.changes = changes;
+                    compute.work = Some(work);
                     let value = compute.value(*id);
+                    compute.check_work()?;
                     if let Some(error) = compute.deferred.first() {
                         return Err(error);
                     }
@@ -652,13 +672,23 @@ pub(super) fn store(ty: Type, primary: bool, value: Cell) -> Result<Cell, Error>
 /// gives their number. When one row is an error, the table gets no row: the rule `ABORT` of
 /// the module `conflict`. The primary key is checked before `NewKeys::check`, with one lookup
 /// in `Table::keys`. A constraint error sets the count of `changes()` to 0, as in SQLite.
+/// Before it reads a row it counts the units of work: one for each row, one for each key of
+/// each row, and one for the entry of an open transaction.
 /// Measurements: `docs/sqlite-measurements.md`, sections `add_rows` and `mod changes`.
 pub(super) fn add_rows(
     table: &mut Table,
     at: usize,
     rows: Vec<Vec<Cell>>,
+    work: &Work,
     transaction: &mut Transaction,
 ) -> Result<usize, Failed> {
+    let entry = u64::from(transaction.is_open() && !rows.is_empty());
+    let keys = units(rows.len(), table.unique_constraints());
+    work.charge(
+        units(rows.len(), 1)
+            .saturating_add(keys)
+            .saturating_add(entry),
+    )?;
     let mut stored_rows = Vec::with_capacity(rows.len());
     // The primary key values and the index keys of the rows of this statement.
     let mut keys = HashSet::new();
@@ -714,8 +744,11 @@ pub(super) fn stored(table: &Table, row: Vec<Cell>) -> Result<Vec<Cell>, Error> 
 /// where SQLite makes a table. A table name that exists, a column name two times and a
 /// table name that starts with `sqlite_` are errors, as in SQLite.
 /// Measurements: `docs/sqlite-measurements.md`, section `create`.
+/// The value of a `DEFAULT` expression counts its units of work, and so does the entry of an
+/// open transaction, before the table is added.
 pub(super) fn create(
     tables: &mut Vec<Table>,
+    work: &Work,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -754,7 +787,7 @@ pub(super) fn create(
                 }
                 primary = true;
             } else if parser.keyword("DEFAULT") {
-                default = parser.column_default()?;
+                default = parser.column_default(work)?;
             } else {
                 break;
             }
@@ -796,6 +829,7 @@ pub(super) fn create(
     if index::find(tables, name).is_some() {
         return Err(Error(format!("there is already an index named {name}")));
     }
+    work.charge(u64::from(transaction.is_open()))?;
     tables.push(Table {
         name: name.to_string(),
         columns,
@@ -1011,10 +1045,11 @@ pub(super) fn insert(
             Pending::Cells(rows)
         }
     };
+    let work = &limits.work;
     match rule {
         None | Some(Rule::Abort) => {
             let rows = match rows {
-                Pending::Lists(lists) => parser.computed(&lists, changes)?,
+                Pending::Lists(lists) => parser.computed(&lists, changes, work)?,
                 Pending::Cells(rows) => rows,
             };
             let rows = if plain {
@@ -1023,7 +1058,7 @@ pub(super) fn insert(
                 let full = rows.iter().map(|row| filled(&fills, row));
                 full.collect::<Result<Vec<_>, _>>()?
             };
-            add_rows(&mut tables[at], at, rows, transaction)
+            add_rows(&mut tables[at], at, rows, work, transaction)
         }
         Some(rule) => {
             let (lists, mut rows) = match rows {
@@ -1033,12 +1068,12 @@ pub(super) fn insert(
             let mut lists = lists.iter();
             let mut next = || {
                 let row = match lists.next() {
-                    Some(list) => parser.computed_list(list, changes),
+                    Some(list) => parser.computed_list(list, changes, work),
                     None => Ok(rows.next()?),
                 };
                 Some(row.and_then(|row| filled(&fills, &row)))
             };
-            conflict::insert_rows(tables, at, rule, transaction, &mut next)
+            conflict::insert_rows(tables, at, rule, work, transaction, &mut next)
         }
     }
 }
@@ -1447,6 +1482,9 @@ impl<'a> Plan<'a> {
         // The index of the current row of each table. The last table changes fastest.
         let mut at = vec![0; picked.len()];
         while more && !rows.full() {
+            // The units of the row combinations are counted above. The units of the
+            // expressions of the row before are checked here, also when no step below checks.
+            compute.check_work()?;
             compute.row.clear();
             for (number, (table, index)) in picked.iter().zip(&at).enumerate() {
                 let index = match keyed.get(number) {
@@ -1465,6 +1503,12 @@ impl<'a> Plan<'a> {
             };
             if keep {
                 if let Some(groups) = &mut groups {
+                    // Each row combination that a `GROUP BY` puts in a group is one unit of
+                    // work. With no `GROUP BY`, the one group of the aggregate functions is no
+                    // grouping: the module `aggregate` counts each function.
+                    if by {
+                        compute.charge(1)?;
+                    }
                     groups.add(&mut compute)?;
                 } else if presence {
                     rows.present();
@@ -1509,6 +1553,11 @@ impl<'a> Plan<'a> {
         let mut result = match rows.top {
             Some(top) => top.into_rows(),
             None => {
+                // Each row of the sort of an `ORDER BY` is one unit of work. `Rows::emit` counts
+                // each row of `top`.
+                if !terms.is_empty() {
+                    compute.charge(units(rows.result.len(), 1))?;
+                }
                 order::sort(&mut rows.result, terms)?;
                 rows.result
             }
@@ -1529,6 +1578,7 @@ impl<'a> Plan<'a> {
             compute.result_limit = true;
             compute.result_rows(result.len())?;
         }
+        compute.check_work()?;
         Ok(result)
     }
 }
@@ -1676,6 +1726,8 @@ impl Rows<'_> {
             && self.result.len() > before
             && let Some(row) = self.result.pop()
         {
+            // Each row that the sort of an `ORDER BY` with a `LIMIT` takes is one unit of work.
+            compute.charge(1)?;
             top.push(row)?;
         }
         if self.checked {
@@ -1731,6 +1783,8 @@ pub(super) fn emit(
         if row.iter().any(|cell| matches!(cell, Cell::Text(_))) {
             return Err(text_in_expression());
         }
+        // Each row that a `DISTINCT` checks is one unit of work.
+        compute.charge(1)?;
         if !seen.insert(row.iter().map(key).collect()) {
             return Ok(());
         }

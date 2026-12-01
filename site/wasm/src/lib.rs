@@ -14,14 +14,9 @@ use std::cell::RefCell;
 
 use lekha::{Database, Value};
 
-/// The longest SQL that `load` accepts, in bytes. `site.js` has the same limit.
-const MAX_SQL: usize = 2000;
-/// The row combinations that all `SELECT`s of one run read together, at most.
-/// `server/src/lib.rs` has the same limit, so the page and the server give the same answer.
-const MAX_COMBINATIONS: u64 = 100_000;
-/// The rows of the result of one `SELECT`, at most. So an answer has no more rows.
-/// `server/src/lib.rs` has the same limit.
-const MAX_ROWS: usize = 1000;
+/// The longest SQL that `load` accepts, in bytes. `site.js` has the same number. The engine
+/// crate has it: `lekha::public`, the one place of the limits of the page and of the server.
+const MAX_SQL: usize = lekha::public::MAX_SQL_BYTES;
 
 /// Gives the page `len` bytes of memory, for the SQL.
 #[unsafe(no_mangle)]
@@ -42,7 +37,7 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 
 type Rows = Vec<Vec<Value>>;
 
-/// A script with its new database, which has the two limits.
+/// A script with its new database, which has the limits of `new_database`.
 struct Script {
     database: Database,
     sql: String,
@@ -99,7 +94,7 @@ pub extern "C" fn take_answer() -> u64 {
     ((Box::into_raw(json).cast::<u8>() as u64) << 32) | len
 }
 
-/// The first call: the checks of the text, and a new database with the two limits.
+/// The first call: the checks of the text, and a new database with its limits.
 fn load_step(sql: &[u8]) -> Step {
     if sql.len() > MAX_SQL {
         return Step::Refused(format!("The SQL is longer than {MAX_SQL} bytes."));
@@ -107,13 +102,17 @@ fn load_step(sql: &[u8]) -> Step {
     let Ok(sql) = std::str::from_utf8(sql) else {
         return Step::Refused("The SQL is not UTF-8.".to_string());
     };
-    let mut database = Database::new();
-    database.set_row_combination_limit(MAX_COMBINATIONS);
-    database.set_result_row_limit(MAX_ROWS);
     Step::Loaded(Script {
-        database,
+        database: new_database(),
         sql: sql.to_string(),
     })
+}
+
+/// The new database of one run, with the limits of `lekha::public::LIMITS`: the row
+/// combinations of all `SELECT`s, the rows of the result of one `SELECT`, and the units of work
+/// of all statements. The server takes the same limits from the same place.
+fn new_database() -> Database {
+    Database::with_limits(lekha::public::LIMITS)
 }
 
 /// The second call: the statements of the script. Each other step stays as it is.
@@ -518,5 +517,29 @@ mod tests {
         let mut json = String::new();
         quote(&mut json, "a\"b\\c\nd\u{e9}");
         assert_eq!(json, "\"a\\\"b\\\\c\\u000ad\u{e9}\"");
+    }
+
+    // Ticket #218: the page takes each limit from `lekha::public`, the one place that the server
+    // takes them from too.
+    #[test]
+    fn database_of_a_run_has_the_limits_of_the_engine_crate() {
+        assert_eq!(new_database().limits(), lekha::public::LIMITS);
+        assert_eq!(MAX_SQL, lekha::public::MAX_SQL_BYTES);
+        let work = lekha::public::LIMITS.work.unwrap_or_default();
+        assert!(work > 0);
+        // A run whose work passes the limit is the error that names it. The WHERE of 400
+        // operators makes each of 100,000 row combinations 401 units or more.
+        let filter = vec!["x.a"; 401].join("+");
+        let sql = format!(
+            "{}SELECT count(*) FROM d AS x, d AS y, d AS z, d AS v, d AS w WHERE {filter} >= 0",
+            table("d", 10)
+        );
+        assert!(sql.len() <= MAX_SQL);
+        let answer = answer(sql.as_bytes());
+        assert!(
+            answer.starts_with(r#"{"ok":false,"error":"statement 3: too much work: "#)
+                && answer.ends_with(&format!(r#"the work limit of {work} units"}}"#)),
+            "{answer}"
+        );
     }
 }

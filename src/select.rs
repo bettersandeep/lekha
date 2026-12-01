@@ -35,6 +35,7 @@ mod transaction;
 mod tree;
 mod update;
 mod value;
+mod work;
 
 use changes::{Changes, Failed};
 use compute::Compute;
@@ -43,6 +44,7 @@ pub use tables::Table;
 pub use transaction::Transaction;
 use tree::{After, Expr, Function, Id, Start, Tree};
 use value::Cell;
+pub use work::Work;
 
 /// ponytail: a fixed limit on nested parentheses and unary operators.
 /// Deeper input is an error and not a stack overflow.
@@ -700,11 +702,14 @@ fn too_deep() -> Error {
     Error("the expression is nested too deep".to_string())
 }
 
-/// The two limits of a database on its `SELECT`s, the count for the first one, and the count
-/// of `changes()`. The limits are limits of this engine, for a caller that runs the SQL of a
-/// stranger. They are not limits of SQLite. A new database has no limit.
+/// The limits of a database: the two limits on its `SELECT`s with the count for the first one,
+/// the work limit with its count, and the count of `changes()`. The limits are limits of this
+/// engine, for a caller that runs the SQL of a stranger. They are not limits of SQLite. A new
+/// database has no limit.
 #[derive(Default)]
 pub struct Limits {
+    /// The work limit and the units of work so far: the module `work`.
+    pub work: Work,
     /// The highest number of row combinations that the `SELECT`s of the database read.
     pub combination_limit: Option<u64>,
     /// The row combinations that the `SELECT`s of the database read so far. No statement
@@ -727,6 +732,8 @@ impl Limits {
     /// is above each limit, also above the largest one, and so is a count that does not fit after
     /// the addition. A `SELECT` that reads no row combination is never an error.
     /// With no limit, the count stops at the largest number of 64 bits.
+    /// The row combinations that the limit lets through are units of the work limit too, one
+    /// for each, so a run above the work limit is its error, and it reads none either.
     fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
         if combinations == Some(0) {
             return Ok(());
@@ -734,12 +741,12 @@ impl Limits {
         let total = combinations.and_then(|reads| self.combinations.checked_add(reads));
         let Some(limit) = self.combination_limit else {
             self.combinations = total.unwrap_or(u64::MAX);
-            return Ok(());
+            return self.work.charge(combinations.unwrap_or(u64::MAX));
         };
         match total {
             Some(total) if total <= limit => {
                 self.combinations = total;
-                Ok(())
+                self.work.charge(combinations.unwrap_or(u64::MAX))
             }
             _ => {
                 let reads = match combinations {
@@ -850,6 +857,7 @@ pub fn execute_script(
 /// A statement that is an error adds nothing to the count of row combinations: the count
 /// goes back to the number of before the statement, also when a subquery or the `SELECT`
 /// of an `INSERT` counted before the error. This is a rule of this engine, not of SQLite.
+/// The units of work stay: the module `work` has the rule.
 fn run(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
@@ -857,6 +865,7 @@ fn run(
     tokens: Vec<Token<'_>>,
 ) -> Result<Vec<Vec<Value>>, Error> {
     let before = limits.combinations;
+    limits.work.start();
     let result = statement(tables, limits, transaction, tokens);
     if result.is_err() {
         limits.combinations = before;
@@ -879,9 +888,10 @@ fn statement(
     };
     // `BEGIN`, `COMMIT`, `END` and `ROLLBACK` go to the module `transaction`.
     if transaction::is_transaction(&first) {
-        transaction::run(tables, transaction, tokens)?;
+        transaction::run(tables, &limits.work, transaction, tokens)?;
         return Ok(Vec::new());
     }
+    let work = &limits.work;
     // `CREATE INDEX` and `CREATE UNIQUE INDEX` go to the module `index`.
     let index = matches!(
         tokens.get(1),
@@ -892,11 +902,11 @@ fn statement(
         // Each statement that changes stored data records its undo entry in an open
         // transaction: `transaction::Undo` has the rule.
         "CREATE" if index => {
-            index::create_index(tables, transaction, tokens)?;
+            index::create_index(tables, work, transaction, tokens)?;
             Ok(Vec::new())
         }
         "CREATE" => {
-            tables::create(tables, transaction, tokens)?;
+            tables::create(tables, work, transaction, tokens)?;
             Ok(Vec::new())
         }
         // The write statements also set the count of `changes()`: `written` has the rule.
@@ -909,7 +919,7 @@ fn statement(
             written(tables, limits, transaction, done)
         }
         "DROP" => {
-            remove::drop(tables, transaction, tokens)?;
+            remove::drop(tables, work, transaction, tokens)?;
             Ok(Vec::new())
         }
         "DELETE" => {
@@ -917,8 +927,13 @@ fn statement(
             written(tables, limits, transaction, done)
         }
         // A `SELECT` without `FROM` reads no table, so it adds only the row combinations of
-        // its subqueries to the count. Its result has one row.
-        _ => tables::select_from(tables, limits, tokens),
+        // its subqueries to the count. Its result has one row. It changes no table, so the
+        // last check of the work limit is after it.
+        _ => {
+            let rows = tables::select_from(tables, limits, tokens)?;
+            limits.work.check()?;
+            Ok(rows)
+        }
     }
 }
 
@@ -941,7 +956,7 @@ fn written(
         Err(failed) => {
             limits.changes = failed.changes;
             if failed.rollback && transaction.is_open() {
-                transaction::roll_back(tables, transaction)?;
+                transaction::roll_back(tables, &limits.work, transaction)?;
             }
             Err(failed.error)
         }
@@ -949,7 +964,7 @@ fn written(
 }
 
 /// Runs the `SELECT` of an `INSERT` and gives its rows.
-/// It is each `SELECT` that the engine runs, and the two limits of the database count it.
+/// It is each `SELECT` that the engine runs, and the limits of the database count it.
 /// `columns` gets the number of result columns before a value is computed, a row is read or
 /// a limit is counted. Its error is the error of SQLite for a wrong number of values.
 /// Measurements: `docs/sqlite-measurements.md`, section `insert`.

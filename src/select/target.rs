@@ -16,6 +16,7 @@ use super::order::{self, Order};
 use super::tables::{Source, Table, key_order, no_index};
 use super::tree::{Id, Tree};
 use super::value::Cell;
+use super::work::units;
 use super::{Compute, Parser};
 use crate::Error;
 
@@ -95,6 +96,8 @@ pub(super) fn rowid_order(table: &Table) -> Result<Vec<usize>, Error> {
 /// It follows the `WHERE` of a `SELECT` on the one table: on a table with no index the terms
 /// with no column are computed one time before the rows, also for a table with no row, and
 /// their error is the error of the statement (`compute::where_terms`).
+/// Each row of `order` that it reads is one unit of work, counted before it reads them: with no
+/// `WHERE` each row, and with terms that keep no row before the rows none.
 /// Measurements: `docs/sqlite-measurements.md`, sections `kept` and `where_terms`.
 pub(super) fn decisions(
     compute: &mut Compute<'_, '_>,
@@ -104,6 +107,7 @@ pub(super) fn decisions(
     order: &[usize],
 ) -> Result<Vec<Result<bool, Error>>, Error> {
     let Some(filter) = filter else {
+        compute.charge(units(order.len(), 1))?;
         return Ok(order.iter().map(|_| Ok(true)).collect());
     };
     // An `UPDATE` and a `DELETE` put no constant in place of a column.
@@ -118,6 +122,7 @@ pub(super) fn decisions(
             None => {}
         }
     }
+    compute.charge(units(order.len(), 1))?;
     let mut decisions = Vec::with_capacity(order.len());
     for place in order {
         compute.row.clear();
@@ -185,6 +190,10 @@ impl Choice {
             let rank = i64::try_from(rank).map_err(|_| Error("too many rows".to_string()))?;
             row.push(Cell::Int(rank));
             rows.push(row);
+        }
+        // Each row of the sort of an `ORDER BY` is one unit of work.
+        if !self.order.terms.is_empty() {
+            compute.charge(units(rows.len(), 1))?;
         }
         order::sort(&mut rows, &self.order.terms)?;
         let ordered = table.indexes.is_empty();

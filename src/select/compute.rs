@@ -9,11 +9,11 @@
 //! The comment of each parse function of `Parser` names the section of
 //! `docs/sqlite-measurements.md` with the measurements of the values of its expression.
 
-use super::Limits;
 use super::changes::Changes;
 use super::subquery::Subquery;
 use super::tree::{After, Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Deferred, Num, apply, compare, equal, overflow};
+use super::{Limits, Work};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -43,6 +43,9 @@ pub(super) struct Compute<'t, 'a> {
     /// The limits of the database. `None` in a statement that is not a `SELECT`: it counts
     /// no row combination and no result row, and a subquery is an error there.
     pub(super) limits: Option<&'t mut Limits>,
+    /// The work limit of the database in a statement with no `limits`. In a `SELECT` the work
+    /// limit is the one of `limits`. `None` only where a test computes with no database.
+    pub(super) work: Option<&'t Work>,
     /// True for the run of a statement, and false for the run of a subquery: the limit of
     /// result rows counts only the rows of the result of a statement.
     pub(super) result_limit: bool,
@@ -67,6 +70,7 @@ impl<'t, 'a> Compute<'t, 'a> {
             fixed: Vec::new(),
             aggregates: None,
             limits: None,
+            work: None,
             result_limit: false,
             subqueries: &[],
             outer: &[],
@@ -78,6 +82,39 @@ impl<'t, 'a> Compute<'t, 'a> {
     pub(super) fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
         match &mut self.limits {
             Some(limits) => limits.count(combinations),
+            None => Ok(()),
+        }
+    }
+
+    /// The work limit of the database: the one of `limits`, or `work`.
+    fn work(&self) -> Option<&Work> {
+        match &self.limits {
+            Some(limits) => Some(&limits.work),
+            None => self.work,
+        }
+    }
+
+    /// One unit of work: one operator, comparison, function call or element of a list that
+    /// the engine computes. It adds with no check, and the next check of the statement sees
+    /// it: `check_work`, which each step that gives a `Result` calls.
+    pub(super) fn tick(&self) {
+        if let Some(work) = self.work() {
+            work.add(1);
+        }
+    }
+
+    /// Adds `units` of work that the statement is about to do, and checks the limit.
+    pub(super) fn charge(&self, units: u64) -> Result<(), Error> {
+        match self.work() {
+            Some(work) => work.charge(units),
+            None => Ok(()),
+        }
+    }
+
+    /// The error of the work limit when the units so far are above it.
+    pub(super) fn check_work(&self) -> Result<(), Error> {
+        match self.work() {
+            Some(work) => work.check(),
             None => Ok(()),
         }
     }
@@ -127,6 +164,7 @@ impl<'t, 'a> Compute<'t, 'a> {
         // Each error of an expression before this one is gone: `first` takes all out.
         self.deferred.first();
         let value = self.value(id);
+        self.check_work()?;
         match self.deferred.first() {
             Some(error) => Err(error),
             None => Ok(value),
@@ -168,6 +206,7 @@ impl<'t, 'a> Compute<'t, 'a> {
         // Each error of an expression before this one is gone: `first` takes all out.
         self.deferred.first();
         let decision = self.decide_all(terms);
+        self.check_work()?;
         match (self.deferred.first(), decision) {
             (Some(error), _) => Err(error),
             (None, Some(keep)) => Ok(keep),
@@ -182,6 +221,7 @@ impl<'t, 'a> Compute<'t, 'a> {
     pub(super) fn before_rows(&mut self, terms: &[Id]) -> Result<Option<bool>, Error> {
         self.deferred.first();
         let decision = self.decide_all(terms);
+        self.check_work()?;
         self.deferred.forget(0);
         match self.deferred.first() {
             Some(error) => Err(error),
@@ -199,6 +239,7 @@ impl<'t, 'a> Compute<'t, 'a> {
         for term in terms {
             self.decide_term(*term);
         }
+        self.check_work()?;
         self.deferred.forget(0);
         match self.deferred.first() {
             Some(error) => Err(error),
@@ -325,6 +366,7 @@ impl<'t, 'a> Compute<'t, 'a> {
                 Expr::After { left, rest } => match rest {
                     After::And(_) if !checked && zero(tree, at) => break Some(false),
                     After::And(_) | After::Or(_) | After::Not => {
+                        self.tick();
                         checked = matches!(rest, After::And(_));
                         chain.push((rest, null));
                         if let After::Not = rest {
@@ -333,11 +375,13 @@ impl<'t, 'a> Compute<'t, 'a> {
                         at = *left;
                     }
                     After::Between { low, high } => {
+                        self.tick();
                         break self.between(*left, *low, *high, null);
                     }
                     _ => break self.decided(at, null),
                 },
                 Expr::Start(Start::Not(operand)) => {
+                    self.tick();
                     break self.decide(*operand, !null).map(|decision| !decision);
                 }
                 Expr::Start(_) => break self.decided(at, null),
@@ -409,7 +453,23 @@ impl<'t, 'a> Compute<'t, 'a> {
     }
 
     /// The value of an expression that does not start with an operand. `at` is its place.
+    /// A literal, a column and the value of an aggregate function that the module `aggregate`
+    /// computed are no unit of work. Each other expression here is one: `tick`.
     fn start(&mut self, at: Id, start: &Start<'_>) -> Option<Num> {
+        let work = match start {
+            Start::Integer(_)
+            | Start::Real(_)
+            | Start::Null
+            | Start::Column { .. }
+            | Start::Outer { .. }
+            | Start::CountStar { .. }
+            | Start::Broken { .. } => false,
+            Start::Call { function, .. } => !function.is_aggregate() || self.aggregates.is_none(),
+            _ => true,
+        };
+        if work {
+            self.tick();
+        }
         match start {
             Start::Integer(integer) => Some(Num::Int(*integer)),
             Start::Real(real) => Some(Num::Real(*real)),
@@ -527,6 +587,8 @@ impl<'t, 'a> Compute<'t, 'a> {
                     return None;
                 }
                 for (when, then) in whens {
+                    // Each `WHEN` that the `CASE` tests is one unit of work.
+                    self.tick();
                     let matched = match base {
                         None => self.decide(*when, false),
                         Some(base) => {
@@ -558,7 +620,9 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// The value of an operator after its left operand, which has the value `left`.
     /// `at` is the place of the operator in the tree, and `start` is the mark of `deferred`
     /// before the left operand.
+    /// Each operator is one unit of work: `tick`.
     fn after(&mut self, at: Id, rest: &After<'_>, left: Option<Num>, start: usize) -> Option<Num> {
+        self.tick();
         match rest {
             After::Arithmetic(op, right) => {
                 let right = self.value(*right);
@@ -658,6 +722,8 @@ impl<'t, 'a> Compute<'t, 'a> {
         let mut found = false;
         let mut has_null = false;
         for element in list {
+            // Each element that the `IN` computes is one unit of work.
+            self.tick();
             let before = self.deferred.mark();
             let element = self.value(*element);
             // An element with an error has no value: it is not equal and it is not a NULL.

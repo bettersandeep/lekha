@@ -135,6 +135,37 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The limits of a database, as `Database::limits` gives them and `Database::with_limits`
+/// sets them. `None` is no limit. They are limits of this engine for the SQL of a stranger, not
+/// limits of SQLite: `README.md`, section "The limits", has the rule of each one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// `Database::set_row_combination_limit`.
+    pub row_combinations: Option<u64>,
+    /// `Database::set_result_row_limit`.
+    pub result_rows: Option<usize>,
+    /// `Database::set_work_limit`.
+    pub work: Option<u64>,
+}
+
+/// The limits of the public server (`server/`) and of the page (`site/wasm/`). Both take each
+/// of their limits from here, so they cannot differ, and a script gives the same answer on both.
+pub mod public {
+    use crate::Limits;
+
+    /// The longest SQL text of one request or one run, in bytes.
+    pub const MAX_SQL_BYTES: usize = 2000;
+
+    /// The limits of the new database of each request or run. The work limit stops each script
+    /// of `MAX_SQL_BYTES` bytes that took more than 100 ms with no work limit in the
+    /// measurements of ticket #218, and each example of the two pages runs under it.
+    pub const LIMITS: Limits = Limits {
+        row_combinations: Some(100_000),
+        result_rows: Some(1000),
+        work: Some(500_000),
+    };
+}
+
 /// One database in memory. Its tables live in this value, and nothing is written to a file.
 #[derive(Default)]
 pub struct Database {
@@ -147,6 +178,31 @@ impl Database {
     /// A database with no tables and no limit.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A database with no tables and the limits `limits`: each limit that is `Some` is set as
+    /// its `set_` function sets it.
+    pub fn with_limits(limits: Limits) -> Self {
+        let mut database = Self::new();
+        if let Some(limit) = limits.row_combinations {
+            database.set_row_combination_limit(limit);
+        }
+        if let Some(limit) = limits.result_rows {
+            database.set_result_row_limit(limit);
+        }
+        if let Some(limit) = limits.work {
+            database.set_work_limit(limit);
+        }
+        database
+    }
+
+    /// The limits of this database.
+    pub fn limits(&self) -> Limits {
+        Limits {
+            row_combinations: self.limits.combination_limit,
+            result_rows: self.limits.result_row_limit,
+            work: self.limits.work.limit,
+        }
     }
 
     /// Runs one SQL statement and returns its result rows. A `SELECT` gives rows, and each
@@ -192,9 +248,21 @@ impl Database {
     /// table of its `FROM`, and so does each run of a subquery. The count adds up over each call.
     /// A run above the limit is an error before it reads a row. A statement that is an error
     /// adds nothing, and a `ROLLBACK` gives back nothing. A limit of this engine for the SQL of
-    /// a stranger, not of SQLite: `README.md`, section "The two limits", has each rule.
+    /// a stranger, not of SQLite: `README.md`, section "The limits", has each rule.
     pub fn set_row_combination_limit(&mut self, limit: u64) {
         self.limits.combination_limit = Some(limit);
+    }
+
+    /// Sets the highest number of units of work of all statements of this database.
+    /// A new database has no limit. A unit is one row that a statement reads or writes, one
+    /// operator, comparison, function call or element of a list that the engine computes, one
+    /// entry of the undo log of a transaction, or one key of a primary key or a unique index.
+    /// The units add up over the statements of a script and over each call, also the units of
+    /// a statement that is an error, and a `ROLLBACK` gives back none. A statement that passes
+    /// the limit is an error that names the limit, and it changes nothing. A limit of this
+    /// engine for the SQL of a stranger, not of SQLite: `README.md`, section "The limits".
+    pub fn set_work_limit(&mut self, limit: u64) {
+        self.limits.work.limit = Some(limit);
     }
 
     /// Sets the highest number of rows in the result of one `SELECT` of this database.
@@ -769,5 +837,393 @@ mod tests {
         check(f64::MIN_POSITIVE);
         check(f64::from_bits(1));
         check(f64::MAX);
+    }
+
+    // Ticket #218: the work limit, one budget of units of work for all statements.
+
+    /// The units of work of the statements of `sql` on `db`, which must all work.
+    fn units_ok(db: &mut Database, sql: &str) -> u64 {
+        let before = db.limits.work.done();
+        if let Err(error) = db.execute_script(sql) {
+            panic!("{sql}: {error}");
+        }
+        db.limits.work.done() - before
+    }
+
+    /// The text of the error of the work limit with these numbers.
+    fn too_much(before: u64, limit: u64) -> String {
+        format!(
+            "too much work: the statements before this one did {before} units of work, and this \
+             one passes the work limit of {limit} units"
+        )
+    }
+
+    // Each count follows a rule of `README.md`, section "The limits".
+    #[test]
+    fn work_counts_one_unit_for_each_row_operator_entry_and_key() {
+        let mut db = ten_rows();
+        // A row combination that a SELECT reads, and one unit for each operator of each row.
+        for (sql, units) in [
+            ("SELECT a FROM d", 10),
+            ("SELECT a + 1 FROM d", 20),
+            ("SELECT a FROM d WHERE a + 1 > 5", 30),
+            // The IN, and each element that it computes: 3 for each row, as no row is 1, 2
+            // or 3 in a constant list of 3 elements, of which SQLite computes each one.
+            ("SELECT a FROM d WHERE a IN (21, 22, 23)", 50),
+            // The aggregate function, one time for each row.
+            ("SELECT count(*) FROM d", 20),
+            // Each row that a GROUP BY, a DISTINCT or a sort takes.
+            ("SELECT a FROM d GROUP BY a", 20),
+            ("SELECT DISTINCT a FROM d", 20),
+            ("SELECT a FROM d ORDER BY a", 20),
+            ("SELECT a FROM d ORDER BY a LIMIT 3", 20),
+            // A CASE, and each WHEN that it tests: the CASE stops at the first WHEN.
+            ("SELECT CASE WHEN 1 THEN 2 WHEN 3 THEN 4 END", 2),
+            // A literal, a column and a statement with no row are no work.
+            ("SELECT 1", 0),
+        ] {
+            assert_eq!(units_ok(&mut db, sql), units, "{sql}");
+        }
+        // The rows that INSERT writes, and the row combinations of its SELECT.
+        units_ok(&mut db, "CREATE TABLE e(a INTEGER)");
+        assert_eq!(units_ok(&mut db, "INSERT INTO e VALUES (1), (2)"), 2);
+        assert_eq!(units_ok(&mut db, "INSERT INTO e SELECT a FROM d"), 20);
+        // DELETE reads no row when its WHERE keeps none before the rows, each row of the
+        // table with a WHERE that it computes for each row, and each row it removes with none.
+        assert_eq!(units_ok(&mut db, "DELETE FROM e WHERE 0"), 0);
+        assert_eq!(units_ok(&mut db, "DELETE FROM e WHERE a = 1"), 24);
+        assert_eq!(units_ok(&mut db, "DELETE FROM e"), 10);
+        // UPDATE reads each row, computes each value and writes each row.
+        units_ok(&mut db, "INSERT INTO e SELECT a FROM d");
+        assert_eq!(units_ok(&mut db, "UPDATE e SET a = a + 1"), 30);
+        // A unique index: CREATE UNIQUE INDEX reads each row, and an index that is not unique
+        // reads none. Each statement that changes rows counts the keys of the index.
+        assert_eq!(units_ok(&mut db, "CREATE UNIQUE INDEX ea ON e(a)"), 10);
+        assert_eq!(units_ok(&mut db, "CREATE INDEX eb ON e(a)"), 0);
+        // 10 rows read, 10 comparisons, and the key of each of the 9 rows that stay.
+        assert_eq!(units_ok(&mut db, "DELETE FROM e WHERE a = 1"), 29);
+        // 9 rows read, the 9 keys of the draft, 9 values and 9 checks, and the 9 rows that it
+        // writes with the key that each one removes and adds.
+        assert_eq!(units_ok(&mut db, "UPDATE e SET a = a + 100"), 63);
+        // 2 rows, their 2 keys, and the entry of the undo log of the open transaction.
+        assert_eq!(units_ok(&mut db, "BEGIN"), 0);
+        assert_eq!(units_ok(&mut db, "INSERT INTO e VALUES (500), (501)"), 5);
+        // 11 rows read, 11 comparisons, the 10 keys that stay, and 1 row into the undo log.
+        assert_eq!(units_ok(&mut db, "DELETE FROM e WHERE a = 500"), 33);
+        // The undo of the DELETE puts back 1 row and its key, and the undo of the INSERT
+        // removes 2 rows and their keys.
+        assert_eq!(units_ok(&mut db, "ROLLBACK"), 6);
+        assert_eq!(units_ok(&mut db, "BEGIN; COMMIT"), 0);
+    }
+
+    #[test]
+    fn statement_above_the_work_limit_is_an_error_that_changes_nothing() {
+        // The 10 rows of `ten_rows` are 10 units before the limit is set.
+        let mut db = ten_rows();
+        db.set_work_limit(45);
+        assert_eq!(
+            script(&mut db, "SELECT a FROM d WHERE a < 1"),
+            "[[Integer(0)]]"
+        );
+        // 10 row combinations fit, and the 10 rows that the INSERT writes do not.
+        assert_eq!(
+            script(&mut db, "INSERT INTO d SELECT a FROM d"),
+            format!("error: {}", too_much(30, 45))
+        );
+        // The work of a statement that is an error stays, so the next one is an error too, also
+        // in a later call: the statements before it did 50 units.
+        assert_eq!(
+            script(&mut db, "SELECT a FROM d"),
+            format!("error: {}", too_much(50, 45))
+        );
+        // The INSERT added no row.
+        db.set_work_limit(u64::MAX);
+        assert_eq!(script(&mut db, "SELECT count(*) FROM d"), "[[Integer(10)]]");
+    }
+
+    #[test]
+    fn work_limit_stops_a_where_inside_its_rows() {
+        // 10,000 row combinations and a WHERE of 200 operators: 2,010,000 units with no limit.
+        let mut db = ten_rows();
+        let filter = vec!["a.a"; 201].join(" + ");
+        let sql = format!("SELECT count(*) FROM d AS a, d AS b, d AS c, d AS e WHERE {filter} > 0");
+        db.set_work_limit(100_000);
+        let error = db.execute(&sql).unwrap_err().to_string();
+        assert_eq!(error, too_much(10, 100_000));
+        // It stopped at the first row combination above the limit: one WHERE more at most.
+        let done = db.limits.work.done();
+        assert!(done > 100_000 && done <= 100_000 + 201, "{done}");
+    }
+
+    #[test]
+    fn work_adds_up_over_a_script_and_a_rollback_gives_none_back() {
+        let mut db = ten_rows();
+        db.set_work_limit(100);
+        // The INSERT reads 10 row combinations and writes 10 rows and 1 entry of the undo log,
+        // the ROLLBACK removes the 10 rows, and the SELECT reads 10 with 10 calls of count.
+        assert_eq!(
+            script(
+                &mut db,
+                "BEGIN; INSERT INTO d SELECT a FROM d; ROLLBACK; SELECT count(*) FROM d"
+            ),
+            "[[Integer(10)]]"
+        );
+        assert_eq!(db.limits.work.done(), 10 + 21 + 10 + 20);
+        // The ROLLBACK gave back no unit: 39 are left, and 100 row combinations are an error.
+        assert_eq!(
+            script(&mut db, "SELECT 1 FROM d, d AS e"),
+            format!("error: {}", too_much(61, 100))
+        );
+    }
+
+    // Ticket #210: inside a transaction, a statement that is an error changes nothing and the
+    // transaction stays open. That holds for the error of the work limit too.
+    #[test]
+    fn work_limit_inside_a_transaction_keeps_the_transaction_open() {
+        // The INSERT is 2 units: 1 row and 1 entry of the undo log. The DELETE reads 11 rows,
+        // and its WHERE passes the limit.
+        let mut db = ten_rows();
+        db.set_work_limit(30);
+        assert_eq!(
+            script(
+                &mut db,
+                "BEGIN; INSERT INTO d VALUES (10); DELETE FROM d WHERE a > 5"
+            ),
+            format!("error: statement 3: {}", too_much(12, 30))
+        );
+        assert!(db.in_transaction());
+        db.set_work_limit(u64::MAX);
+        assert_eq!(script(&mut db, "SELECT count(*) FROM d"), "[[Integer(11)]]");
+        // A ROLLBACK above the limit is an error before it changes a table, as a log that
+        // does not fit is: the transaction stays open, and the row is still there.
+        let done = db.limits.work.done();
+        db.set_work_limit(done);
+        assert_eq!(
+            script(&mut db, "ROLLBACK"),
+            format!("error: {}", too_much(done, done))
+        );
+        assert!(db.in_transaction());
+        db.set_work_limit(u64::MAX);
+        assert_eq!(
+            script(&mut db, "ROLLBACK; SELECT count(*) FROM d"),
+            "[[Integer(10)]]"
+        );
+    }
+
+    #[test]
+    fn database_gives_its_limits_and_takes_them_in_one_call() {
+        assert_eq!(Database::new().limits(), Limits::default());
+        let db = Database::with_limits(public::LIMITS);
+        assert_eq!(db.limits(), public::LIMITS);
+        assert_eq!(
+            public::LIMITS,
+            Limits {
+                row_combinations: Some(100_000),
+                result_rows: Some(1000),
+                work: Some(500_000),
+            }
+        );
+        assert_eq!(public::MAX_SQL_BYTES, 2000);
+    }
+
+    /// The digits 0 to 9 in the table `d`.
+    const DIGITS: &str =
+        "CREATE TABLE d(a INTEGER);INSERT INTO d VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9);";
+
+    /// Five times the table `d` in a `FROM`: 100,000 row combinations.
+    const FIVE: &str = "d AS x,d AS y,d AS z,d AS v,d AS w";
+
+    /// `DIGITS`, the table `s(a INTEGER)` with the values 0 to 999, and the table `t(a INTEGER)`
+    /// with the values 0 to `rows - 1`, for `rows` a multiple of 1,000. The rows of `t` come
+    /// 1,000 at a time: the `SELECT` of an `INSERT` has the limit of 1,000 result rows.
+    fn table_t(rows: usize) -> String {
+        let mut sql = format!(
+            "{DIGITS}CREATE TABLE s(a INTEGER);INSERT INTO s SELECT x.a*100+y.a*10+z.a \
+             FROM d AS x,d AS y,d AS z;CREATE TABLE t(a INTEGER);"
+        );
+        for k in 0..rows / 1000 {
+            sql.push_str(&format!("INSERT INTO t SELECT a+{} FROM s;", k * 1000));
+        }
+        sql
+    }
+
+    /// `head`, then the statements of `more` in order up to the last one that fits 2,000 bytes.
+    fn fill(head: String, more: impl Iterator<Item = String>) -> String {
+        let mut sql = head;
+        for statement in more {
+            if sql.len() + statement.len() > public::MAX_SQL_BYTES {
+                break;
+            }
+            sql.push_str(&statement);
+        }
+        sql
+    }
+
+    /// The same statement as often as it fits.
+    fn again(head: String, statement: &str) -> String {
+        fill(head, std::iter::repeat(statement.to_string()))
+    }
+
+    /// The scripts of the table of ticket #218, made again from their descriptions, each with
+    /// its name. The first three took more than 100 ms with no work limit on the runner's Mac.
+    fn scripts_of_ticket_218() -> Vec<(&'static str, String)> {
+        let indexes = |count: usize, name: &str| -> String {
+            (1..=count)
+                .map(|i| format!("CREATE UNIQUE INDEX {name}{i} ON t(a);"))
+                .collect()
+        };
+        let thousand = table_t(0);
+        let nested = (2..=9).rev().fold(String::new(), |inner, level| {
+            let more = if inner.is_empty() {
+                String::new()
+            } else {
+                format!(" AND {inner}>=0")
+            };
+            format!(
+                "(SELECT count(*) FROM e AS l{level} WHERE l{level}.a+l{}.a>=0{more})",
+                level - 1
+            )
+        });
+        vec![
+            (
+                "20 unique indexes on 16,000 rows, then DELETE of one row as often as fits",
+                fill(
+                    format!("{}{}", table_t(16_000), indexes(20, "i")),
+                    (1..).map(|n| format!("DELETE FROM t WHERE a={n};")),
+                ),
+            ),
+            (
+                "30 unique indexes on an empty table, then 22 INSERT ... SELECT of 1,000 rows",
+                format!(
+                    "{thousand}{}{}",
+                    indexes(30, "u"),
+                    (1..=22)
+                        .map(|k| format!("INSERT INTO t SELECT a+{} FROM s;", k * 1000))
+                        .collect::<String>()
+                ),
+            ),
+            (
+                "SELECT count(*) with a WHERE of 2,000 bytes, 100,000 row combinations",
+                {
+                    let start = format!("{DIGITS}SELECT count(*) FROM {FIVE} WHERE x.a");
+                    let terms = (public::MAX_SQL_BYTES - start.len() - 3) / 4;
+                    format!("{start}{}>=0", "+y.a".repeat(terms))
+                },
+            ),
+            (
+                "SELECT DISTINCT MAX(...) ... GROUP BY ... ORDER BY ... LIMIT 1, 100,000 rows",
+                format!(
+                    "{DIGITS}SELECT DISTINCT MAX(x.a) FROM {FIVE} GROUP BY w.a ORDER BY 1 LIMIT 1"
+                ),
+            ),
+            (
+                "DELETE with a WHERE of a+a+... up to 2,000 bytes, on 22,000 rows",
+                {
+                    let start = format!("{}DELETE FROM t WHERE a", table_t(22_000));
+                    let terms = (public::MAX_SQL_BYTES - start.len() - 3) / 2;
+                    format!("{start}{}<0", "+a".repeat(terms))
+                },
+            ),
+            (
+                "GROUP BY of 100,000 rows",
+                format!("{DIGITS}SELECT w.a, count(*) FROM {FIVE} GROUP BY w.a"),
+            ),
+            (
+                "CREATE UNIQUE INDEX and DROP INDEX as often as fits, on 22,000 rows",
+                again(
+                    table_t(22_000),
+                    "CREATE UNIQUE INDEX u ON t(a);DROP INDEX u;",
+                ),
+            ),
+            (
+                "DISTINCT of 100,000 rows",
+                format!("{DIGITS}SELECT DISTINCT w.a FROM {FIVE}"),
+            ),
+            (
+                "DELETE that removes no row, as often as fits, on 28,000 rows",
+                again(table_t(28_000), "DELETE FROM t WHERE a<0;"),
+            ),
+            (
+                "DELETE of one row as often as fits, on 25,000 rows",
+                fill(
+                    table_t(25_000),
+                    (1..).map(|n| format!("DELETE FROM t WHERE a={n};")),
+                ),
+            ),
+            (
+                "ORDER BY of 100,000 rows",
+                format!("{DIGITS}SELECT x.a FROM {FIVE} ORDER BY w.a DESC, x.a LIMIT 1"),
+            ),
+            (
+                "BEGIN, DELETE of one row and ROLLBACK as often as fits, on 25,000 rows",
+                fill(
+                    table_t(25_000),
+                    (1..).map(|n| format!("BEGIN;DELETE FROM t WHERE a={n};ROLLBACK;")),
+                ),
+            ),
+            (
+                "nested subqueries: 9 levels, each one run for each row around it",
+                format!(
+                    "{DIGITS}CREATE TABLE e(a INTEGER);INSERT INTO e VALUES(0),(1),(2);\
+                     SELECT count(*) FROM d AS l1 WHERE {nested}>=0"
+                ),
+            ),
+            (
+                "BEGIN, DELETE FROM t and ROLLBACK as often as fits, on 25,000 rows",
+                again(table_t(25_000), "BEGIN;DELETE FROM t;ROLLBACK;"),
+            ),
+            (
+                "INSERT ... SELECT of 1,000 rows as often as fits: the largest table",
+                fill(
+                    thousand.clone(),
+                    (1..).map(|k| format!("INSERT INTO t SELECT a+{} FROM s;", k * 1000)),
+                ),
+            ),
+            (
+                "CREATE INDEX and DROP INDEX as often as fits, on 46,000 rows",
+                again(table_t(46_000), "CREATE INDEX i ON t(a);DROP INDEX i;"),
+            ),
+            (
+                "BEGIN and COMMIT as often as fits, on 46,000 rows",
+                again(table_t(46_000), "BEGIN;COMMIT;"),
+            ),
+        ]
+    }
+
+    // The scripts of ticket #218 with the limits of the server and the page: the three that
+    // took more than 100 ms with no work limit end with the error of the work limit, and each
+    // other one has its answer or the error of another limit. Each script has its units of work
+    // with no limit, for the report of the ticket: the test prints them.
+    #[test]
+    fn scripts_of_ticket_218_with_the_limits_of_the_server_and_the_page() {
+        for (number, (name, sql)) in scripts_of_ticket_218().into_iter().enumerate() {
+            assert!(
+                sql.len() <= public::MAX_SQL_BYTES,
+                "{name}: {} bytes",
+                sql.len()
+            );
+            let mut free = Database::new();
+            let answer = free.execute_script(&sql).map(|rows| rows.len());
+            assert!(answer.is_ok(), "{name}: {answer:?}");
+            let units = free.limits.work.done();
+            let mut public = Database::with_limits(public::LIMITS);
+            let limited = match public.execute_script(&sql) {
+                Ok(rows) => format!("{} rows", rows.len()),
+                Err(error) => error.to_string(),
+            };
+            println!(
+                "work units of script {}: {name}: {} bytes, {units} units with no limit; \
+                 with the public limits: {limited}",
+                number + 1,
+                sql.len()
+            );
+            if number < 3 {
+                assert!(
+                    limited.contains("too much work: ")
+                        && limited.ends_with("the work limit of 500000 units"),
+                    "{name}: {limited}"
+                );
+            }
+        }
     }
 }

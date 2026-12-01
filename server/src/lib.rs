@@ -19,14 +19,9 @@ use lekha::Value;
 
 /// The request line and the headers, with the empty line that ends them.
 pub const MAX_HEAD: usize = 8 * 1024;
-/// The SQL text.
-pub const MAX_BODY: usize = 2000;
-/// The row combinations that all `SELECT`s of one request read together, at most.
-/// `site/wasm/src/lib.rs` has the same limit.
-pub const MAX_COMBINATIONS: u64 = 100_000;
-/// The rows of the result of one `SELECT`, at most. So an answer has no more rows.
-/// `site/wasm/src/lib.rs` has the same limit.
-pub const MAX_ROWS: usize = 1000;
+/// The SQL text. The engine crate has the number: `lekha::public`, the one place of the limits
+/// of the server and of the page.
+pub const MAX_BODY: usize = lekha::public::MAX_SQL_BYTES;
 const WORKERS: usize = 4;
 const QUEUE: usize = 16;
 
@@ -177,17 +172,17 @@ pub fn query_json(sql: &str) -> String {
 /// After a panic it is the time from the start of the script to the panic (see `note_panic`).
 pub fn query_timed(sql: &str) -> (String, Duration) {
     // There is no time limit. The engine limits the nesting and the size of an expression,
-    // and the two limits below bound the work and the memory of the `SELECT`s of a script
-    // of MAX_BODY bytes. The first one is one budget for the whole script.
-    engine_timed(
-        || {
-            let mut database = lekha::Database::new();
-            database.set_row_combination_limit(MAX_COMBINATIONS);
-            database.set_result_row_limit(MAX_ROWS);
-            database
-        },
-        |database| database.execute_script(sql),
-    )
+    // and the limits of `new_database` bound the work and the memory of each statement of a
+    // script of MAX_BODY bytes. The row combinations and the work are one budget each for the
+    // whole script.
+    engine_timed(new_database, |database| database.execute_script(sql))
+}
+
+/// The new database of one request, with the limits of `lekha::public::LIMITS`: the row
+/// combinations of all `SELECT`s, the rows of the result of one `SELECT`, and the units of work
+/// of all statements. The page of `site/` takes the same limits from the same place.
+pub fn new_database() -> lekha::Database {
+    lekha::Database::with_limits(lekha::public::LIMITS)
 }
 
 thread_local! {
@@ -1516,5 +1511,29 @@ mod tests {
         let row_gap = at("\n.links {\n  row-gap: 8px;\n}\n");
         assert!(links < row_gap && row_gap < small);
         assert!(at("\n.lead {\n  font-size: 1.125rem;\n  text-wrap: wrap;\n}\n") < small);
+    }
+
+    // Ticket #218: the server takes each limit from `lekha::public`, the one place that the page
+    // of `site/` takes them from too.
+    #[test]
+    fn database_of_a_request_has_the_limits_of_the_engine_crate() {
+        assert_eq!(new_database().limits(), lekha::public::LIMITS);
+        assert_eq!(MAX_BODY, lekha::public::MAX_SQL_BYTES);
+        let work = lekha::public::LIMITS.work.unwrap_or_default();
+        assert!(work > 0);
+        // A request whose work passes the limit is the error that names it. The WHERE of
+        // 400 operators makes each of 100,000 row combinations 401 units or more.
+        let filter = vec!["x.a"; 401].join("+");
+        let sql = format!(
+            "{}SELECT count(*) FROM d AS x, d AS y, d AS z, d AS v, d AS w WHERE {filter} >= 0",
+            table("d", 10)
+        );
+        assert!(sql.len() <= MAX_BODY);
+        let answer = query_json(&sql);
+        assert!(
+            answer.starts_with(r#"{"ok":false,"error":"statement 3: too much work: "#)
+                && answer.ends_with(&format!(r#"the work limit of {work} units"}}"#)),
+            "{answer}"
+        );
     }
 }

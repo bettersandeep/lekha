@@ -10,10 +10,11 @@
 
 use std::collections::HashSet;
 
-use super::Parser;
 use super::tables::{Key, Table, key, unique_failed};
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
+use super::work::units;
+use super::{Parser, Work};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -154,9 +155,13 @@ impl NewKeys {
 /// Each other form is an error here, also where SQLite makes an index. The errors of
 /// SQLite come in its order: the table, the name of the index, and then the columns.
 /// A unique index is an error when two rows of the table are equal in each of its columns.
+/// Before it reads a row it counts the units of work: a unique index reads each row of the
+/// table, one unit for each, and an index that is not unique reads none. The entry of an open
+/// transaction is one unit too.
 /// Measurements: `docs/sqlite-measurements.md`, section `create_index`.
 pub(super) fn create_index(
     tables: &mut [Table],
+    work: &Work,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -235,6 +240,8 @@ pub(super) fn create_index(
         columns,
         unique: None,
     };
+    let reads = if unique { table.rows.len() } else { 0 };
+    work.charge(units(reads, 1).saturating_add(u64::from(transaction.is_open())))?;
     if unique {
         let mut keys = HashSet::new();
         for row in &table.rows {

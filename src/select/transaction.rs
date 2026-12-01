@@ -4,16 +4,17 @@
 //! `BEGIN` starts an empty undo log, `COMMIT` drops it, and `ROLLBACK` checks it and applies it
 //! in reverse order: the tables of the `BEGIN` come back, or nothing changes. `Undo` has the
 //! rule for each code path that changes stored data. A statement that is an error changes
-//! nothing, inside a transaction too, and the transaction stays open. The two limits of the
-//! database are not in the log, so a `ROLLBACK` gives back no count.
+//! nothing, inside a transaction too, and the transaction stays open. The limits of the
+//! database are not in the log, so a `ROLLBACK` gives back no count and no unit of work.
 //! `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are errors here.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod transaction`.
 
-use super::Parser;
 use super::conflict;
 use super::index::Index;
 use super::tables::Table;
 use super::value::Cell;
+use super::work::units;
+use super::{Parser, Work};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -104,6 +105,7 @@ pub(super) fn is_transaction(first: &str) -> bool {
 /// Measurements: `docs/sqlite-measurements.md`, section `mod transaction`.
 pub(super) fn run(
     tables: &mut Vec<Table>,
+    work: &Work,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -139,21 +141,24 @@ pub(super) fn run(
         transaction.log = None;
         return Ok(());
     }
-    roll_back(tables, transaction)
+    roll_back(tables, work, transaction)
 }
 
 /// The work of `ROLLBACK`, also for a constraint error of `OR ROLLBACK`: the tables of the
 /// `BEGIN` come back and the transaction ends. A log that does not fit is an error before any
 /// change: the tables and the log stay as they are, and the transaction stays open. With no
-/// open transaction it changes nothing.
+/// open transaction it changes nothing. The units of work of the undo (`cost`) are counted
+/// before any change too, and a log above the work limit is that error in the same way.
 pub(super) fn roll_back(
     tables: &mut Vec<Table>,
+    work: &Work,
     transaction: &mut Transaction,
 ) -> Result<(), Error> {
     let Some(log) = &transaction.log else {
         return Ok(());
     };
     fits(tables, log)?;
+    work.charge(cost(tables, log))?;
     let log = transaction.log.take().unwrap_or_default();
     for undo in log.into_iter().rev() {
         apply(tables, undo);
@@ -256,6 +261,87 @@ fn fit(shapes: &mut Vec<Shape>, undo: &Undo) -> bool {
             _ => false,
         },
     }
+}
+
+/// What `cost` reads of one table: its rows, and the unique constraints of its rows.
+struct Keyed {
+    rows: usize,
+    primary: bool,
+    /// For each index, in its order, true when it is unique.
+    unique: Vec<bool>,
+}
+
+impl Keyed {
+    fn of(table: &Table) -> Keyed {
+        Keyed {
+            rows: table.rows.len(),
+            primary: table.primary_key.is_some(),
+            unique: table.indexes.iter().map(Index::is_unique).collect(),
+        }
+    }
+
+    /// The keys of one row: one for the primary key and one for each unique index.
+    fn keys(&self) -> usize {
+        usize::from(self.primary) + self.unique.iter().filter(|unique| **unique).count()
+    }
+}
+
+/// The units of work of the undo of the log, which `fits` checked: in the order of `ROLLBACK`,
+/// one for each row that an entry puts back or removes and one for each key of such a row, two
+/// for the keys of a row of an `UPDATE` (the keys of now leave and the old keys come back), and
+/// one for each entry of a `CREATE` or a `DROP`. It follows the tables as `fits` does.
+fn cost(tables: &[Table], log: &[Undo]) -> u64 {
+    let mut shapes: Vec<Keyed> = tables.iter().map(Keyed::of).collect();
+    let mut cost: u64 = 0;
+    for undo in log.iter().rev() {
+        let step = match undo {
+            Undo::Insert { table, rows } => match shapes.get_mut(*table) {
+                Some(shape) => {
+                    let removed = shape.rows.saturating_sub(*rows);
+                    shape.rows = *rows;
+                    units(removed, 1 + shape.keys())
+                }
+                None => 0,
+            },
+            Undo::Delete { table, removed } => match shapes.get_mut(*table) {
+                Some(shape) => {
+                    shape.rows += removed.len();
+                    units(removed.len(), 1 + shape.keys())
+                }
+                None => 0,
+            },
+            Undo::Update { table, changed } => match shapes.get(*table) {
+                Some(shape) => units(changed.len(), 1 + 2 * shape.keys()),
+                None => 0,
+            },
+            Undo::CreateTable => {
+                shapes.pop();
+                1
+            }
+            Undo::DropTable { at, table } => {
+                if *at <= shapes.len() {
+                    shapes.insert(*at, Keyed::of(table));
+                }
+                1
+            }
+            Undo::CreateIndex { table } => {
+                if let Some(shape) = shapes.get_mut(*table) {
+                    shape.unique.pop();
+                }
+                1
+            }
+            Undo::DropIndex { table, at, index } => {
+                if let Some(shape) = shapes.get_mut(*table)
+                    && *at <= shape.unique.len()
+                {
+                    shape.unique.insert(*at, index.is_unique());
+                }
+                1
+            }
+        };
+        cost = cost.saturating_add(step);
+    }
+    cost
 }
 
 /// The entry in words, for the error of `fits`.

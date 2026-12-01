@@ -808,11 +808,10 @@ fn where_of_a_table_with_no_index_stops_where_sqlite_stops() {
             ),
             // In a `SELECT`, SQLite puts the constant of `a = 1`, `b = 10`, `a = 9` and `a = 2`
             // in place of that column in the other terms, and computes a term with no column
-            // left before the rows. The engine computes each operand there. SQLite gives
-            // "integer overflow" for the first two and `2` for the third.
+            // left before the rows. Since finding 4 of the review, the engine does too.
             ("SELECT a FROM t WHERE a = 1 AND {R} AND b = 10", OVERFLOW),
             ("SELECT a FROM t WHERE a <> 1 AND {R} AND a = 9", OVERFLOW),
-            ("SELECT a FROM t WHERE a > 1 AND a = 2 AND {R}", OVERFLOW),
+            ("SELECT a FROM t WHERE a > 1 AND a = 2 AND {R}", "2"),
             // A `DELETE` on a table with no index follows the same order, and it puts no
             // constant in place of a column.
             ("DELETE FROM t WHERE a <> 1 AND {R} AND a = 9", ""),
@@ -830,6 +829,158 @@ fn where_of_a_table_with_no_index_stops_where_sqlite_stops() {
             ("SELECT COUNT(*) FROM t", "3"),
         ],
     );
+}
+
+/// "integer overflow" when `a` is 7, and 9223372036854775807 when it is not.
+const A7: &str = "abs(-9223372036854775807 - (a = 7))";
+/// "integer overflow" when `a` is 7 and `b` is 10, and `P2` when `a` is 2 and `b` is 10.
+const P7: &str = "abs(-9223372036854775807 - (a = 7) * (b = 10))";
+const P2: &str = "abs(-9223372036854775807 - (a = 2) * (b = 10))";
+
+// Ticket #219, finding 4 of the review: in a `SELECT`, SQLite puts the constant of a term
+// `column = constant` in place of that column in the other terms. A term with no column left is
+// computed one time before the rows, and on one table with no index each other term for each
+// row, in the order of the terms. Before the fix the first statement gave no row.
+#[test]
+fn where_puts_the_constant_of_a_column_in_its_place() {
+    let mut tables = tables_219();
+    check_on(
+        &mut tables,
+        &[
+            ("CREATE TABLE r(a FLOAT, b INTEGER)", ""),
+            ("INSERT INTO r VALUES(1, 1)", ""),
+        ],
+    );
+    let cases = [
+        ("SELECT a FROM t WHERE a = 7 AND {A7}", OVERFLOW),
+        ("SELECT a FROM t WHERE {A7} AND a = 7", OVERFLOW),
+        ("SELECT a FROM t WHERE 7 = a AND {A7}", OVERFLOW),
+        ("SELECT a FROM t WHERE a = 1 + 6 AND {A7}", OVERFLOW),
+        ("SELECT a FROM e WHERE a = 7 AND {A7}", OVERFLOW),
+        ("SELECT COUNT(*) FROM t WHERE a = 7 AND {A7}", OVERFLOW),
+        (
+            "SELECT a FROM t WHERE a = NULL AND abs(-9223372036854775807 - (a IS NULL))",
+            OVERFLOW,
+        ),
+        ("SELECT a FROM t WHERE (a = 7 AND b = 1) AND {A7}", OVERFLOW),
+        (
+            "SELECT a FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7) + 0 * a)",
+            OVERFLOW,
+        ),
+        // The last term `column = constant` of a column gives its constant, and the terms with
+        // no column are computed in their order, up to the first that is false.
+        (
+            "SELECT a FROM t WHERE abs(-9223372036854775807 - (a = 8)) AND a = 7 AND a = 8",
+            OVERFLOW,
+        ),
+        ("SELECT a FROM t WHERE {A7} AND a = 7 AND a = 8", ""),
+        ("SELECT a FROM t WHERE a = 7 AND 1 = 2 AND {A7}", ""),
+        ("SELECT a FROM t WHERE a = 7 AND {A7} AND 1 = 2", OVERFLOW),
+        // A constant that is a `CAST` or a column is not put in place of the column.
+        ("SELECT a FROM t WHERE a = CAST(7 AS INTEGER) AND {A7}", ""),
+        (
+            "SELECT a FROM t WHERE a = CAST(7 AS INTEGER) + 0 AND {A7}",
+            OVERFLOW,
+        ),
+        (
+            "SELECT a FROM t WHERE a = 7 AND b = a AND abs(-9223372036854775807 - (b = 7))",
+            "",
+        ),
+        (
+            "SELECT a FROM t WHERE a = 7 AND b = a + 0 AND abs(-9223372036854775807 - (b = 7))",
+            OVERFLOW,
+        ),
+        (
+            "SELECT a FROM t WHERE abs(-9223372036854775807 - (b = 7)) AND b = a + 0 AND a = 7",
+            OVERFLOW,
+        ),
+        (
+            "SELECT a FROM t WHERE b = 7 AND b = a + 0 AND \
+             abs(-9223372036854775807 - (a = 1) * (b = 7))",
+            "",
+        ),
+        // The constant has the type of the column.
+        ("SELECT a FROM r WHERE a = 7 AND {A7}", OVERFLOW),
+        (
+            "SELECT a FROM r WHERE a = 7 AND abs(-9223372036854775807 - (a / 2 = 3))",
+            "",
+        ),
+        (
+            "SELECT a FROM t WHERE a = 7.0 AND abs(-9223372036854775807 - (a / 2 = 3))",
+            OVERFLOW,
+        ),
+        (
+            "SELECT a FROM t WHERE a = 7.5 AND abs(-9223372036854775807 - (a * 2 = 15))",
+            OVERFLOW,
+        ),
+        // A term with a column is computed for each row in the order of the terms.
+        ("SELECT a FROM t WHERE a = 7 AND {P7}", ""),
+        ("SELECT a FROM t WHERE {P7} AND a = 7", OVERFLOW),
+        ("SELECT a FROM t WHERE b > 0 AND {P7} AND a = 7", OVERFLOW),
+        ("SELECT a FROM t WHERE a = 7 AND b > 0 AND {P7}", ""),
+        ("SELECT a FROM t WHERE a = 2 AND {P2}", "2"),
+        ("SELECT a FROM t WHERE {P2} AND a = 2", OVERFLOW),
+        ("SELECT a FROM t WHERE a = 7 AND (b = 1 OR {A7})", ""),
+        ("SELECT a FROM t WHERE (a = 7) = 1 AND {A7}", ""),
+        ("SELECT a FROM t WHERE a = 7 OR {A7}", "1 | 2"),
+        // An index, a key, two tables and a subquery: the terms with no column left.
+        ("SELECT a FROM w WHERE a = 7 AND {A7}", OVERFLOW),
+        (
+            "SELECT v FROM p WHERE id = 7 AND abs(-9223372036854775807 - (id = 7))",
+            OVERFLOW,
+        ),
+        (
+            "SELECT v FROM p WHERE v = 7 AND abs(-9223372036854775807 - (v = 7))",
+            OVERFLOW,
+        ),
+        (
+            "SELECT t.a FROM t, u WHERE t.a = 7 AND abs(-9223372036854775807 - (t.a = 7))",
+            OVERFLOW,
+        ),
+        (
+            "SELECT (SELECT y.a FROM t AS y WHERE y.a = 7 AND \
+             abs(-9223372036854775807 - (y.a = 7)))",
+            OVERFLOW,
+        ),
+        // Two tables, a term that keeps a column: the engine does not know the order of SQLite
+        // there, and each such term with a constant in place is checked for an error. SQLite gives
+        // the error for the second and the third, and no row for the first.
+        (
+            "SELECT t.a FROM t, u WHERE t.a = 7 AND \
+             abs(-9223372036854775807 - (t.a = 7) * (t.b = 10))",
+            OVERFLOW,
+        ),
+        (
+            "SELECT t.a FROM t, u WHERE abs(-9223372036854775807 - (t.a = 7) * (t.b = 10)) \
+             AND t.a = 7",
+            OVERFLOW,
+        ),
+        (
+            "SELECT t.a FROM t, u WHERE u.a = 7 AND \
+             abs(-9223372036854775807 - (u.a = 7) + t.b - t.b)",
+            OVERFLOW,
+        ),
+        ("SELECT t.a FROM t, u WHERE t.a = 7 AND t.b > 0", ""),
+        (
+            "SELECT t.a, u.a FROM t, u WHERE t.a = 2 AND t.b + u.a > 21",
+            "2,2",
+        ),
+        (
+            "SELECT a FROM t WHERE a = 7 AND (SELECT abs(-9223372036854775807 - (t.a = 7)))",
+            "",
+        ),
+        ("SELECT a FROM t WHERE a = 7 AND {A7} LIMIT 0", ""),
+        // A `DELETE` does not.
+        ("DELETE FROM t WHERE a = 7 AND {A7}", ""),
+        ("SELECT COUNT(*) FROM t", "3"),
+    ];
+    for (sql, want) in cases {
+        let sql = sql
+            .replace("{A7}", A7)
+            .replace("{P7}", P7)
+            .replace("{P2}", P2);
+        check_on(&mut tables, &[(&sql, want)]);
+    }
 }
 
 // Ticket #219: a condition of a `CASE` and a term of a `WHERE` go on after an operand whose

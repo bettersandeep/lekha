@@ -158,8 +158,8 @@ fn kept<'a>(tables: &'a [Table], tokens: Vec<Token<'a>>) -> Result<(usize, Vec<b
     let ordered = no_index(table)
         .then(|| where_terms(&parser.tree, filter, false))
         .flatten();
-    let mut each = ordered.as_ref().map(|(terms, _)| &terms[..]);
-    if let Some((terms, first)) = &ordered {
+    let mut each = ordered.as_ref().map(|(terms, _, _)| &terms[..]);
+    if let Some((terms, first, _)) = &ordered {
         match compute.before_rows(&terms[..*first])? {
             Some(false) => return Ok((at, vec![true; table.rows.len()])),
             Some(true) => each = Some(&terms[*first..]),

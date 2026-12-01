@@ -958,16 +958,104 @@ with no column first, `Compute::before_rows` computes them one time before the r
 `Deferred::forget` removes (a real number in SQLite) does not stop them, and a later term that
 is false decides with each value of it. Each other `WHERE` and each `HAVING` computes each operand
 of `AND` and `OR`, as before (`Compute::holds`), so it gives an error where SQLite can give rows:
-for each statement of the last paragraph, and for `SELECT a FROM t WHERE a > 1 AND a = 2 AND R`.
-In a `SELECT` with a term `column = constant` whose column is in another term, the engine does
-not put the constant in place of the column, and it computes each operand. That is not the
-order of SQLite: `SELECT a FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))` gives no
-row here and "integer overflow" there. Before ticket #219 it gave no row too.
+for each statement of the last paragraph.
+In a `SELECT` with a term `column = constant`, the engine puts the constant in place of the
+column as SQLite does: the section `propagation`. So `SELECT a FROM t WHERE a > 1 AND a = 2 AND
+R` gives `2` here too since finding 4 of the review of ticket #219, and an error before it.
 These give an error here where SQLite gives a value, because the result needs the real number:
 `SELECT a FROM t WHERE a <> 1 AND 9223372036854775807 + 1 > 0`,
 `SELECT a FROM t WHERE a BETWEEN 2 AND 9223372036854775807 + b`,
 `SELECT a FROM t WHERE 9223372036854775807 + b < 0 OR a = 2` and
 `SELECT a FROM t WHERE a = 5 OR 9223372036854775807 + b > 0`.
+
+## propagation
+
+In `src/select/compute.rs`, with `where_terms`, `fixed_terms`, `source`, `Compute::decide_term`
+and `fix` in `src/select/tables.rs`. Finding 4 of the review of ticket #219. A `SELECT` puts the
+constant of a term `column = constant` at the top of its `WHERE` in place of that column in the
+other terms.
+
+Measured on SQLite 3.46.1 with `yt sqlite` on 1 Dec 2026, with `t(a INTEGER, b INTEGER)` with
+`(1, 10)`, `(2, 20)` and `(NULL, 30)`, `e(a INTEGER, b INTEGER)` with no row, `u(a INTEGER)` with
+`1` and `2`, `w(a INTEGER)` with `1` two times and an index on `a`, `p(id INTEGER PRIMARY KEY, v
+INTEGER)` with `(1, 5)`, `r(a REAL, b INTEGER)` with `(1, 1)` and `x(a TEXT, b INTEGER)` with
+`('1', 1)`. `A7` is `abs(-9223372036854775807 - (a = 7))`, `P7` is
+`abs(-9223372036854775807 - (a = 7) * (b = 10))` and `P2` the same with `a = 2`.
+
+A term that has no column left is computed one time before the rows, also for a table with no
+row, in the order of the terms, and up to the first that is false:
+- `SELECT a FROM t WHERE a = 7 AND A7`, `... WHERE A7 AND a = 7`, `... WHERE 7 = a AND A7`,
+  `... WHERE a = 1 + 6 AND A7`, `SELECT a FROM e WHERE a = 7 AND A7`,
+  `SELECT COUNT(*) FROM t WHERE ... ` of the same, `... WHERE (a = 7 AND b = 1) AND A7`,
+  `... WHERE a = 7 AND A7 GROUP BY a` and
+  `... WHERE a = 7 AND abs(-9223372036854775807 - (a = 7) + 0 * a)` give "integer overflow".
+- `... WHERE a = NULL AND abs(-9223372036854775807 - (a IS NULL))` gives "integer overflow".
+- `... WHERE a = 7 AND 1 = 2 AND A7` gives no row, and `... WHERE a = 7 AND A7 AND 1 = 2` gives
+  "integer overflow". So do `SELECT a FROM t WHERE 1 = 2 AND abs(-9223372036854775807 - 1)` (no
+  row) and `... WHERE abs(-9223372036854775807 - 1) AND 1 = 2` ("integer overflow").
+- `... WHERE a = 7 AND A7 LIMIT 0` gives no row.
+The last term `column = constant` of a column gives its constant:
+`... WHERE abs(-9223372036854775807 - (a = 8)) AND a = 7 AND a = 8` gives "integer overflow",
+and `... WHERE A7 AND a = 7 AND a = 8`, `... WHERE A7 AND 7 = a AND a = 8` and
+`... WHERE A7 AND a = 7 AND 8 = a` give no row.
+A constant that is a `CAST` or a column is not put in place, and a constant with a column that
+has a constant in its place is, after it:
+- `... WHERE a = CAST(7 AS INTEGER) AND A7` and
+  `... WHERE a = 7 AND b = a AND abs(-9223372036854775807 - (b = 7))` give no row.
+- `... WHERE a = CAST(7 AS INTEGER) + 0 AND A7`,
+  `... WHERE a = 7 AND b = a + 0 AND abs(-9223372036854775807 - (b = 7))`,
+  `... WHERE abs(-9223372036854775807 - (b = 7)) AND b = a + 0 AND a = 7` and
+  `... WHERE a = 7 AND b = +a AND abs(-9223372036854775807 - (b = 7))` give "integer overflow".
+- `... WHERE b = 7 AND b = a + 0 AND abs(-9223372036854775807 - (a = 1) * (b = 7))` gives no row.
+The constant gets the type of the column, as a stored value (the section `store`):
+`SELECT a FROM r WHERE a = 7 AND A7` gives "integer overflow" and
+`SELECT a FROM r WHERE a = 7 AND abs(-9223372036854775807 - (a / 2 = 3))` gives no row, and
+`SELECT a FROM t WHERE a = 7.0 AND abs(-9223372036854775807 - (a / 2 = 3))`,
+`... WHERE a = 7.5 AND abs(-9223372036854775807 - (a * 2 = 15))` and
+`SELECT a FROM x WHERE a = 7 AND abs(-9223372036854775807 - (a = '7'))` give
+"integer overflow".
+A term that keeps a column is computed for each row, on one table in the order of the terms:
+- `... WHERE a = 7 AND P7`, `... WHERE a = 7 AND b > 0 AND P7`,
+  `... WHERE a = 7 AND (b = 1 OR A7)` and `... WHERE (a = 7) = 1 AND A7` give no row.
+- `... WHERE P7 AND a = 7`, `... WHERE b > 0 AND P7 AND a = 7` and `... WHERE P2 AND a = 2` give
+  "integer overflow", and `... WHERE a = 2 AND P2` gives `2`.
+- `... WHERE a = 7 OR A7` gives `1, 2`: that term is no `column = constant` at the top.
+- `... WHERE a = 7 AND (SELECT abs(-9223372036854775807 - (t.a = 7)))` gives no row: a subquery
+  has no constant in place of a column of the query around it.
+- `... WHERE a = abs(-9223372036854775807 - 1)` on `e` gives no row, and the section
+  `where_terms` has `SELECT a FROM t WHERE a = 5 AND b = E`, which gives no row: no other term
+  has `b`.
+On an index, a key, two tables and in a subquery, the terms with no column left:
+`SELECT a FROM w WHERE a = 7 AND A7`, `SELECT v FROM p WHERE id = 7 AND abs(-9223372036854775807 -
+(id = 7))`, the same with `v`, `SELECT t.a FROM t, u WHERE t.a = 7 AND abs(-9223372036854775807 -
+(t.a = 7))` and `SELECT (SELECT u.a FROM t AS u WHERE u.a = 7 AND abs(-9223372036854775807 -
+(u.a = 7)))` give "integer overflow".
+On two tables a term that keeps a column: `SELECT t.a FROM t, u WHERE t.a = 7 AND P7` with `t.`
+in front of each column gives no row, and the same with `P7` first gives "integer overflow";
+`SELECT t.a FROM t, u WHERE u.a = 7 AND abs(-9223372036854775807 - (u.a = 7) + t.b - t.b)` gives
+"integer overflow".
+A `DELETE` does not: `DELETE FROM t WHERE a = 7 AND A7` removes no row (the section `where_terms`).
+
+The engine follows this with `propagation`: the terms `column = constant` from the last one, in
+rounds, so a constant with a column that has a constant in its place comes in a later round.
+`fix` computes each constant one time and applies the type of its column with `store`.
+`Compute::decide_term` puts each value in place of its column in each term but the one that
+gives it. On one table with no index, `where_terms` gives the terms with no column left first,
+and `Compute::keeps` computes the others for each row in their order. Each other `SELECT`
+computes the terms with no column left before the rows (`fixed_terms`). For each row,
+`Compute::check_fixed` then computes each other term with a constant in place and no subquery,
+and an error that stays is the error of the statement: the engine does not know the order of
+SQLite there. Then each operand of the `WHERE` is computed with no constant in place
+(`Compute::holds`).
+Known differences, each one an error here and never a value that SQLite does not give:
+- A constant with an error is an error of each term that uses its column, also where SQLite
+  gives a value for it: SQLite gives no row for
+  `SELECT a FROM t WHERE a = -(-9223372036854775807 - 1) AND abs(-9223372036854775807 - 1 +
+  (a > 0))`, a real number in place of `a`, and the engine gives "integer overflow".
+- A number in place of a `TEXT` column is an error here, as in `store`.
+- On two tables or with an index, the check of each row gives "integer overflow" where SQLite
+  computes the term `column = constant` first: SQLite gives no row for
+  `SELECT t.a FROM t, u WHERE t.a = 7 AND P7` with `t.` in front of each column.
 
 ## Plan::run
 

@@ -837,9 +837,9 @@ In an `ORDER BY` and a `GROUP BY` such an `AND` is the number 0, so it is out of
 In a condition of a `CASE`, `AND` and `OR` compute their right operand only when the result depends on it: the section "CASE".
 SQLite computes the terms of a `WHERE`, the operands of the `AND`s at the top, in an order that its planner picks.
 For one table with no index and no `INTEGER PRIMARY KEY`, and a `WHERE` with no subquery and no column of the query around it, the engine follows that order, as measured on SQLite 3.46.1: each term with no column first, one time before the rows, and then the other terms in their order, each one a condition as in a `CASE`, up to the first that is false or NULL. So `SELECT a FROM t WHERE a <> 1 AND abs(-9223372036854775807 - (b = 10))` gives the row with `a = 2` when `t` has the rows `(1, 10)` and `(2, 20)`, as in SQLite, and `SELECT a FROM t WHERE a = 5 AND abs(-9223372036854775807 - 1)` is an error, as in SQLite, also when `t` has no row. A `DELETE` on such a table follows the same order.
-A `SELECT` with a term `column = constant` and that column in another term is an exception: SQLite puts the constant in place of the column in the other terms, and the engine does not. The engine then computes both operands of `AND` and `OR`, and that can differ from SQLite in both ways: `SELECT a FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))` gives no row here and "integer overflow" in SQLite.
-In each other `WHERE` and in a `HAVING` the engine computes both operands of `AND` and `OR`, so it gives an error where SQLite can give rows.
-`docs/sqlite-measurements.md` has the queries in the section `where_terms`.
+A `SELECT` with a term `column = constant` at the top of its `WHERE` puts the constant in place of the column in the other terms, as SQLite does, with the type of the column: the last such term of a column gives it, and a `CAST` or a column as the constant gives none. A term with no column left is computed one time before the rows, so `SELECT a FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))` is "integer overflow" here and in SQLite, also when `t` has no row. A `DELETE` does not do that, as in SQLite.
+In each other `WHERE` and in a `HAVING` the engine computes both operands of `AND` and `OR`, so it gives an error where SQLite can give rows. With a constant in place of a column, it also checks each term with that constant for an error, on each row.
+`docs/sqlite-measurements.md` has the queries in the sections `where_terms` and `propagation`.
 
 #### BETWEEN and IN
 

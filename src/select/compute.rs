@@ -31,6 +31,10 @@ pub(super) struct Compute<'t, 'a> {
     full_lists: Vec<Id>,
     /// The `WHERE` and the `HAVING` whose lists of `IN` are in `full_lists`.
     planned: Vec<Id>,
+    /// The columns of a `WHERE` whose constant SQLite puts in their place (`propagation`): the
+    /// place of each one in the row, the value of its constant or its error, and the term that is
+    /// its source. `decide_term` puts each value in each term but its source.
+    pub(super) fixed: Vec<(usize, Result<Cell, String>, Id)>,
     /// `None` in a statement without `FROM`: an aggregate function sees one value there.
     /// In a `SELECT` with `FROM` it has the value of each aggregate function that the module
     /// `aggregate` computed, and an aggregate function with no value here is an error.
@@ -56,6 +60,7 @@ impl<'t, 'a> Compute<'t, 'a> {
             chain: Vec::new(),
             full_lists: Vec::new(),
             planned: Vec::new(),
+            fixed: Vec::new(),
             aggregates: None,
             limits: None,
             result_limit: false,
@@ -179,6 +184,23 @@ impl<'t, 'a> Compute<'t, 'a> {
         }
     }
 
+    /// The error of the terms `terms` of a `WHERE` with a constant in place of a column
+    /// (`decide_term`), for a `WHERE` whose order the engine does not know (`fixed_terms`): an
+    /// error that stays, which SQLite can give when it computes such a term before the others.
+    /// Each term is computed. Section `propagation` of `docs/sqlite-measurements.md`.
+    pub(super) fn check_fixed(&mut self, terms: &[Id]) -> Result<(), Error> {
+        // Each error of an expression before this one is gone: `first` takes all out.
+        self.deferred.first();
+        for term in terms {
+            self.decide_term(*term);
+        }
+        self.deferred.forget(0);
+        match self.deferred.first() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// The decision of the `AND` of the conditions `terms`, in their order, for a `WHERE`: a
     /// NULL is false. A term is computed after a term with an error too, and a later term that
     /// is false decides with each value of that error: the error is then removed, if
@@ -187,7 +209,7 @@ impl<'t, 'a> Compute<'t, 'a> {
         let start = self.deferred.mark();
         let mut known = true;
         for term in terms {
-            match self.decide(*term, false) {
+            match self.decide_term(*term) {
                 Some(true) => {}
                 Some(false) => {
                     self.deferred.forget(start);
@@ -197,6 +219,42 @@ impl<'t, 'a> Compute<'t, 'a> {
             }
         }
         known.then_some(true)
+    }
+
+    /// The decision of the term `term` of a `WHERE`, with the value of each column of `fixed` in
+    /// place of that column, but in the term that is its source. A term with a column whose
+    /// constant has an error has that error, and it stays: the engine has no value for it.
+    /// Section `propagation` of `docs/sqlite-measurements.md`.
+    fn decide_term(&mut self, term: Id) -> Option<bool> {
+        let mut saved = Vec::new();
+        let mut unknown = None;
+        for (column, value, source) in &self.fixed {
+            if *source == term {
+                continue;
+            }
+            match value {
+                Ok(value) => {
+                    if let Some(cell) = self.row.get_mut(*column) {
+                        saved.push((*column, std::mem::replace(cell, value.clone())));
+                    }
+                }
+                Err(error) if unknown.is_none() && uses(self.tree, term, *column) => {
+                    unknown = Some(error.clone());
+                }
+                Err(_) => {}
+            }
+        }
+        let decision = match unknown {
+            Some(error) => {
+                self.deferred.stays(Err(Error(error)));
+                None
+            }
+            None => self.decide(term, false),
+        };
+        for (column, cell) in saved {
+            self.row[column] = cell;
+        }
+        decision
     }
 
     /// The value of the expression `id` for the row. An error of arithmetic is kept in
@@ -670,16 +728,16 @@ pub(super) fn zero(tree: &Tree<'_>, mut id: Id) -> bool {
 }
 
 /// The terms of the `WHERE` `filter` of one table that SQLite reads with no index: the operands
-/// of the `AND`s at the top, in the order of SQLite, and the number of the first ones, which have
-/// no column (`constant`) and come one time before the rows. `None` when the order is not known
-/// here: a subquery, a column of the query around it, or with `propagate` (a `SELECT`) a term
-/// `column = constant` whose constant SQLite puts in place of that column in the other terms.
+/// of the `AND`s at the top, in the order of SQLite, the number of the first ones, which have
+/// no column (`constant_term`) and come one time before the rows, and with `propagate` (a
+/// `SELECT`) the columns whose constant SQLite puts in their place (`propagation`). `None` when
+/// the order is not known here: a subquery or a column of the query around it.
 /// Section `where_terms` of `docs/sqlite-measurements.md`.
 pub(super) fn where_terms(
     tree: &Tree<'_>,
     filter: Id,
     propagate: bool,
-) -> Option<(Vec<Id>, usize)> {
+) -> Option<(Vec<Id>, usize, Vec<Fixed>)> {
     let mut todo = vec![filter];
     while let Some(id) = todo.pop() {
         match tree.get(id) {
@@ -691,7 +749,69 @@ pub(super) fn where_terms(
             _ => tree.parts(id, &mut todo),
         }
     }
-    // No `AND` under the top is the literal 0 when the top is not: `zero` has the rule.
+    let split = split(tree, filter);
+    let fixed = if propagate {
+        propagation(tree, &split)
+    } else {
+        Vec::new()
+    };
+    let (mut ordered, rest): (Vec<Id>, Vec<Id>) = split
+        .into_iter()
+        .partition(|term| constant_term(tree, *term, &fixed));
+    let first = ordered.len();
+    ordered.extend(rest);
+    Some((ordered, first, fixed))
+}
+
+/// For a `WHERE` of a `SELECT` that `where_terms` does not order: the terms that SQLite computes
+/// one time before the rows, in their order, when one of them has a column of `propagation`, the
+/// other terms with such a column, and the columns of `propagation`. `None` when no term has
+/// such a column. Section `propagation` of `docs/sqlite-measurements.md`.
+pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id) -> Option<(Vec<Id>, Vec<Id>, Vec<Fixed>)> {
+    let split = split(tree, filter);
+    let fixed = propagation(tree, &split);
+    let has_fixed = |term: &Id| {
+        fixed
+            .iter()
+            .any(|one| one.source != *term && uses(tree, *term, one.column))
+    };
+    if !split.iter().any(has_fixed) {
+        return None;
+    }
+    let (mut before, rest): (Vec<Id>, Vec<Id>) = split
+        .iter()
+        .copied()
+        .partition(|term| constant_term(tree, *term, &fixed));
+    if !before.iter().any(has_fixed) {
+        before.clear();
+    }
+    // A term with a subquery is not checked: the check would run the subquery one more time.
+    let rest = rest
+        .into_iter()
+        .filter(|term| has_fixed(term) && !subquery(tree, *term))
+        .collect();
+    Some((before, rest, fixed))
+}
+
+/// True when the expression `id` has a subquery.
+fn subquery(tree: &Tree<'_>, id: Id) -> bool {
+    let mut todo = vec![id];
+    while let Some(at) = todo.pop() {
+        match tree.get(at) {
+            Expr::Start(Start::Subquery { .. })
+            | Expr::After {
+                rest: After::InSelect { .. },
+                ..
+            } => return true,
+            _ => tree.parts(at, &mut todo),
+        }
+    }
+    false
+}
+
+/// The operands of the `AND`s at the top of the `WHERE` `filter`, in the order of the tokens.
+/// No `AND` under the top is the literal 0 when the top is not: `zero` has the rule.
+fn split(tree: &Tree<'_>, filter: Id) -> Vec<Id> {
     let whole = zero(tree, filter);
     let mut split = Vec::new();
     let mut todo = vec![filter];
@@ -704,49 +824,99 @@ pub(super) fn where_terms(
             _ => split.push(id),
         }
     }
-    if propagate && split.iter().any(|term| propagated(tree, *term, &split)) {
-        return None;
-    }
-    let (mut ordered, rest): (Vec<Id>, Vec<Id>) =
-        split.into_iter().partition(|term| constant(tree, &[*term]));
-    let first = ordered.len();
-    ordered.extend(rest);
-    Some((ordered, first))
+    split
 }
 
-/// True when `term` is `column = constant` or `constant = column`, and the column is in another
-/// term of `terms`. SQLite then puts the constant in place of the column there.
-/// Measurements: `docs/sqlite-measurements.md`, section `where_terms`.
-fn propagated(tree: &Tree<'_>, term: Id, terms: &[Id]) -> bool {
+/// A column of a `WHERE` whose constant SQLite puts in its place in each term but `source`.
+#[derive(Clone, Copy)]
+pub(super) struct Fixed {
+    /// The place of the column in the row.
+    pub(super) column: usize,
+    /// The constant.
+    pub(super) constant: Id,
+    /// The term `column = constant` or `constant = column`.
+    pub(super) source: Id,
+}
+
+/// The columns of the terms `terms` of the `WHERE` of a `SELECT` whose constant SQLite puts in
+/// their place, in the order in which their constants are computed. A term `column = constant`
+/// or `constant = column` gives one: the last such term of a column, and not a constant that is
+/// a `CAST` or a column. A column in place of which a constant is put counts as a constant in a
+/// later round, as in `a = 7 AND b = a + 0`. Section `propagation` of
+/// `docs/sqlite-measurements.md`.
+fn propagation(tree: &Tree<'_>, terms: &[Id]) -> Vec<Fixed> {
+    let mut fixed: Vec<Fixed> = Vec::new();
+    loop {
+        let mut found: Vec<Fixed> = Vec::new();
+        for term in terms.iter().rev() {
+            let Some((column, constant)) = source(tree, *term, &fixed) else {
+                continue;
+            };
+            let known = |other: &Fixed| other.column == column;
+            if !fixed.iter().any(known) && !found.iter().any(known) {
+                found.push(Fixed {
+                    column,
+                    constant,
+                    source: *term,
+                });
+            }
+        }
+        if found.is_empty() {
+            return fixed;
+        }
+        fixed.extend(found);
+    }
+}
+
+/// The column and the constant of the term `term`, when it is `column = constant` or
+/// `constant = column` with the columns of `fixed`: `propagation` has the rule.
+fn source(tree: &Tree<'_>, term: Id, fixed: &[Fixed]) -> Option<(usize, Id)> {
     let Expr::After {
         left,
         rest: After::Comparison(Token::Equal, right),
     } = tree.get(term)
     else {
-        return false;
+        return None;
     };
-    let column = |side: Id, other: Id| match tree.get(side) {
-        Expr::Start(Start::Column { index, .. }) if constant(tree, &[other]) => Some(*index),
-        _ => None,
-    };
-    let columns = [column(*left, *right), column(*right, *left)];
-    if columns == [None, None] {
-        return false;
+    let in_term = |index: usize| is_fixed(fixed, term, index);
+    for (column, value) in [(*left, *right), (*right, *left)] {
+        let Expr::Start(Start::Column { index, .. }) = tree.get(column) else {
+            continue;
+        };
+        let typed = matches!(
+            tree.get(value),
+            Expr::Start(Start::Column { .. } | Start::Outer { .. } | Start::Cast { .. })
+        );
+        if !typed && !in_term(*index) && constant_with(tree, &[value], &in_term) {
+            return Some((*index, value));
+        }
     }
-    let mut todo: Vec<Id> = terms
-        .iter()
-        .copied()
-        .filter(|other| *other != term)
-        .collect();
-    while let Some(id) = todo.pop() {
-        match tree.get(id) {
-            Expr::Start(Start::Column { index, .. }) if columns.contains(&Some(*index)) => {
-                return true;
-            }
-            _ => tree.parts(id, &mut todo),
+    None
+}
+
+/// True when the expression `id` has the column `column`.
+pub(super) fn uses(tree: &Tree<'_>, id: Id, column: usize) -> bool {
+    let mut todo = vec![id];
+    while let Some(at) = todo.pop() {
+        match tree.get(at) {
+            Expr::Start(Start::Column { index, .. }) if *index == column => return true,
+            _ => tree.parts(at, &mut todo),
         }
     }
     false
+}
+
+/// True when the column `index` of the term `term` has a constant in its place (`fixed`).
+fn is_fixed(fixed: &[Fixed], term: Id, index: usize) -> bool {
+    fixed
+        .iter()
+        .any(|one| one.column == index && one.source != term)
+}
+
+/// True when the term `term` of a `WHERE` is constant with the constants of `fixed` in place of
+/// their columns: SQLite computes it one time before the rows.
+fn constant_term(tree: &Tree<'_>, term: Id, fixed: &[Fixed]) -> bool {
+    constant_with(tree, &[term], &|index| is_fixed(fixed, term, index))
 }
 
 /// True when each element of `list` is constant for SQLite: it has no column, no column of
@@ -754,9 +924,15 @@ fn propagated(tree: &Tree<'_>, term: Id, terms: &[Id]) -> bool {
 /// the literal 0 (`zero`) are literals there, also with a column in them. It walks with a list.
 /// Measurements: `docs/sqlite-measurements.md`, section `Parser::in_list`.
 fn constant(tree: &Tree<'_>, list: &[Id]) -> bool {
+    constant_with(tree, list, &|_| false)
+}
+
+/// `constant`, where a column `index` with `fixed(index)` is a constant too.
+fn constant_with(tree: &Tree<'_>, list: &[Id], fixed: &dyn Fn(usize) -> bool) -> bool {
     let mut todo = list.to_vec();
     while let Some(id) = todo.pop() {
         match tree.get(id) {
+            Expr::Start(Start::Column { index, .. }) if fixed(*index) => {}
             Expr::Start(
                 Start::Column { .. }
                 | Start::Outer { .. }

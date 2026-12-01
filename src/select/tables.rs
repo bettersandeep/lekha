@@ -21,7 +21,8 @@ use super::limit::{Cut, Limit};
 use super::order::{self, Order, Top};
 use super::subquery;
 use super::transaction::{Transaction, Undo};
-use super::value::{Cell, text_in_expression};
+use super::tree::Tree;
+use super::value::{Cell, Num, text_in_expression};
 use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, is_keyword};
 use crate::lexer::{Token, string_text};
 use crate::{Error, Value};
@@ -1263,13 +1264,31 @@ impl<'a> Plan<'a> {
             (Some(filter), [table]) if no_index(table) => compute::where_terms(tree, filter, true),
             _ => None,
         };
-        let mut each = where_terms.as_ref().map(|(terms, _)| &terms[..]);
-        if let Some((terms, first)) = &where_terms {
-            match compute.before_rows(&terms[..*first])? {
+        let mut each = where_terms.as_ref().map(|(terms, _, _)| &terms[..]);
+        // The terms that `Compute::check_fixed` checks for each row.
+        let mut checked = Vec::new();
+        if let Some((terms, first, fixed)) = &where_terms {
+            fix(&mut compute, tree, picked, fixed);
+            let decision = compute.before_rows(&terms[..*first]);
+            compute.row.clear();
+            match decision? {
                 Some(false) => more = false,
                 Some(true) => each = Some(&terms[*first..]),
                 None => {}
             }
+        } else if let Some(filter) = self.filter
+            && let Some((before, rest, fixed)) = compute::fixed_terms(tree, filter)
+        {
+            // Each other `WHERE` computes the terms that SQLite computes before the rows with
+            // a constant in place of a column. For each row, the other terms with such a column
+            // are checked for an error, and then each operand is computed with no constant.
+            fix(&mut compute, tree, picked, &fixed);
+            let decision = compute.before_rows(&before);
+            compute.row.clear();
+            if decision? == Some(false) {
+                more = false;
+            }
+            checked = rest;
         }
         // The index of the current row of each table. The last table changes fastest.
         let mut at = vec![0; picked.len()];
@@ -1281,6 +1300,9 @@ impl<'a> Plan<'a> {
                     _ => *index,
                 };
                 compute.row.extend_from_slice(&table.rows[index]);
+            }
+            if !checked.is_empty() {
+                compute.check_fixed(&checked)?;
             }
             let keep = match (each, self.filter) {
                 (Some(terms), _) => compute.keeps(terms)?,
@@ -1371,6 +1393,47 @@ fn insert_order(picked: &[&Table]) -> bool {
 /// `compute::where_terms`. Measurements: `docs/sqlite-measurements.md`, section `where_terms`.
 pub(super) fn no_index(table: &Table) -> bool {
     table.primary_key.is_none() && table.indexes.is_empty()
+}
+
+/// Puts the value of the constant of each column of `fixed` in `Compute::fixed`, with the type
+/// of its column applied as `store` applies it, as SQLite does. The row before the rows has these
+/// values and NULL in each other column. A constant with an error, or with a column whose
+/// constant has one, keeps that error there: a term that uses its column has it.
+/// Section `propagation` of `docs/sqlite-measurements.md`.
+fn fix(compute: &mut Compute, tree: &Tree<'_>, picked: &[&Table], fixed: &[compute::Fixed]) {
+    let types: Vec<Type> = picked
+        .iter()
+        .flat_map(|table| table.types.iter().copied())
+        .collect();
+    compute.fixed.clear();
+    compute.row = vec![Cell::Null; types.len()];
+    for one in fixed {
+        let before = compute
+            .fixed
+            .iter()
+            .find_map(|(column, value, _)| match value {
+                Err(error) if compute::uses(tree, one.constant, *column) => Some(error.clone()),
+                _ => None,
+            });
+        let value = match before {
+            Some(error) => Err(error),
+            None => compute
+                .needed(one.constant)
+                .and_then(|value| {
+                    let value = match value {
+                        None => Cell::Null,
+                        Some(Num::Int(integer)) => Cell::Int(integer),
+                        Some(Num::Real(real)) => Cell::Real(real),
+                    };
+                    store(types[one.column], false, value)
+                })
+                .map_err(|error| error.0),
+        };
+        if let Ok(value) = &value {
+            compute.row[one.column] = value.clone();
+        }
+        compute.fixed.push((one.column, value, one.source));
+    }
 }
 
 /// True when the engine and SQLite 3.46.1 read the row combinations of these tables in the

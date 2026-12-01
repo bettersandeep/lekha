@@ -385,3 +385,25 @@ fn unique_index_check_on_a_table_of_10000_rows() {
     assert_eq!(tables[0].rows.len(), 10_001);
     assert_eq!(keys(&tables, 0), Some(10_001));
 }
+
+// Ticket #215, review round 1: the undo of a `DELETE` adds each row back to each index of
+// its table. An index that is not unique keeps no key, so it builds none and reads no value
+// of the row. The row here has no column 3: a key built from it would panic.
+#[test]
+fn add_row_on_an_index_that_is_not_unique_reads_no_value_of_the_row() {
+    let mut index = Index {
+        name: "i".to_string(),
+        columns: vec![3],
+        unique: None,
+    };
+    index.add_row(&[Cell::Int(1)]);
+    assert!(index.unique.is_none());
+    // A unique index builds the key and keeps it.
+    let mut unique = Index {
+        name: "u".to_string(),
+        columns: vec![0],
+        unique: Some(HashSet::new()),
+    };
+    unique.add_row(&[Cell::Int(1)]);
+    assert_eq!(unique.unique.as_ref().map(HashSet::len), Some(1));
+}

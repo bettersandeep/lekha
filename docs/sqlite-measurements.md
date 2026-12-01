@@ -1404,6 +1404,23 @@ What a `ROLLBACK` undoes and a `COMMIT` keeps. On `t(a INTEGER)` with the row 1:
 - `BEGIN`, `CREATE TABLE v(c INTEGER)`, `INSERT INTO v VALUES(1)`, `END`:
   `SELECT c FROM v` gives 1.
 
+The undo log (ticket #215). Measured on SQLite 3.46.1 with `yt sqlite` on 1 Dec 2026, file
+`.yt/q.sql`, one database in memory:
+- `PRAGMA journal_mode` gives `memory`. That is the only part of this bullet that was
+  measured. What the mode does is not measured here: ticket #215 states that SQLite keeps the
+  original of each page that the transaction changes and that `ROLLBACK` puts those pages
+  back, so the cost follows the changed pages, not the size of the database. The documents
+  for it are https://www.sqlite.org/pragma.html#pragma_journal_mode and
+  https://www.sqlite.org/atomiccommit.html; the runs of ticket #215 had no network and did
+  not read them. The engine keeps one undo entry for each change in place of a page.
+- On `t(a INTEGER)` with the rows 5, 1, 4, 2, 3 in that order and `CREATE UNIQUE INDEX ia ON
+  t(a)`: `BEGIN`, `DELETE FROM t WHERE a = 1 OR a = 2`, `INSERT INTO t VALUES(1)`,
+  `DROP INDEX ia`, `ROLLBACK`. Then `SELECT a FROM t NOT INDEXED` gives 5, 1, 4, 2, 3: the
+  rows come back in the order of before. `INSERT INTO t VALUES(1)` then gives "UNIQUE
+  constraint failed: t.a": the index and its keys are back. The engine has no `NOT INDEXED`;
+  its test reads the same rows from a table with no index, which both read in the order of
+  their inserts (section `first`).
+
 A statement that is an error inside a transaction. On
 `p(pk INTEGER PRIMARY KEY, a INTEGER)`, after `BEGIN` and `INSERT INTO p VALUES(10, 10)`:
 - A type error in the third row of five:

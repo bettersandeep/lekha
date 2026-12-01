@@ -666,7 +666,7 @@ The rules are measured on SQLite 3.46.1, and `docs/sqlite-measurements.md` has t
 The engine has no limit on the number of tables, of columns of a table or of rows.
 The check of a primary key value and of a unique index for a new row is one lookup. It does not read the rows of the table.
 A `DELETE` reads each row of its table one time.
-A `BEGIN` copies each table with its rows and the keys of its indexes, so it reads each row of the database one time. The copy shares each text with the tables.
+A `BEGIN` and a `COMMIT` copy no row, no table and no index, so their work does not depend on the size of the database. Inside a transaction each change keeps what undoes it (section "Transactions"), so a `ROLLBACK` works on the rows that changed since the `BEGIN`. The undo of a `DELETE` puts its rows back at their places, in place: the rows before its first place stay where they are, and each row after it moves one time, as in the `DELETE`.
 The engine reads the tokens of each expression one time and computes its value from a tree for each row combination, so a `SELECT` on large tables is slow.
 A subquery that names a column of the outer query reads its tables again for each row of the outer query.
 
@@ -694,11 +694,13 @@ So a script with a `;` inside a string literal is an error: `INSERT INTO t VALUE
 ### Transactions
 
 The rules are from https://www.sqlite.org/lang_transaction.html and are measured on SQLite 3.46.1. `docs/sqlite-measurements.md` has the queries in the sections `mod transaction` and `execute_script`.
-A transaction holds the changes of the tables in memory. There is no file and no journal.
+A transaction holds the changes of the tables in memory. There is no file.
+An open transaction keeps an undo log in memory: for each change since the `BEGIN`, what undoes it. `COMMIT` and `END` drop the log, and `ROLLBACK` applies it in reverse order. An `INSERT` keeps the number of rows before it and its keys, a `DELETE` moves its rows into the log with their places, `DROP TABLE` and `DROP INDEX` move the table or the index into the log with its place, and `CREATE TABLE` and `CREATE INDEX` keep what removes them. Nothing is copied. SQLite does the same with pages: for a database in memory it keeps the original of each page that the transaction changes, in its rollback journal in memory (section `mod transaction` of `docs/sqlite-measurements.md`).
+The rule for the code: each code path that changes stored data records its undo entry while a transaction is open. A future `UPDATE` (#158) follows the same rule.
 
 - `BEGIN [DEFERRED | IMMEDIATE | EXCLUSIVE] [TRANSACTION]` starts a transaction. In SQLite the three kinds differ in when the transaction starts to read and to write the database file, and so in its locks. A `Database` here has no file and no lock, so the three are one kind. The keywords are case-insensitive.
 - `COMMIT [TRANSACTION]` and `END [TRANSACTION]` end it and keep each change since the `BEGIN`.
-- `ROLLBACK [TRANSACTION]` ends it and undoes each change since the `BEGIN`: the rows of each table, the tables that were made or dropped, and the indexes that were made or dropped, with their unique checks.
+- `ROLLBACK [TRANSACTION]` ends it and undoes each change since the `BEGIN`: the rows of each table, the tables that were made or dropped, and the indexes that were made or dropped, with their unique checks. The rows come back in their order, so a `SELECT` with no `ORDER BY` gives them in the order of before, as in SQLite.
 - `BEGIN` inside a transaction is the error `cannot start a transaction within a transaction`, and the transaction stays open.
 - `COMMIT` and `END` with no transaction are the error `cannot commit - no transaction is active`, and `ROLLBACK` with no transaction is `cannot rollback - no transaction is active`.
 - A statement that is an error inside a transaction changes nothing, as outside one, and the transaction stays open. Measured on SQLite with a type error in the third row of an `INSERT` of five rows, `INSERT INTO p VALUES(1, 1), (2, 2), ('x', 3), (4, 4), (5, 5)` on `p(pk INTEGER PRIMARY KEY, a INTEGER)`: the error adds no row there and here, and a later `COMMIT` keeps the rows of the statements before it. The same holds for a `UNIQUE` error in the third row, and for an integer overflow in the third row of an `INSERT ... SELECT` and of a `DELETE`.

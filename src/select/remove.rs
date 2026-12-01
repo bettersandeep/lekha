@@ -7,6 +7,7 @@
 
 use super::index;
 use super::tables::{Source, Table};
+use super::transaction::{Transaction, Undo};
 use super::value::Cell;
 use super::{Compute, Parser};
 use crate::Error;
@@ -17,7 +18,11 @@ use crate::lexer::Token;
 /// A name that is no table, or no index, is the error of SQLite, and no error with
 /// `IF EXISTS`. `DROP VIEW`, `DROP TRIGGER` and a schema name are errors here.
 /// Measurements: `docs/sqlite-measurements.md`, section `drop`.
-pub(super) fn drop(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<(), Error> {
+pub(super) fn drop(
+    tables: &mut Vec<Table>,
+    transaction: &mut Transaction,
+    tokens: Vec<Token<'_>>,
+) -> Result<(), Error> {
     let mut parser = Parser::new(tokens);
     if !parser.keyword("DROP") {
         return Err(parser.unexpected());
@@ -40,7 +45,9 @@ pub(super) fn drop(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<()
             .position(|table| table.name.eq_ignore_ascii_case(name));
         match found {
             Some(at) => {
-                tables.remove(at);
+                // The table moves into the undo log of an open transaction.
+                let table = tables.remove(at);
+                transaction.record(Undo::DropTable { at, table });
             }
             None if if_exists => {}
             None => return Err(Error(format!("no such table: {name}"))),
@@ -48,7 +55,8 @@ pub(super) fn drop(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<()
     } else {
         match index::find(tables, name) {
             Some((table, at)) => {
-                tables[table].indexes.remove(at);
+                let index = tables[table].indexes.remove(at);
+                transaction.record(Undo::DropIndex { table, at, index });
             }
             None if if_exists => {}
             None => return Err(Error(format!("no such index: {name}"))),
@@ -62,15 +70,38 @@ pub(super) fn drop(tables: &mut Vec<Table>, tokens: Vec<Token<'_>>) -> Result<()
 /// the statement removes no row. Then the keys of the primary key and of each unique index
 /// are made again from the rows that stay, so a new row can have the values of a row that
 /// is gone. An alias, `INDEXED BY`, `ORDER BY`, `LIMIT` and `RETURNING` are errors here.
+/// In an open transaction the removed rows move into its undo log, with their places.
 /// Measurements: `docs/sqlite-measurements.md`, section `delete`.
-pub(super) fn delete(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(), Error> {
+pub(super) fn delete(
+    tables: &mut [Table],
+    transaction: &mut Transaction,
+    tokens: Vec<Token<'_>>,
+) -> Result<(), Error> {
     let (at, stays) = kept(tables, tokens)?;
     if stays.iter().all(|stays| *stays) {
         return Ok(());
     }
     let table = &mut tables[at];
     let mut stays = stays.into_iter();
-    table.rows.retain(|_| stays.next().unwrap_or(true));
+    let removed: Vec<(usize, Vec<Cell>)> = if transaction.is_open() {
+        let mut place = 0;
+        let mut places = Vec::new();
+        let gone: Vec<Vec<Cell>> = table
+            .rows
+            .extract_if(.., |_| {
+                let goes = !stays.next().unwrap_or(true);
+                if goes {
+                    places.push(place);
+                }
+                place += 1;
+                goes
+            })
+            .collect();
+        places.into_iter().zip(gone).collect()
+    } else {
+        table.rows.retain(|_| stays.next().unwrap_or(true));
+        Vec::new()
+    };
     table.keys = match table.primary_key {
         Some(column) => table
             .rows
@@ -85,6 +116,7 @@ pub(super) fn delete(tables: &mut [Table], tokens: Vec<Token<'_>>) -> Result<(),
     for index in &mut table.indexes {
         index.refill(&table.rows);
     }
+    transaction.record(Undo::Delete { table: at, removed });
     Ok(())
 }
 

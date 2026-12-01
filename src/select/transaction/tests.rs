@@ -459,17 +459,7 @@ fn step(tables: &mut Vec<Table>, transaction: &mut Transaction, sql: &str) -> Re
 fn entries(transaction: &Transaction) -> Option<Vec<String>> {
     let log = transaction.log.as_ref()?;
     let text = |undo: &Undo| match undo {
-        Undo::Insert {
-            table,
-            rows,
-            keys,
-            entries,
-        } => {
-            let mut keys = keys.clone();
-            keys.sort_unstable();
-            let entries: Vec<usize> = entries.iter().map(Vec::len).collect();
-            format!("insert {table} {rows} {keys:?} {entries:?}")
-        }
+        Undo::Insert { table, rows } => format!("insert {table} {rows}"),
         Undo::Delete { table, removed } => {
             let places: Vec<usize> = removed.iter().map(|(at, _)| *at).collect();
             format!("delete {table} {places:?}")
@@ -500,15 +490,11 @@ fn begin_starts_an_empty_log_and_each_change_adds_one_entry() {
     assert_eq!(entries(&transaction), Some(Vec::new()));
     let mut want: Vec<String> = Vec::new();
     for (sql, entry) in [
-        // The rows of before, the keys, and the keys of the unique index `ib`. The index
-        // `ia` is not unique, so it has no keys.
-        (
-            "INSERT INTO t VALUES(4, 4), (5, 5)",
-            "insert 0 3 [4, 5] [2, 0]",
-        ),
+        // The rows of before. Ticket #224: the entry holds no key.
+        ("INSERT INTO t VALUES(4, 4), (5, 5)", "insert 0 3"),
         ("DELETE FROM t WHERE a = 2 OR a = 4", "delete 0 [1, 3]"),
         ("CREATE TABLE u(c INTEGER)", "create table"),
-        ("INSERT INTO u SELECT a FROM t", "insert 1 0 [] []"),
+        ("INSERT INTO u SELECT a FROM t", "insert 1 0"),
         ("CREATE INDEX ic ON u(c)", "create index 1"),
         ("DROP INDEX ib", "drop index 0 0 ib"),
         ("DROP TABLE u", "drop table 1 u"),
@@ -814,4 +800,225 @@ fn rollback_gives_back_the_copy_of_the_begin_in_1000_generated_scripts() {
         undone >= 1000 && undone_kinds.iter().all(|count| *count >= 100),
         "undone {undone}, kinds {undone_kinds:?}, errors {errors}"
     );
+}
+
+// Tests of ticket #224: a `ROLLBACK` that cannot fit changes nothing, and the entry of an
+// `INSERT` holds no key.
+
+/// A log that does not fit the tables is made here, in test code: no statement makes one.
+/// Each bad entry goes into the log of an open transaction, and then `ROLLBACK` is an error
+/// that names it. The tables and the log stay as they were, and the transaction stays open.
+/// Some of the bad entries fit the tables of now and not the tables just before their undo,
+/// so the check follows the order of the undo.
+#[test]
+fn rollback_of_a_log_that_does_not_fit_changes_nothing_and_keeps_the_transaction_open() {
+    let mut tables = Vec::new();
+    let mut transaction = Transaction::default();
+    for sql in [
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)",
+        "CREATE UNIQUE INDEX ib ON t(b)",
+        "CREATE TABLE u(c INTEGER)",
+        "INSERT INTO t VALUES(1, 1), (2, 2), (3, 3)",
+        "BEGIN",
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    let begin = tables.clone();
+    for sql in [
+        "INSERT INTO t VALUES(4, 4), (5, 5)",
+        "DELETE FROM t WHERE a = 2",
+        "CREATE TABLE v(d INTEGER)",
+        "INSERT INTO v VALUES(1)",
+        "CREATE INDEX iu ON u(c)",
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    let logged = entries(&transaction).expect("an open transaction");
+    let want = [
+        "insert 0 3",
+        "delete 0 [1]",
+        "create table",
+        "insert 2 0",
+        "create index 1",
+    ];
+    assert_eq!(logged, want);
+    let before = tables.clone();
+    let row = tables[0].rows[0].clone();
+    let mut short = row.clone();
+    short.pop();
+    let ib = tables[0].indexes[0].clone();
+    let u = tables[1].clone();
+    // The place of the bad entry in the log, the entry, its number in the error, and the
+    // entry in words.
+    let cases: Vec<(usize, Undo, usize, &str)> = vec![
+        (
+            0,
+            Undo::Insert { table: 9, rows: 0 },
+            1,
+            "the undo of an INSERT on the table at place 9, back to 0 rows",
+        ),
+        // `v` is at place 2 now, and gone after the undo of its `CREATE TABLE`.
+        (
+            0,
+            Undo::Insert { table: 2, rows: 0 },
+            1,
+            "the undo of an INSERT on the table at place 2, back to 0 rows",
+        ),
+        (
+            5,
+            Undo::Insert { table: 0, rows: 5 },
+            6,
+            "the undo of an INSERT on the table at place 0, back to 5 rows",
+        ),
+        (
+            5,
+            Undo::Delete {
+                table: 0,
+                removed: vec![(1, row.clone()), (0, row.clone())],
+            },
+            6,
+            "the undo of a DELETE of 2 rows on the table at place 0",
+        ),
+        (
+            5,
+            Undo::Delete {
+                table: 0,
+                removed: vec![(5, row.clone())],
+            },
+            6,
+            "the undo of a DELETE of 1 row on the table at place 0",
+        ),
+        (
+            5,
+            Undo::Delete {
+                table: 0,
+                removed: vec![(1, short)],
+            },
+            6,
+            "the undo of a DELETE of 1 row on the table at place 0",
+        ),
+        (
+            5,
+            Undo::CreateIndex { table: 2 },
+            6,
+            "the undo of a CREATE INDEX on the table at place 2",
+        ),
+        // `u` has an index now, and none after the undo of its `CREATE INDEX`.
+        (
+            0,
+            Undo::CreateIndex { table: 1 },
+            1,
+            "the undo of a CREATE INDEX on the table at place 1",
+        ),
+        (
+            5,
+            Undo::DropIndex {
+                table: 0,
+                at: 2,
+                index: ib.clone(),
+            },
+            6,
+            "the undo of a DROP INDEX of ib at place 2 of the table at place 0",
+        ),
+        // `ib` is on the second column, and `v` has one column.
+        (
+            5,
+            Undo::DropIndex {
+                table: 2,
+                at: 0,
+                index: ib,
+            },
+            6,
+            "the undo of a DROP INDEX of ib at place 0 of the table at place 2",
+        ),
+        (
+            5,
+            Undo::DropTable { at: 4, table: u },
+            6,
+            "the undo of a DROP TABLE of u at place 4",
+        ),
+    ];
+    for (at, undo, number, what) in cases {
+        let error = format!("the undo log does not fit the tables at entry {number} of 6: {what}");
+        let log = transaction.log.as_mut().expect("an open transaction");
+        log.insert(at, undo);
+        assert_eq!(
+            step(&mut tables, &mut transaction, "ROLLBACK"),
+            Err(error.clone())
+        );
+        assert!(tables == before, "{error}");
+        assert!(transaction.is_open(), "{error}");
+        let log = transaction.log.as_mut().expect("an open transaction");
+        assert_eq!(log.len(), 6, "{error}");
+        log.remove(at);
+        assert_eq!(entries(&transaction).as_ref(), Some(&logged), "{error}");
+    }
+    // The log of the statements fits, and the `ROLLBACK` gives back the tables of the `BEGIN`.
+    assert_eq!(step(&mut tables, &mut transaction, "ROLLBACK"), Ok(()));
+    assert!(tables == begin);
+    assert!(!transaction.is_open());
+
+    // The undo of a `CREATE TABLE` with no table.
+    let mut tables = Vec::new();
+    assert_eq!(step(&mut tables, &mut transaction, "BEGIN"), Ok(()));
+    transaction.record(Undo::CreateTable);
+    assert_eq!(
+        step(&mut tables, &mut transaction, "ROLLBACK"),
+        Err(
+            "the undo log does not fit the tables at entry 1 of 1: the undo of a CREATE TABLE"
+                .to_string()
+        )
+    );
+    assert!(tables.is_empty());
+    assert!(transaction.is_open());
+}
+
+/// The entry of an `INSERT ... SELECT` of 1000 rows is the place of the table and the number
+/// of rows before it, and nothing else: the pattern names each field of `Undo::Insert`, so a
+/// field for keys would not compile here. The undo takes the primary key values and the keys
+/// of the unique indexes from the rows that it removes, also after a `DELETE` and a
+/// `DROP INDEX` that the same `ROLLBACK` undoes first.
+#[test]
+fn insert_entry_holds_no_key_and_its_undo_takes_the_keys_from_the_rows() {
+    let mut tables = Vec::new();
+    let mut transaction = Transaction::default();
+    let rows: Vec<String> = (1..=1000).map(|a| format!("({a}, 'z')")).collect();
+    let values = format!("INSERT INTO s VALUES{}", rows.join(", "));
+    for sql in [
+        "CREATE TABLE s(a INTEGER, c TEXT)",
+        &values,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c TEXT)",
+        "CREATE UNIQUE INDEX ib ON t(b)",
+        "CREATE INDEX ia ON t(a)",
+        "CREATE UNIQUE INDEX icb ON t(c, b)",
+        "INSERT INTO t VALUES(1, 1, 'x'), (2, 2, NULL), (3, 3, 'y')",
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    let begin = tables.clone();
+    let insert = "INSERT INTO t SELECT a + 10, a + 10, c FROM s";
+    for sql in ["BEGIN", insert] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    let log = transaction.log.as_ref().expect("an open transaction");
+    let [Undo::Insert { table, rows }] = log.as_slice() else {
+        panic!("one entry of an INSERT: {:?}", entries(&transaction));
+    };
+    assert_eq!((*table, *rows), (1, 3));
+    assert_eq!(tables[1].rows.len(), 1003);
+    assert_eq!(step(&mut tables, &mut transaction, "ROLLBACK"), Ok(()));
+    assert!(tables == begin);
+    // The keys are free again: the same rows go in with no error.
+    for sql in ["BEGIN", insert] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    for sql in [
+        "DELETE FROM t WHERE a > 500 OR a = 2",
+        "DROP INDEX ib",
+        "INSERT INTO t VALUES(2000, 2000, 'z')",
+        "ROLLBACK",
+    ] {
+        assert_eq!(step(&mut tables, &mut transaction, sql), Ok(()), "{sql}");
+    }
+    assert!(tables == begin);
 }

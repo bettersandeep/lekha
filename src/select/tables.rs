@@ -654,13 +654,12 @@ pub(super) fn add_rows(
         index_keys.check(table, &row)?;
         stored.push(row);
     }
-    // Each row of the statement is right, so the statement adds all of them.
-    if transaction.is_open() && !stored.is_empty() {
+    // Each row of the statement is right, so the statement adds all of them. The undo entry
+    // holds no key: its undo takes the keys from the rows that it removes.
+    if !stored.is_empty() {
         transaction.record(Undo::Insert {
             table: at,
             rows: table.rows.len(),
-            keys: keys.iter().copied().collect(),
-            entries: index_keys.entries(),
         });
     }
     index_keys.commit(table);

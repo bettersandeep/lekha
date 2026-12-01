@@ -354,6 +354,19 @@ After each agent start the runner kills each process that the agent left behind.
 - Qodo runs with the environment of the agent: the GitHub tokens of the runner are not in it.
 - The time limit is 10 minutes.
   One review took 8 to 51 seconds in the tests.
+- One local review runs at a time on this machine, across all lanes (ticket #233).
+  Two reviews of this repo at the same time make the first one `superseded` and not complete.
+  Before each try of `qodo review`, the runner takes an exclusive `flock` on the file `~/.local/state/yantra-qodo-review.lock`, `REVIEW_LOCK` in `runner.py`.
+  The path does not depend on `YANTRA_STATE`, so each state directory uses the same file.
+  The lock goes when the try ends: with a result, with an error, at the time limit, and when the runner process dies.
+  `qodo review` gets the open lock file and holds the lock too, and the runner kills each process of the review that is left after its end.
+  So when the runner gets SIGKILL during a review, the lock goes when `qodo review` ends, and no other lane starts a review next to it.
+  Such a `qodo review` has no time limit: when it does not end, the other lanes reach the limit of the wait below.
+  Do not remove the file: a run that waits would then lock a different file than the run that holds it.
+  - The wait for the lock is not part of the time limit of 10 minutes.
+    A wait is a line of `run.log`: `local review <n>, try <k>, ...: waited <s> seconds for the lock <path>`.
+  - The wait has a limit, `REVIEW_LOCK_WAIT_S`: 30 minutes, three times the time limit of one try.
+    At the limit the run ends `needs-human` with no commit, and the note names the lock file.
 - The first review of a run has `--full`, so that no result of an older run of the ticket counts.
 - A result is not complete when `finding_state.complete` or `meta.coverage.complete` is not `true`.
   Such a result is never read: it is never clean, and none of its findings counts as open or as fixed.

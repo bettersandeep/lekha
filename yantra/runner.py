@@ -11,6 +11,8 @@ Standard library only. Exit codes of run and tick: 0 ready for a human,
 GitHub failed. yantra/README.md has the flow.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -21,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime, timezone
@@ -55,6 +58,17 @@ LOCAL_REVIEW_LIMIT_S = 10 * 60
 LOCAL_REVIEW_FULL_TRIES = 3
 # The wait in seconds before the 2nd and the 3rd try with --full. A test sets them to 0.
 LOCAL_REVIEW_WAITS_S = (60, 120)
+# One Qodo local review at a time on this machine (#233): a second review of this repo makes the first one `superseded`.
+# Each lane has its own YANTRA_STATE and its own run lock, so this file is not in a state directory: each lane shares it.
+# The one place of its path. A test sets it to a file of its own.
+REVIEW_LOCK = os.path.expanduser("~/.local/state/yantra-qodo-review.lock")
+# The longest wait for REVIEW_LOCK. Another run holds it for one try, at most LOCAL_REVIEW_LIMIT_S.
+# Three such tries: two other lanes, and a margin, because a lock of flock does not keep an order of the waits.
+REVIEW_LOCK_WAIT_S = 3 * LOCAL_REVIEW_LIMIT_S
+REVIEW_LOCK_POLL_S = 1  # the wait between two tries to take REVIEW_LOCK
+# The open file of REVIEW_LOCK while this thread holds it. sh gives it to each command that it starts, so that qodo holds
+# the lock too: when the runner dies during a review, the lock stays until qodo ends, and no other lane starts a review.
+HELD_REVIEW_LOCK = threading.local()
 RUST_IMAGE = "yantra-rust:1.96.1"
 GUARD_IMAGE = "golang:1.23"
 GUARD_TOOLS = "command -v git && command -v sha256sum && command -v python3"  # what ci/guard.sh calls in GUARD_IMAGE
@@ -858,6 +872,53 @@ def local_review_command(ticket_url, context_path, full):
     return ["qodo", "review", "--json"] + (["--full"] if full else []) + ["--ticket", ticket_url, "--context-file", context_path]
 
 
+@contextlib.contextmanager
+def review_lock(waited):
+    """Hold REVIEW_LOCK, the lock of one Qodo local review on this machine, for the body of the `with`.
+
+    waited(seconds) gets the time of the wait, when the lock was not free at the first try.
+    NeedsHuman when the file cannot be opened, or when the wait reaches REVIEW_LOCK_WAIT_S.
+    flock: the kernel lets the lock go when each process that has the open file closed it, also when a process dies.
+    In the body, sh gives the open file to the command that it starts (HELD_REVIEW_LOCK), and kills the process group of
+    the command when it ends. So the lock goes when the runner and qodo have both ended, and a runner killed with SIGKILL
+    during a review does not let another lane start a review next to a qodo that still runs.
+    The file stays: after a removal, two runs could each lock a different file of the same path.
+    """
+    path = REVIEW_LOCK
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)  # not inheritable: only sh in the body passes it on
+    except OSError as error:
+        raise NeedsHuman("the runner cannot open the lock file %s of the Qodo local review: %s" % (path, error))
+    try:
+        started = time.monotonic()
+        tries = 0
+        while True:
+            tries += 1
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass  # another run holds it
+            except OSError as error:
+                raise NeedsHuman("the runner cannot lock the file %s of the Qodo local review: %s" % (path, error))
+            if time.monotonic() - started >= REVIEW_LOCK_WAIT_S:
+                raise NeedsHuman(
+                    "the Qodo local review did not start: another run held the lock file %s for %d seconds, "
+                    "the limit of the wait (REVIEW_LOCK_WAIT_S)" % (path, REVIEW_LOCK_WAIT_S)
+                )
+            time.sleep(REVIEW_LOCK_POLL_S)
+        if tries > 1:
+            waited(time.monotonic() - started)
+        HELD_REVIEW_LOCK.fds = (fd,)
+        try:
+            yield
+        finally:
+            HELD_REVIEW_LOCK.fds = ()
+    finally:
+        os.close(fd)  # the lock goes with the file, when no process of the review has it any more
+
+
 def check_local_state(review, seen=None):
     """ValueError when the lists of ids of a local review do not agree with its list `findings`.
 
@@ -1232,9 +1293,12 @@ def sh(cmd, cwd=None, timeout=300, env=None):
     """Run a command without a shell. Return (exit code, stdout, stderr).
 
     env adds variables. A value of None takes that variable away.
+    In the body of review_lock, the command gets the open file of REVIEW_LOCK, and holds the lock too (#233).
+    Then no process of its group stays behind after its end, so that none of them keeps the lock.
     """
     if env:
         env = {name: value for name, value in dict(os.environ, **env).items() if value is not None}
+    lock_fds = getattr(HELD_REVIEW_LOCK, "fds", ())
     try:
         done = subprocess.Popen(
             cmd,
@@ -1246,6 +1310,7 @@ def sh(cmd, cwd=None, timeout=300, env=None):
             encoding="utf-8",
             errors="replace",
             start_new_session=True,  # a process group of its own, so that the time limit can kill all of it
+            pass_fds=lock_fds,
         )
     except OSError as error:
         return 127, "", str(error)
@@ -1260,6 +1325,11 @@ def sh(cmd, cwd=None, timeout=300, env=None):
         if isinstance(stop, subprocess.TimeoutExpired):
             return 124, "", "timeout after %d seconds" % timeout
         raise
+    if lock_fds:
+        try:  # a process that the review left behind would keep the lock
+            os.killpg(done.pid, signal.SIGKILL)
+        except OSError:
+            pass  # the usual case: the group is empty
     return done.returncode, out, err
 
 
@@ -1897,11 +1967,13 @@ class Run:
             tries += 1
             full_tries += full
             what = "local review %d, try %d, %s" % (number, tries, "with --full" if full else "without --full")
-            started = time.time()
-            code, out, err = self.sh(
-                local_review_command(self.issue["url"], context, full=full), cwd=copy, timeout=LOCAL_REVIEW_LIMIT_S, env=env
-            )
-            seconds = time.time() - started
+            # The lock of one review at a time on this machine (#233). The wait for it is not part of LOCAL_REVIEW_LIMIT_S.
+            with review_lock(lambda waited: self.log("%s: waited %.1f seconds for the lock %s" % (what, waited, REVIEW_LOCK))):
+                started = time.time()
+                code, out, err = self.sh(
+                    local_review_command(self.issue["url"], context, full=full), cwd=copy, timeout=LOCAL_REVIEW_LIMIT_S, env=env
+                )
+                seconds = time.time() - started
             try:
                 # A result that is not complete runs again, with any exit code: it is never read, and only a
                 # complete result with exit code 0 lets the run go on. A complete result with another exit code is an error.

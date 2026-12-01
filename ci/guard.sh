@@ -1,6 +1,8 @@
 #!/bin/sh
 # Checks that protect the score. CI runs this before the build.
 set -eu
+# The path of this script, before the cd. Check 4 compares it with the guard of the base branch.
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 
@@ -49,5 +51,28 @@ if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = p
 		printf 'engine:\n%s\nmeasure:\n%s\n' "$engine" "$measure" >&2
 		exit 1
 	fi
+
+	# 4. The counts and the test code, in ci/guard.py: no count of tests/slt/baseline.txt,
+	#    tests/slt/fullsuite.txt or tests/compare/baseline.txt goes the wrong way against the base
+	#    branch, and each test of the base that changes is named by the ticket of `Closes #<n>`.
+	#    Where the code comes from at run time (rule 6 of AGENTS.md): ci/guard.py of the base branch,
+	#    written outside the checkout. python3 -I imports no module of the checkout.
+	if git cat-file -e "origin/${GITHUB_BASE_REF}:ci/guard.py" 2>/dev/null; then
+		git show "origin/${GITHUB_BASE_REF}:ci/guard.py" >"$tmp/guard.py"
+	elif git show "origin/${GITHUB_BASE_REF}:ci/guard.sh" 2>/dev/null | cmp -s - "$self"; then
+		echo "guard: the base branch has no ci/guard.py, and its ci/guard.sh is this script" >&2
+		exit 1
+	else
+		# This script is not the guard of the base branch, so it is the fast signal of ci.yml on the
+		# pull request that adds ci/guard.py. The guard of the base branch in guard.yml is the one that counts.
+		echo "guard: check 4 is skipped: the base branch has no ci/guard.py yet, and this is not its guard"
+		echo "guard: ok"
+		exit 0
+	fi
+	if ! command -v python3 >/dev/null 2>&1; then
+		echo "guard: python3 is not here, and check 4 needs it" >&2
+		exit 1
+	fi
+	python3 -I "$tmp/guard.py" "origin/${GITHUB_BASE_REF}"
 fi
 echo "guard: ok"

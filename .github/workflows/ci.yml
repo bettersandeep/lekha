@@ -5,6 +5,7 @@ on:
     branches: [main]
 permissions:
   contents: read
+  issues: read  # check 4 of the guard reads the ticket of `Closes #<n>`
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,7 +17,9 @@ jobs:
       # A fast signal only. This file and this guard come from the pull request.
       # The guard that counts is in guard.yml, which GitHub takes from the base branch.
       - run: sh ci/guard.sh
-      # The tests of the runner. A change to yantra/ has no other check in CI.
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # The tests of the runner, and of ci/guard.py (yantra/test_guard.py). A change to yantra/ has no other check in CI.
       - run: python3 -m unittest discover -s yantra -p 'test_*.py'
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

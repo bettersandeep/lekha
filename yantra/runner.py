@@ -12,6 +12,7 @@ GitHub failed. yantra/README.md has the flow.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -56,6 +57,7 @@ LOCAL_REVIEW_FULL_TRIES = 3
 LOCAL_REVIEW_WAITS_S = (60, 120)
 RUST_IMAGE = "yantra-rust:1.96.1"
 GUARD_IMAGE = "golang:1.23"
+GUARD_TOOLS = "command -v git && command -v sha256sum && command -v python3"  # what ci/guard.sh calls in GUARD_IMAGE
 PYTHON_IMAGE = "python:3.13-slim"  # the Python tests of site/ and of yantra/, and real SQLite for `yt sqlite`
 FINAL_WRITE_TRIES = 3
 RETRY_WAIT_S = 5
@@ -72,6 +74,20 @@ RECORD_CMD = ["qodo", "read", "pr-review-session", "findings", "--json", "--pr-u
 # The checkout that holds this file. The clones take their git author from it.
 MAIN_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def load_guard():
+    """ci/guard.py: the check of test code against the line `Tests that may change:` of the ticket.
+
+    Where the code comes from at run time (rule 6 of AGENTS.md): the checkout of the runner, MAIN_REPO, never a clone.
+    """
+    spec = importlib.util.spec_from_file_location("yantra_guard", os.path.join(MAIN_REPO, "ci", "guard.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+GUARD = load_guard()
+
 LABELS = {
     "agent-go": "Start the yantra runner on this ticket",
     "agent-working": "The yantra runner works on this ticket",
@@ -84,9 +100,11 @@ AGENT_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
 GIT_SAFE = ["-c", "core.hooksPath=/dev/null"]
 DOCKER = ["docker", "run", "--rm", "--network", "none", "--pull", "never"]
+# /guard-input: the body of the pull request and the ticket, for check 4 of the guard. Run.guard_input writes them.
 GUARD_SCRIPT = (
     'git config --global --add safe.directory "*" && cd /src && '
-    "GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=main sh ci/guard.sh"
+    "GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=main "
+    "GITHUB_EVENT_PATH=/guard-input/event.json GUARD_TICKET_FILE=/guard-input/ticket.json sh ci/guard.sh"
 )
 ENGINE_COMMANDS = (
     "cargo fmt --check && "
@@ -217,6 +235,17 @@ FULLSUITE_SCRIPT = (
     COPY + "SLT_DIR=/suite SLT_BASELINE=tests/slt/fullsuite.txt "
     "cargo test --release --locked --offline --test slt -- --exact slt --nocapture"
 )
+# The check for a ticket that changes yantra/: the Python tests of yantra/ of origin/main on the yantra/ of the candidate.
+# A ticket can change the tests of yantra/ that judge it. The tests of origin/main are the tests before that change.
+# Where the code comes from at run time (rule 6 of AGENTS.md): the files test_*.py and testdata/ of yantra/ of origin/main,
+# which Run.main_tests writes to `main-tests/` of the run directory. The candidate gives each other file.
+# -v: the summary of unittest then names each test that failed, with `FAIL: <test> (<module>.<class>.<test>)`.
+MAIN_TESTS_CHECK = "tests of yantra/ of origin/main"
+MAIN_TESTS_SCRIPT = (
+    COPY + "rm -rf yantra/testdata && rm -f yantra/test_*.py && cp -R /main/. yantra/ && "
+    "python3 -m unittest discover -s yantra -p 'test_*.py' -v"
+)
+UNITTEST_FAILED = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)", re.MULTILINE)
 # `yt sqlite`: each line of the file is one statement for one in-memory database.
 SQLITE_PY = """import sqlite3, sys
 db = sqlite3.connect(":memory:", isolation_level=None)
@@ -442,7 +471,28 @@ def validate_ticket(issue):
         errors.append("the body has more than one line that starts with `Scope:`")
     elif not scope:
         errors.append("the body has no line that starts with `Scope:` with a path in backticks")
+    # The line `Tests that may change:` is optional. When it is there, its form must be right.
+    errors += GUARD.may_change(issue.get("body"))[1]
     return errors, criteria, scope
+
+
+def unittest_failures(text):
+    """The tests that failed, from the output of `python3 -m unittest discover -s yantra -v`: a list of (path, name).
+
+    name is `<class>.<test>`. It is None when a module did not import, or a setUpClass or setUpModule failed:
+    then the path names the file. The output is that of a container that ran the candidate's code, so a line
+    `FAIL:` can come from the candidate too. Such a line only adds a name that the ticket must have.
+    """
+    failed = set()
+    for method, test in UNITTEST_FAILED.findall(text):
+        parts = test.split(".")
+        if test.startswith("unittest.loader.") and parts[-1] == method:  # the module did not import
+            failed.add(("yantra/%s.py" % method, None))
+        elif len(parts) == 3 and parts[-1] == method:
+            failed.add(("yantra/%s.py" % parts[0], "%s.%s" % (parts[1], method)))
+        else:
+            failed.add(("yantra/%s.py" % parts[0], None))
+    return sorted(failed, key=lambda one: (one[0], one[1] or ""))
 
 
 def in_scope(path, scope):
@@ -1286,9 +1336,16 @@ def preconditions():
             problems.append("`%s` failed" % " ".join(cmd))
     if not problems:
         # The checks use --pull never. A missing image must stop the run before a write to GitHub.
-        for image in (RUST_IMAGE, GUARD_IMAGE, PYTHON_IMAGE, COMPARE_IMAGE):
-            if sh(["docker", "image", "inspect", image])[0] != 0:
-                problems.append("the Docker image `%s` is not on this machine. See \"Images\" in yantra/README.md" % image)
+        missing = [image for image in (RUST_IMAGE, GUARD_IMAGE, PYTHON_IMAGE, COMPARE_IMAGE) if sh(["docker", "image", "inspect", image])[0] != 0]
+        for image in missing:
+            problems.append("the Docker image `%s` is not on this machine. See \"Images\" in yantra/README.md" % image)
+        # Check 4 of ci/guard.sh runs ci/guard.py with python3 in GUARD_IMAGE. Without a tool the guard stops each run
+        # before the build checks, so its absence stops the run here, before a write to GitHub.
+        if GUARD_IMAGE not in missing and sh(DOCKER + [GUARD_IMAGE, "sh", "-c", GUARD_TOOLS])[0] != 0:
+            problems.append(
+                "the Docker image `%s` has no git, sha256sum or python3, and the guard needs each one. "
+                "See \"Images\" in yantra/README.md" % GUARD_IMAGE
+            )
     return problems
 
 
@@ -1895,6 +1952,7 @@ class Run:
         head = self.must_git("rev-parse", "HEAD").strip()
         if self.must_git("rev-parse", "HEAD^{tree}").strip() == reviewed:
             return False
+        self.check_tests(reviewed)
         message = "Ticket #%d: %s" % (self.number, self.issue["title"])
         if self.commits:
             message = "Ticket #%d: fixes after checks or review, round %d" % (self.number, self.commits + 1)
@@ -1905,6 +1963,91 @@ class Run:
         if self.must_git("status", "--porcelain", "--ignored").strip():
             raise NeedsHuman("the tree of the clone is not the same as the commit of the runner")
         return True
+
+    def blob(self, rev, path):
+        """The text of path in rev, a commit or a tree, or None when rev does not have it."""
+        if self.git("cat-file", "-e", "%s:%s" % (rev, path))[0] != 0:
+            return None
+        return self.must_git("show", "%s:%s" % (rev, path))
+
+    def check_tests(self, tree):
+        """Before each commit: each change to a test of origin/main is named on the line `Tests that may change:`.
+
+        tree: the snapshot that the commit gets. ci/guard.py says what test code and a change are. The paths are those
+        that differ from HEAD: each commit of the run passed this check, and origin/main does not move during a run.
+        Each such path is compared with origin/main. NeedsHuman with each name that the ticket does not have.
+        """
+        code, out, err = self.git("-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", "HEAD", tree)
+        if code != 0:
+            raise NeedsHuman("the runner could not list the changed paths for the check of test code: %s" % err.strip()[-300:])
+        paths = [path for path in out.split("\0") if path and GUARD.language(path)]
+        if not paths:
+            return
+        sides = {"base": "origin/main", "head": tree}
+        try:
+            changes = GUARD.test_changes(paths, lambda side, path: self.blob(sides[side], path))
+        except ValueError as error:
+            raise NeedsHuman("the runner cannot read the test code of the work, so there is no commit: %s" % error)
+        names, errors = GUARD.may_change(self.issue.get("body"))
+        left = changes if errors else GUARD.unnamed(changes, names)
+        if left:
+            raise NeedsHuman(
+                "the work changes test code of origin/main that the ticket does not name on its line `%s`. "
+                "There is no commit. The work is in the clone of the run directory. A person adds the names "
+                "to the ticket, or decides against the change:\n%s" % (GUARD.MAY_CHANGE, fenced(GUARD.listing(left)))
+            )
+
+    def guard_input(self):
+        """The folder for check 4 of the guard: the body of the pull request, with `Closes #<n>`, and the ticket."""
+        folder = os.path.join(self.dir, "guard-input")
+        os.makedirs(folder, exist_ok=True)
+        files = {
+            "event.json": {"pull_request": {"body": "Closes #%d" % self.number}},
+            "ticket.json": {"number": self.number, "body": self.issue.get("body") or ""},
+        }
+        for name, value in files.items():
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                json.dump(value, f)
+        return folder
+
+    def main_tests(self):
+        """For a ticket that changes yantra/: the Python tests of yantra/ of origin/main on the yantra/ of the candidate.
+
+        A test of origin/main that fails must be named on the line `Tests that may change:`. NeedsHuman when one is not,
+        and when the runner cannot read which tests failed. MAIN_TESTS_CHECK says where the code comes from.
+        """
+        folder = os.path.join(self.dir, "main-tests")
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder)
+        for path in self.must_git("ls-tree", "-r", "--name-only", "origin/main", "yantra/").splitlines():
+            inside = path[len("yantra/") :]
+            if re.fullmatch(r"test_[^/]*\.py", inside) or inside.startswith("testdata/"):
+                target = os.path.join(folder, inside)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(self.must_git("show", "origin/main:" + path))
+        mount = DOCKER + ["-v", self.clone + ":/src:ro", "-v", folder + ":/main:ro"]
+        code, out, err = self.sh(mount + [PYTHON_IMAGE, "sh", "-c", MAIN_TESTS_SCRIPT], timeout=CHECK_LIMIT_S)
+        self.docker_ran(MAIN_TESTS_CHECK, code, err)
+        output = os.path.join(self.dir, "main-tests.txt")
+        with open(output, "w", encoding="utf-8") as f:
+            f.write(out + err)
+        if code == 0:
+            return
+        failed = unittest_failures(out + err)
+        if code != 1 or not failed:
+            raise NeedsHuman(
+                "the check `%s` exited with %d, and the runner cannot tell which tests failed. Its output is in `%s`."
+                % (MAIN_TESTS_CHECK, code, output)
+            )
+        names, _ = GUARD.may_change(self.issue.get("body"))
+        left = GUARD.unnamed([(path, name, "failed") for path, name in failed], names)
+        if left:
+            raise NeedsHuman(
+                "the check `%s`: tests of origin/main fail on the yantra/ of the work, and the ticket does not name them "
+                "on its line `%s`. Its output is in `%s`:\n%s" % (MAIN_TESTS_CHECK, GUARD.MAY_CHANGE, output, fenced(GUARD.listing(left)))
+            )
+        self.log("check `%s`: each test of origin/main that failed is named by the ticket" % MAIN_TESTS_CHECK)
 
     def undo_commit(self):
         """Take the last commit of the runner away again. Its changes stay in the clone, as work that is not committed.
@@ -1937,9 +2080,11 @@ class Run:
                 "The changes of these paths:\n%s"
                 % (", ".join("`%s`" % path for path in scope), "\n".join(outside), changes[:100000])
             )
+        changed = out.splitlines()
         mount = DOCKER + ["-v", self.clone + ":/src:ro"]
         # The guard of origin/main lies over the guard of the candidate, at its normal path.
-        trusted = ["-v", self.guard + ":/src/ci/guard.sh:ro"]
+        # It takes ci/guard.py from origin/main itself, and reads the body and the ticket from /guard-input.
+        trusted = ["-v", self.guard + ":/src/ci/guard.sh:ro", "-v", self.guard_input() + ":/guard-input:ro"]
         code, out, err = self.sh(mount + trusted + [GUARD_IMAGE, "sh", "-c", GUARD_SCRIPT], timeout=CHECK_LIMIT_S)
         self.docker_ran("guard", code, err)
         if code != 0:
@@ -1964,6 +2109,8 @@ class Run:
             # The first line of the file for the agent says what failed.
             listed = ", ".join("`%s`" % name for name in names)
             return "; ".join(names), "Failed: %s. Each check ran.\n\n%s" % (listed, "\n\n".join(texts))
+        if any(path.startswith("yantra/") for path in changed):
+            self.main_tests()
         try:
             new, applicable = parse_score("" if rust_out is None else engine_output(rust_out))
             with open(os.path.join(self.clone, "tests", "slt", "baseline.txt"), encoding="utf-8") as f:
@@ -2231,6 +2378,7 @@ def cmd_check_ticket(number):
     errors, criteria, scope = validate_ticket(issue)
     result = {"number": issue["number"], "title": issue["title"], "url": issue["url"]}
     result.update({"valid": not errors, "errors": errors, "criteria": criteria, "scope": scope})
+    result["tests_that_may_change"] = GUARD.may_change(issue.get("body"))[0]
     say(json.dumps(result, indent=2))
     return 0 if not errors else 1
 

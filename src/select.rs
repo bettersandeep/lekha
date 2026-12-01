@@ -42,7 +42,6 @@ use keywords::is_keyword;
 pub use tables::Table;
 pub use transaction::Transaction;
 use tree::{After, Expr, Function, Id, Start, Tree};
-use value::Cell;
 
 /// ponytail: a fixed limit on nested parentheses and unary operators.
 /// Deeper input is an error and not a stack overflow.
@@ -924,7 +923,7 @@ fn statement(
 
 /// The end of a write statement: `INSERT`, `REPLACE`, `UPDATE` or `DELETE`. It gives no rows
 /// and sets the count of `changes()`: the number of rows of the statement, or for an error the
-/// count of `Failed`. A constraint error of `OR ROLLBACK` then rolls back the open transaction,
+/// count of `Failed`, which can keep the count of before. A constraint error of `OR ROLLBACK` then rolls back the open transaction,
 /// as the `ROLLBACK` statement does, and with no open transaction it is the error alone.
 /// Measurements: `docs/sqlite-measurements.md`, sections `mod changes` and `mod conflict`.
 fn written(
@@ -939,27 +938,15 @@ fn written(
             Ok(Vec::new())
         }
         Err(failed) => {
-            limits.changes = failed.changes;
+            if let Some(changes) = failed.changes {
+                limits.changes = changes;
+            }
             if failed.rollback && transaction.is_open() {
                 transaction::roll_back(tables, transaction)?;
             }
             Err(failed.error)
         }
     }
-}
-
-/// Runs the `SELECT` of an `INSERT` and gives its rows.
-/// It is each `SELECT` that the engine runs, and the two limits of the database count it.
-/// `columns` gets the number of result columns before a value is computed, a row is read or
-/// a limit is counted. Its error is the error of SQLite for a wrong number of values.
-/// Measurements: `docs/sqlite-measurements.md`, section `insert`.
-fn query<'a>(
-    tables: &'a [Table],
-    limits: &mut Limits,
-    tokens: Vec<Token<'a>>,
-    columns: &dyn Fn(usize) -> Result<(), Error>,
-) -> Result<Vec<Vec<Cell>>, Error> {
-    tables::select_cells(tables, limits, tokens, columns)
 }
 
 /// Runs a `SELECT` without `FROM` on a database with no table, and gives its one row.

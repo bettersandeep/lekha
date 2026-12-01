@@ -7,7 +7,7 @@
 //! change one at a time, and the module `conflict` checks each one: `Visit` has the order.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod update`.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::changes::Failed;
@@ -155,18 +155,15 @@ fn independent(
     touched: &dyn Fn(usize) -> bool,
     updates: &[(usize, Vec<Cell>)],
 ) -> bool {
-    for index in &table.indexes {
+    for (at, index) in table.indexes.iter().enumerate() {
         if !index.is_unique() || !index.columns().iter().any(|column| touched(*column)) {
             continue;
         }
         let columns = index.columns();
-        let mut keys = HashMap::new();
-        for (place, row) in table.rows.iter().enumerate() {
-            if let Some(entry) = entry(row, columns) {
-                keys.insert(entry, place);
-            }
-        }
-        let mut new = std::collections::HashSet::new();
+        let Some(keys) = table.places.get(at) else {
+            return false;
+        };
+        let mut new = HashSet::new();
         for (place, row) in updates {
             let Some(entry) = entry(row, columns) else {
                 continue;
@@ -205,7 +202,7 @@ pub(super) fn update(
         return Err(parser.unexpected().into());
     }
     let rule = parser.conflict_rule()?.unwrap_or(Rule::Abort);
-    let target = parser.target(tables)?;
+    let target = parser.target(tables).map_err(Failed::of_name)?;
     let (at, table) = (target.at, target.table);
     if !parser.keyword("SET") {
         return Err(parser.unexpected().into());
@@ -232,14 +229,22 @@ pub(super) fn update(
         rest_at = Some(parser.pos);
         parser.pos = set_at;
     }
-    let assignments = parser.assignments(table)?;
+    // A column that is not there and a list with another number of values are errors of
+    // SQLite before the statement runs.
+    let assignments = parser.assignments(table).map_err(|error| {
+        if error.0.contains(" columns assigned ") {
+            Failed::before_run(error)
+        } else {
+            Failed::of_name(error)
+        }
+    })?;
     if let (Some(from), Some(rest_at)) = (from, rest_at) {
         if parser.pos != from {
             return Err(parser.unexpected().into());
         }
         parser.pos = rest_at;
     }
-    let choice = parser.choice("UPDATE")?;
+    let choice = parser.choice("UPDATE").map_err(Failed::of_name)?;
     // The last assignment of each column, in the order of the columns.
     let mut assigned: Vec<(usize, &Entry<'_>)> = Vec::new();
     for column in 0..table.columns.len() {

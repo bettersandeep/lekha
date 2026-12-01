@@ -300,13 +300,12 @@ fn apply(tables: &mut Vec<Table>, undo: Undo) {
             // Each row of the table has its own primary key value and its own key in each
             // unique index, so the keys of the rows that go are the keys that the `INSERT`
             // added.
+            // The rows that go are the last ones, so no other row moves.
             let table = &mut tables[table];
+            for place in (rows..table.rows.len()).rev() {
+                table.unplace_row(place);
+            }
             for row in table.rows.drain(rows..) {
-                if let Some(column) = table.primary_key
-                    && let Some(Cell::Int(key)) = row.get(column)
-                {
-                    table.keys.remove(key);
-                }
                 for index in &mut table.indexes {
                     index.remove_row(&row);
                 }
@@ -319,9 +318,15 @@ fn apply(tables: &mut Vec<Table>, undo: Undo) {
         }
         Undo::DropTable { at, table } => tables.insert(at, table),
         Undo::CreateIndex { table } => {
-            tables[table].indexes.pop();
+            let table = &mut tables[table];
+            table.indexes.pop();
+            table.replace_places();
         }
-        Undo::DropIndex { table, at, index } => tables[table].indexes.insert(at, index),
+        Undo::DropIndex { table, at, index } => {
+            let table = &mut tables[table];
+            table.indexes.insert(at, index);
+            table.replace_places();
+        }
     }
 }
 
@@ -352,16 +357,13 @@ fn put_back(table: &mut Table, removed: Vec<(usize, Vec<Cell>)>) {
             rows.swap(next, end);
         }
         end -= 1;
-        if let Some(column) = table.primary_key
-            && let Some(Cell::Int(key)) = row.get(column)
-        {
-            table.keys.insert(*key);
-        }
         for index in &mut table.indexes {
             index.add_row(&row);
         }
         rows[at] = row;
     }
+    // The rows after the first place moved, so the places are made again.
+    table.replace_places();
 }
 
 #[cfg(test)]

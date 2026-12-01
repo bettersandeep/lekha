@@ -4,10 +4,12 @@
 //! The constraints of the engine are the `INTEGER PRIMARY KEY` and the unique indexes. A
 //! statement changes a `Draft` of its table one row at a time, in the order of SQLite, and
 //! each row is checked against the rows of the draft: the rows of the table with the changes
-//! of the rows before it. The table changes only after the last row, or at the row that
-//! failed with `FAIL`, so a statement that is an error changes nothing else.
-//! `Done::apply` makes the change and records the undo entries of an open transaction.
-//! Measurements: `docs/sqlite-measurements.md`, section `mod conflict`.
+//! of the rows before it. A check is one lookup for each constraint: in the keys that the
+//! statement changed, and then in `Table::keys` and `Table::places`. So its work follows the
+//! rows of the statement, not the rows of the table. The table changes only after the last
+//! row, or at the row that failed with `FAIL`, so a statement that is an error changes
+//! nothing else. `Done::apply` makes the change and records the undo entries of an open
+//! transaction. Measurements: `docs/sqlite-measurements.md`, section `mod conflict`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -75,10 +77,56 @@ pub(super) fn entry(row: &[Cell], columns: &[usize]) -> Option<Vec<Key>> {
         .collect()
 }
 
-/// One unique constraint of the table, with the key of each row of the draft that has one.
+/// Where the table keeps the keys of a unique constraint, with the place of each row.
+#[derive(Clone, Copy)]
+enum Source {
+    /// `Table::keys`.
+    Primary,
+    /// The map of `Table::places` of the index at this place of `Table::indexes`.
+    Index(usize),
+}
+
+/// One unique constraint of the table, with the keys that the statement changed.
 struct Unique {
     columns: Vec<usize>,
-    keys: HashMap<Vec<Key>, Place>,
+    source: Source,
+    /// Each key that the statement changed: the row that has it now, or `None` when no row
+    /// has it now. Each other key is where the table has it.
+    changed: HashMap<Vec<Key>, Option<Place>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The work of this thread: the keys that a draft looked up, and the rows whose places
+    /// `Table::replace_places` made again. Only the tests read it.
+    static WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts one key that a draft looks up, for the tests.
+fn count_lookup() {
+    #[cfg(test)]
+    WORK.with(|work| {
+        let (lookups, moved) = work.get();
+        work.set((lookups + 1, moved));
+    });
+}
+
+/// Counts `rows` rows whose places are made again, for the tests.
+pub(super) fn count_moved(rows: usize) {
+    #[cfg(test)]
+    WORK.with(|work| {
+        let (lookups, moved) = work.get();
+        work.set((lookups, moved + rows));
+    });
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
+/// The work of this thread since its start: the keys that drafts looked up, and the rows
+/// whose places were made again.
+#[cfg(test)]
+pub(super) fn work() -> (usize, usize) {
+    WORK.with(std::cell::Cell::get)
 }
 
 /// The table of one statement while the statement changes it.
@@ -103,27 +151,26 @@ impl<'t> Draft<'t> {
     /// A draft of `table` with no change. `touched` is true for each column that the
     /// statement can change: each column for an `INSERT`, and the assigned ones for an
     /// `UPDATE`. A constraint with no such column cannot fail, so it is not checked.
+    /// The draft reads no row and no key of the table here.
     pub(super) fn new(table: &'t Table, rule: Rule, touched: &dyn Fn(usize) -> bool) -> Self {
-        let mut constraints = Vec::new();
+        let mut uniques = Vec::new();
         let primary = table.primary_key.filter(|column| touched(*column));
-        constraints.extend(primary.map(|column| vec![column]));
-        for index in table.indexes.iter().rev() {
+        if let Some(column) = primary {
+            uniques.push(Unique {
+                columns: vec![column],
+                source: Source::Primary,
+                changed: HashMap::new(),
+            });
+        }
+        for (at, index) in table.indexes.iter().enumerate().rev() {
             if index.is_unique() && index.columns().iter().any(|column| touched(*column)) {
-                constraints.push(index.columns().to_vec());
+                uniques.push(Unique {
+                    columns: index.columns().to_vec(),
+                    source: Source::Index(at),
+                    changed: HashMap::new(),
+                });
             }
         }
-        let uniques = constraints
-            .into_iter()
-            .map(|columns| {
-                let mut keys = HashMap::new();
-                for (at, row) in table.rows.iter().enumerate() {
-                    if let Some(entry) = entry(row, &columns) {
-                        keys.insert(entry, Place::Old(at));
-                    }
-                }
-                Unique { columns, keys }
-            })
-            .collect();
         Draft {
             table,
             rule,
@@ -154,8 +201,28 @@ impl<'t> Draft<'t> {
     /// can change the primary key finds one: SQLite then finds the row of each rowid of its
     /// list in the table of now, also when that is another row than at the start.
     pub(super) fn keyed(&self, value: i64) -> Option<Place> {
-        let unique = self.uniques.first().filter(|_| self.primary)?;
-        unique.keys.get(&vec![Key::Integer(value)]).copied()
+        if !self.primary {
+            return None;
+        }
+        self.lookup(0, &[Key::Integer(value)])
+    }
+
+    /// The row that has the key `entry` of the constraint at `at` of `uniques` now: one lookup
+    /// in the keys that the statement changed, and if it is not there, one in the table.
+    fn lookup(&self, at: usize, entry: &[Key]) -> Option<Place> {
+        count_lookup();
+        let unique = self.uniques.get(at)?;
+        if let Some(state) = unique.changed.get(entry) {
+            return *state;
+        }
+        let place = match unique.source {
+            Source::Primary => match entry {
+                [Key::Integer(value)] => self.table.keys.get(value),
+                _ => None,
+            },
+            Source::Index(index) => self.table.places.get(index)?.get(entry),
+        };
+        place.copied().map(Place::Old)
     }
 
     /// The constraints that `row` breaks and the rows that it clashes with, in the order of the
@@ -164,20 +231,19 @@ impl<'t> Draft<'t> {
         let mut found = Vec::new();
         for (at, unique) in self.uniques.iter().enumerate() {
             if let Some(entry) = entry(row, &unique.columns)
-                && let Some(place) = unique.keys.get(&entry)
-                && Some(*place) != own
+                && let Some(place) = self.lookup(at, &entry)
+                && Some(place) != own
             {
-                found.push((at, *place));
+                found.push((at, place));
             }
         }
         found
     }
 
-    /// Follows the rule for the clashes of `row`: true when the row goes in, and false when
-    /// `IGNORE` skips it. `REPLACE` removes each row that it clashes with. Each other rule
-    /// gives the error of the first constraint that it breaks.
-    fn resolve(&mut self, row: &[Cell], own: Option<Place>) -> Result<bool, Error> {
-        let found = self.clashes(row, own);
+    /// Follows the rule for the clashes `found` of a row: true when the row goes in, and false
+    /// when `IGNORE` skips it. `REPLACE` removes each row that it clashes with, except the row
+    /// at `keep`. Each other rule gives the error of the first constraint that it breaks.
+    fn resolve(&mut self, found: &[(usize, Place)], keep: Option<Place>) -> Result<bool, Error> {
         let Some((first, _)) = found.first() else {
             return Ok(true);
         };
@@ -185,8 +251,11 @@ impl<'t> Draft<'t> {
             Rule::Ignore => Ok(false),
             Rule::Replace => {
                 for (_, place) in found {
-                    self.unkey(place);
-                    match place {
+                    if Some(*place) == keep {
+                        continue;
+                    }
+                    self.unkey(*place);
+                    match *place {
                         Place::Old(at) => {
                             self.changed.insert(at, None);
                         }
@@ -201,51 +270,35 @@ impl<'t> Draft<'t> {
         }
     }
 
-    /// Removes the keys of the row at `place` from each constraint.
+    /// Marks each key of the row at `place` as a key that no row has now.
     fn unkey(&mut self, place: Place) {
         let Some(row) = self.row(place) else {
             return;
         };
-        let entries: Vec<Option<Vec<Key>>> = self
-            .uniques
-            .iter()
-            .map(|unique| entry(row, &unique.columns))
-            .collect();
-        for (unique, entry) in self.uniques.iter_mut().zip(entries) {
-            if let Some(entry) = entry
-                && unique.keys.get(&entry) == Some(&place)
+        let mut gone = Vec::new();
+        for (at, unique) in self.uniques.iter().enumerate() {
+            if let Some(entry) = entry(row, &unique.columns)
+                && self.lookup(at, &entry) == Some(place)
             {
-                unique.keys.remove(&entry);
+                gone.push((at, entry));
             }
+        }
+        for (at, entry) in gone {
+            self.uniques[at].changed.insert(entry, None);
         }
     }
 
-    /// Adds the keys of `row` at `place` to each constraint.
+    /// Marks each key of `row` as the key of the row at `place`.
     fn key(&mut self, row: &[Cell], place: Place) {
         for unique in &mut self.uniques {
             if let Some(entry) = entry(row, &unique.columns) {
-                unique.keys.insert(entry, place);
+                unique.changed.insert(entry, Some(place));
             }
         }
     }
 
-    /// Adds a new row, with the values that its columns store. True when it went in.
-    pub(super) fn insert(&mut self, row: Vec<Cell>) -> Result<bool, Error> {
-        if !self.resolve(&row, None)? {
-            return Ok(false);
-        }
-        let place = Place::New(self.added.len());
-        self.key(&row, place);
-        self.added.push(Some(row));
-        self.count += 1;
-        Ok(true)
-    }
-
-    /// Gives the row at `place` the new value `row`. True when it changed.
-    pub(super) fn update(&mut self, place: Place, row: Vec<Cell>) -> Result<bool, Error> {
-        if !self.resolve(&row, Some(place))? {
-            return Ok(false);
-        }
+    /// Gives the row at `place` the value `row`, with its keys.
+    fn put(&mut self, place: Place, row: Vec<Cell>) {
         self.unkey(place);
         self.key(&row, place);
         match place {
@@ -254,6 +307,41 @@ impl<'t> Draft<'t> {
             }
             Place::New(at) => self.added[at] = Some(row),
         }
+    }
+
+    /// Adds a new row, with the values that its columns store. True when it went in.
+    /// With `REPLACE`, a new row whose primary key is the key of a row takes the place of that
+    /// row, and each other row that it clashes with goes. The table then has the rows that
+    /// SQLite has, and no row moves: the engine reads a table with an `INTEGER PRIMARY KEY` in
+    /// the order of the key where the order counts (`key_order` in the module `tables`).
+    pub(super) fn insert(&mut self, row: Vec<Cell>) -> Result<bool, Error> {
+        let found = self.clashes(&row, None);
+        let slot = match found.first() {
+            Some((0, place)) if self.primary && self.rule == Rule::Replace => Some(*place),
+            _ => None,
+        };
+        if !self.resolve(&found, slot)? {
+            return Ok(false);
+        }
+        match slot {
+            Some(place) => self.put(place, row),
+            None => {
+                let place = Place::New(self.added.len());
+                self.key(&row, place);
+                self.added.push(Some(row));
+            }
+        }
+        self.count += 1;
+        Ok(true)
+    }
+
+    /// Gives the row at `place` the new value `row`. True when it changed.
+    pub(super) fn update(&mut self, place: Place, row: Vec<Cell>) -> Result<bool, Error> {
+        let found = self.clashes(&row, Some(place));
+        if !self.resolve(&found, None)? {
+            return Ok(false);
+        }
+        self.put(place, row);
         self.count += 1;
         Ok(true)
     }
@@ -298,7 +386,8 @@ impl Done {
     /// entries are in that order: the removed rows, moved into the log, the old value of each
     /// changed row, moved into the log, and the number of rows before the new ones. `ROLLBACK`
     /// undoes them in reverse order, so a changed row gives back the key of a row that a
-    /// `REPLACE` removed before that row comes back with the key.
+    /// `REPLACE` removed before that row comes back with the key. With no removed row no row
+    /// moves, and the places of the keys change for the changed and the new rows only.
     fn apply(self, table: &mut Table, at: usize, transaction: &mut Transaction) -> usize {
         let Done {
             changed,
@@ -336,12 +425,13 @@ impl Done {
                 });
             }
         }
+        let moved = !removed.is_empty();
         let mut old = Vec::new();
         for (place, row) in changed {
             // The place after the removed rows: no changed row is a removed row.
             let place = place - removed.partition_point(|gone| *gone < place);
-            add_keys(table, &row);
             let before = std::mem::replace(&mut table.rows[place], row);
+            add_keys(table, place, !moved);
             if open {
                 old.push((place, before));
             }
@@ -357,45 +447,39 @@ impl Done {
                 table: at,
                 rows: table.rows.len(),
             });
-            for row in &added {
-                add_keys(table, row);
-            }
+            let first = table.rows.len();
             table.rows.extend(added);
+            for place in first..table.rows.len() {
+                add_keys(table, place, !moved);
+            }
+        }
+        // The rows after a removed row moved, so the places are made again.
+        if moved {
+            table.replace_places();
         }
         count
     }
 }
 
-/// Removes the primary key value and the unique index keys of the row at `place` from the
-/// table.
+/// Removes the primary key value, the unique index keys and the places of the row at `place`
+/// from the table.
 fn drop_keys(table: &mut Table, place: usize) {
-    let Table {
-        rows,
-        keys,
-        indexes,
-        primary_key,
-        ..
-    } = table;
-    let row = &rows[place];
-    if let Some(column) = primary_key
-        && let Some(Cell::Int(value)) = row.get(*column)
-    {
-        keys.remove(value);
-    }
+    table.unplace_row(place);
+    let Table { rows, indexes, .. } = table;
     for index in indexes {
-        index.remove_row(row);
+        index.remove_row(&rows[place]);
     }
 }
 
-/// Adds the primary key value and the unique index keys of `row` to the table.
-fn add_keys(table: &mut Table, row: &[Cell]) {
-    if let Some(column) = table.primary_key
-        && let Some(Cell::Int(value)) = row.get(column)
-    {
-        table.keys.insert(*value);
+/// Adds the unique index keys of the row at `place` to the table, and with `places` also its
+/// primary key value and its places.
+fn add_keys(table: &mut Table, place: usize, places: bool) {
+    if places {
+        table.place_row(place);
     }
-    for index in &mut table.indexes {
-        index.add_row(row);
+    let Table { rows, indexes, .. } = table;
+    for index in indexes {
+        index.add_row(&rows[place]);
     }
 }
 
@@ -406,8 +490,8 @@ pub(super) fn restore(table: &mut Table, changed: Vec<(usize, Vec<Cell>)>) {
         drop_keys(table, *place);
     }
     for (place, row) in changed {
-        add_keys(table, &row);
         table.rows[place] = row;
+        add_keys(table, place, true);
     }
 }
 
@@ -598,6 +682,260 @@ mod tests {
                     "error: unsupported syntax at Word(\"OR\")",
                 ),
                 ("insert or ignore into t values (1, 1)", ""),
+            ],
+        );
+    }
+
+    /// The script of ticket #239: `t(a INTEGER PRIMARY KEY, b, c)` with a unique index on
+    /// `(b, c)` and the rows -1, 1, 4 and 0, in that order.
+    const TICKET_239: [(&str, &str); 6] = [
+        (
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)",
+            "",
+        ),
+        ("CREATE UNIQUE INDEX ubc ON t(b, c)", ""),
+        ("REPLACE INTO t VALUES(-1, 10, NULL)", ""),
+        ("INSERT OR ROLLBACK INTO t VALUES(1, NULL, 3)", ""),
+        ("INSERT OR REPLACE INTO t VALUES(4, 3, 2)", ""),
+        ("REPLACE INTO t VALUES(0, 3, 3)", ""),
+    ];
+
+    const NOT_KNOWN_CLASH: &str = "error: an INSERT of the rows of a SELECT in an order that is \
+                                   not known, where two rows can clash, is not supported";
+
+    // Ticket #239. SQLite 3.46.1 reads `t` in the order of the key and adds the row 9 only.
+    // The engine does not know whether SQLite reads `t` or its index, so it gives the error.
+    // `docs/sqlite-measurements.md`, section `insert_order_known`.
+    #[test]
+    fn insert_or_fail_select_from_a_table_with_an_index_is_an_error() {
+        let mut db = Database::new();
+        check_database(&mut db, &TICKET_239);
+        check_database(
+            &mut db,
+            &[
+                (
+                    "INSERT OR FAIL INTO t SELECT a + 10, b, c FROM t",
+                    NOT_KNOWN_CLASH,
+                ),
+                (
+                    "SELECT * FROM t ORDER BY a",
+                    "-1,10,NULL | 0,3,3 | 1,NULL,3 | 4,3,2",
+                ),
+                // With no clash in any order, the order does not matter.
+                ("INSERT OR FAIL INTO t SELECT a + 10, b, a FROM t", ""),
+                ("SELECT count(*) FROM t", "8"),
+                ("SELECT changes()", "4"),
+            ],
+        );
+    }
+
+    // The same rows in a table with no index: SQLite reads them in the order of the key, as
+    // the engine does. The answers of SQLite 3.46.1: `docs/sqlite-measurements.md`, section
+    // `insert_order_known`.
+    #[test]
+    fn insert_or_select_reads_a_table_in_the_order_of_its_key() {
+        let mut db = Database::new();
+        check_database(&mut db, &TICKET_239);
+        check_database(
+            &mut db,
+            &[
+                (
+                    "CREATE TABLE s(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)",
+                    "",
+                ),
+                (
+                    "INSERT INTO s VALUES (-1, 10, NULL), (1, NULL, 3), (4, 3, 2), (0, 3, 3)",
+                    "",
+                ),
+                (
+                    "INSERT OR FAIL INTO t SELECT a + 10, b, c FROM s",
+                    "error: UNIQUE constraint failed: t.b, t.c",
+                ),
+                ("SELECT changes()", "1"),
+                (
+                    "SELECT * FROM t ORDER BY a",
+                    "-1,10,NULL | 0,3,3 | 1,NULL,3 | 4,3,2 | 9,10,NULL",
+                ),
+                ("INSERT OR IGNORE INTO t SELECT a + 20, b, 5 FROM s", ""),
+                ("SELECT changes()", "3"),
+                ("SELECT a FROM t WHERE a > 10 ORDER BY a", "19 | 20 | 21"),
+                ("INSERT OR REPLACE INTO t SELECT a + 30, 7, 7 FROM s", ""),
+                ("SELECT changes()", "4"),
+                ("SELECT a FROM t WHERE b = 7", "34"),
+                (
+                    "INSERT OR REPLACE INTO t SELECT a + 30, 7, 7 FROM s ORDER BY a DESC",
+                    "",
+                ),
+                ("SELECT a FROM t WHERE b = 7", "29"),
+                (
+                    "INSERT OR FAIL INTO t SELECT a + 40, b, c FROM s WHERE a > 0",
+                    "error: UNIQUE constraint failed: t.b, t.c",
+                ),
+                ("SELECT changes()", "1"),
+                ("SELECT a, b, c FROM t WHERE a > 40", "41,NULL,3"),
+            ],
+        );
+    }
+
+    // A table with no `INTEGER PRIMARY KEY` gets its rowids in the order of the rows. The
+    // answers of SQLite 3.46.1: `docs/sqlite-measurements.md`, section `insert_order_known`.
+    #[test]
+    fn insert_select_into_a_table_with_no_key_takes_the_order_of_the_key() {
+        let mut db = Database::new();
+        check_database(&mut db, &TICKET_239);
+        check_database(
+            &mut db,
+            &[
+                ("CREATE TABLE s(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                (
+                    "INSERT INTO s VALUES (-1, 10), (1, NULL), (4, 3), (0, 3)",
+                    "",
+                ),
+                ("CREATE TABLE n(a INTEGER, b INTEGER)", ""),
+                ("INSERT INTO n SELECT a, b FROM s", ""),
+                ("SELECT a FROM n LIMIT 1", "-1"),
+                ("SELECT a, b FROM n", "-1,10 | 0,3 | 1,NULL | 4,3"),
+                ("INSERT INTO n SELECT a, b FROM t WHERE a < 2", ""),
+                ("SELECT count(*) FROM n", "7"),
+                // `ABORT` keeps each row or none, so it takes the rows in each order.
+                (
+                    "INSERT OR FAIL INTO t SELECT a + 10, b, c FROM t",
+                    NOT_KNOWN_CLASH,
+                ),
+                (
+                    "INSERT INTO t SELECT a + 10, b, c FROM t",
+                    "error: UNIQUE constraint failed: t.b, t.c",
+                ),
+                ("SELECT changes()", "0"),
+            ],
+        );
+    }
+
+    // The rows of groups with an `ORDER BY` that is sure at each row go in in that order. The
+    // answers of SQLite 3.46.1: `docs/sqlite-measurements.md`, section `insert_order_known`,
+    // part "GROUP BY and ORDER BY".
+    #[test]
+    fn insert_or_select_of_groups_follows_a_sure_order_by() {
+        let mut db = Database::new();
+        check_database(
+            &mut db,
+            &[
+                ("CREATE TABLE s(a INTEGER PRIMARY KEY, g INTEGER)", ""),
+                ("INSERT INTO s VALUES (1, 1), (2, 1), (3, 2), (4, 3)", ""),
+                ("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                ("CREATE UNIQUE INDEX ub ON t(b)", ""),
+                (
+                    "INSERT OR IGNORE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g DESC",
+                    "",
+                ),
+                ("SELECT changes()", "2"),
+                ("SELECT a, b FROM t ORDER BY a", "1,2 | 3,1"),
+                ("DELETE FROM t", ""),
+                (
+                    "INSERT OR IGNORE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g",
+                    "",
+                ),
+                ("SELECT changes()", "2"),
+                ("SELECT a, b FROM t ORDER BY a", "1,2 | 2,1"),
+                ("DELETE FROM t", ""),
+                (
+                    "INSERT OR REPLACE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g DESC",
+                    "",
+                ),
+                ("SELECT changes()", "3"),
+                ("SELECT a, b FROM t ORDER BY a", "1,2 | 2,1"),
+                ("DELETE FROM t", ""),
+                ("INSERT INTO t VALUES (9, 2)", ""),
+                (
+                    "INSERT OR FAIL INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g DESC",
+                    "error: UNIQUE constraint failed: t.b",
+                ),
+                ("SELECT changes()", "1"),
+                ("SELECT a, b FROM t ORDER BY a", "3,1 | 9,2"),
+                ("DELETE FROM t", ""),
+                // The groups 2 and 3 tie in `count(*)`: the order is not sure.
+                (
+                    "INSERT OR IGNORE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY count(*)",
+                    NOT_KNOWN_CLASH,
+                ),
+                ("SELECT count(*) FROM t", "0"),
+            ],
+        );
+    }
+
+    /// The keys that drafts of this thread looked up, and the rows whose places were made
+    /// again, while `sql` ran on `db`.
+    fn work_of(db: &mut Database, sql: &[String]) -> (usize, usize) {
+        let (lookups, moved) = super::work();
+        for statement in sql {
+            check_database(db, &[(statement.as_str(), "")]);
+        }
+        let (after_lookups, after_moved) = super::work();
+        (after_lookups - lookups, after_moved - moved)
+    }
+
+    /// A database with `t(a INTEGER PRIMARY KEY, b INTEGER)`, a unique index on `b`, and the
+    /// rows (k, k) for k from 1 to `rows`.
+    fn upsert_table(rows: usize) -> Database {
+        let mut db = Database::new();
+        check_database(
+            &mut db,
+            &[
+                ("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+                ("CREATE UNIQUE INDEX tb ON t(b)", ""),
+            ],
+        );
+        for start in (1..=rows).step_by(1000) {
+            let values: Vec<String> = (start..=rows.min(start + 999))
+                .map(|k| format!("({k}, {k})"))
+                .collect();
+            let sql = format!("INSERT INTO t VALUES {}", values.join(", "));
+            check_database(&mut db, &[(&sql, "")]);
+        }
+        db
+    }
+
+    /// 1,000 single-row upserts on the keys 1 to 10: `REPLACE` of a row that is there,
+    /// `OR IGNORE` of a row that clashes in the key or in the index, and one `UPDATE OR
+    /// IGNORE` in 50.
+    fn upserts() -> Vec<String> {
+        (0..1000)
+            .map(|n| {
+                let k = n % 10 + 1;
+                match n % 5 {
+                    0 => format!("INSERT OR REPLACE INTO t VALUES ({k}, {k})"),
+                    1 => format!("REPLACE INTO t VALUES ({k}, {k})"),
+                    2 => format!("INSERT OR IGNORE INTO t VALUES ({k}, {})", k + 1),
+                    3 => format!("INSERT OR IGNORE INTO t VALUES ({}, {k})", 1_000_000 + n),
+                    _ if n % 50 == 4 => format!("UPDATE OR IGNORE t SET b = b WHERE a = {k}"),
+                    _ => format!("INSERT OR IGNORE INTO t VALUES ({k}, {k})"),
+                }
+            })
+            .collect()
+    }
+
+    // Ticket #239: the conflict check reads only the keys that the statement changes or
+    // adds. 1,000 single-row upserts look up the same number of keys on a table of 10 rows
+    // and on a table of 100,000 rows, and make no place again.
+    #[test]
+    fn conflict_check_work_does_not_depend_on_the_rows_of_the_table() {
+        let upserts = upserts();
+        let mut small = upsert_table(10);
+        let mut big = upsert_table(100_000);
+        let (small_lookups, small_moved) = work_of(&mut small, &upserts);
+        let (big_lookups, big_moved) = work_of(&mut big, &upserts);
+        assert_eq!(small_lookups, big_lookups);
+        assert!(big_lookups <= 10 * upserts.len(), "{big_lookups}");
+        assert_eq!((small_moved, big_moved), (0, 0));
+        // The rows are the rows of SQLite: each key from 1 to 10 has its own row.
+        check_database(
+            &mut big,
+            &[
+                ("SELECT count(*) FROM t", "100000"),
+                (
+                    "SELECT a, b FROM t WHERE a <= 3 ORDER BY a",
+                    "1,1 | 2,2 | 3,3",
+                ),
             ],
         );
     }

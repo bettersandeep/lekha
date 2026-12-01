@@ -40,7 +40,9 @@ def render(text, commit):
         "applicable": len(cells),
         "generated_from_commit": commit,
     }
-    caption = f"lekha: {score['passed']:,} of {len(cells):,} SQLite test queries answered correctly"
+    # A record is a query with its expected rows, or a statement that must work or must fail, so not a query.
+    # The caption is short, so it ends before the legend.
+    caption = f"lekha: {score['passed']:,} of {len(cells):,} SQLite test records pass"
     rows = -(-len(cells) // COLUMNS)
     width, height = COLUMNS * PITCH + 2 * MARGIN, TOP + rows * PITCH + MARGIN
     # One green area for all the squares, then the squares that fail, then the gaps as lines on top.

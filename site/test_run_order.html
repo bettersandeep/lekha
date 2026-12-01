@@ -18,8 +18,9 @@ frame.addEventListener("load", async () => {
   page.execute = () => new Promise((resolve) => answers.push(resolve));
   page.run();
   page.run();
-  answers[1]({ ok: true, rows: [["newer"]] });
-  answers[0]({ ok: true, rows: [["older"]] });
+  // execute() gives the answer and the time of the engine.
+  answers[1]({ answer: { ok: true, rows: [["newer"]] }, engine: 0.5 });
+  answers[0]({ answer: { ok: true, rows: [["older"]] }, engine: 0.5 });
   // The run that the page starts on load is older too. Wait until the engine is there and that run ends.
   await real("SELECT 1");
   await new Promise((resolve) => setTimeout(resolve, 100));

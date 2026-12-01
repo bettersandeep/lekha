@@ -14,7 +14,8 @@ class MakeMapTest(unittest.TestCase):
             score,
             {"file": "a.test, b.test", "passed": COLUMNS + 2, "applicable": COLUMNS + 4, "generated_from_commit": "abc"},
         )
-        self.assertIn(f"lekha: {COLUMNS + 2} of {COLUMNS + 4} SQLite test queries answered correctly", svg)
+        self.assertIn(f"lekha: {COLUMNS + 2} of {COLUMNS + 4} SQLite test records pass", svg)
+        self.assertNotIn("quer", svg)
         # The first row is full. The second row has 4 squares, and squares 0 and 2 of it fail.
         self.assertIn('d="M0 0h630v5H0zM0 5h20v5h-20z"', svg)
         self.assertIn('d="M0 5h5v5h-5zM10 5h5v5h-5z"', svg)

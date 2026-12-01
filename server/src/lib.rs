@@ -115,7 +115,12 @@ impl Response {
             self.cache
         );
         if !allow_origin.is_empty() {
-            let _ = write!(out, "Access-Control-Allow-Origin: {allow_origin}\r\n");
+            // The page of another origin can read `Server-Timing` only when this names it.
+            let _ = write!(
+                out,
+                "Access-Control-Allow-Origin: {allow_origin}\r\n\
+                 Access-Control-Expose-Headers: Server-Timing\r\n"
+            );
         }
         out.push_str(&self.extra);
         out.push_str("\r\n");
@@ -167,15 +172,34 @@ type Rows = Vec<Vec<Value>>;
 /// Runs the SQL as a script on a new database and returns the JSON body of the answer.
 /// The answer has the rows of the last statement. Nothing is kept after the request.
 pub fn query_json(sql: &str) -> String {
+    query_timed(sql).0
+}
+
+/// `query_json`, with the time of the engine: from the start of the script to the end of its
+/// last statement, or to its error or panic. It has the new empty database, and not the read
+/// of the request, the JSON of the answer or the write of the response.
+pub fn query_timed(sql: &str) -> (String, Duration) {
     // There is no time limit. The engine limits the nesting and the size of an expression,
     // and the two limits below bound the work and the memory of the `SELECT`s of a script
     // of MAX_BODY bytes. The first one is one budget for the whole script.
-    result_json(catch_unwind(|| {
+    let start = Instant::now();
+    let result = catch_unwind(|| {
         let mut database = lekha::Database::new();
         database.set_row_combination_limit(MAX_COMBINATIONS);
         database.set_result_row_limit(MAX_ROWS);
         database.execute_script(sql)
-    }))
+    });
+    let engine = start.elapsed();
+    (result_json(result), engine)
+}
+
+/// The header line with the time of the engine, in milliseconds with 3 decimals.
+/// The form is that of the `Server-Timing` header of the W3C "Server Timing" document.
+pub fn server_timing(engine: Duration) -> String {
+    format!(
+        "Server-Timing: engine;dur={:.3}\r\n",
+        engine.as_secs_f64() * 1000.0
+    )
 }
 
 /// The JSON body for a result of the engine. The outer error is a panic.
@@ -319,7 +343,12 @@ pub fn respond(request: &Request, allow_origin: &str) -> Response {
             ),
         ),
         ("POST", "/query") => match std::str::from_utf8(&request.body) {
-            Ok(sql) => Response::json(200, query_json(sql)),
+            Ok(sql) => {
+                let (body, engine) = query_timed(sql);
+                let mut response = Response::json(200, body);
+                response.extra = server_timing(engine);
+                response
+            }
             Err(_) => Response::error(400),
         },
         ("OPTIONS", "/query") => {
@@ -781,8 +810,52 @@ mod tests {
             .to_http("https://a.example");
         assert_eq!(
             preflight,
-            "HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: https://a.example\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 600\r\n\r\n"
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: https://a.example\r\nAccess-Control-Expose-Headers: Server-Timing\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 600\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn server_timing_has_milliseconds_with_3_decimals() {
+        for (engine, line) in [
+            (Duration::ZERO, "engine;dur=0.000"),
+            (Duration::from_micros(412), "engine;dur=0.412"),
+            (Duration::from_nanos(1_234_567), "engine;dur=1.235"),
+            (Duration::from_millis(2500), "engine;dur=2500.000"),
+        ] {
+            assert_eq!(server_timing(engine), format!("Server-Timing: {line}\r\n"));
+        }
+    }
+
+    /// The value of the `Server-Timing` header of `extra`: `engine;dur=<number>`, and the number.
+    fn engine_ms(extra: &str) -> f64 {
+        let value = extra
+            .strip_prefix("Server-Timing: engine;dur=")
+            .and_then(|rest| rest.strip_suffix("\r\n"))
+            .unwrap_or_else(|| panic!("{extra:?}"));
+        let (_, decimals) = value.split_once('.').unwrap();
+        assert_eq!(decimals.len(), 3, "{value}");
+        value.parse().unwrap()
+    }
+
+    /// An answer that works and an answer that is an error both have the time of the engine.
+    /// The body is the body of `query_json`.
+    #[test]
+    fn query_answer_has_the_time_of_the_engine() {
+        for sql in ["SELECT 7 / 2", "SELECT 1 FROM t", ";"] {
+            let response = respond(&request("POST", "/query", sql.as_bytes()), "");
+            assert_eq!(response.status, 200, "{sql}");
+            assert_eq!(response.body, query_json(sql), "{sql}");
+            assert!(engine_ms(&response.extra) >= 0.0, "{sql}");
+        }
+        // A body that is not UTF-8 does not reach the engine, so it has no time.
+        let response = respond(&request("POST", "/query", b"\xff"), "");
+        assert_eq!((response.status, response.extra.as_str()), (400, ""));
+        // A script that reads 100,000 row combinations takes longer than no work.
+        let (_, engine) = query_timed(&format!(
+            "{}SELECT 1 FROM d, d, d, d, d WHERE 0",
+            table("d", 10)
+        ));
+        assert!(engine > Duration::ZERO);
     }
 
     const PAGE_ROUTES: [(&str, &str, &str); 3] = [
@@ -891,6 +964,33 @@ mod tests {
         ] {
             assert!(PAGE_HTML.contains(part), "{part}");
         }
+        // After "Run": the time of the engine from the header, and the time of the whole request.
+        // Without the header, only the time of the whole request.
+        for part in [
+            "return { answer, ms, engine: engineMs(response.headers.get(\"Server-Timing\")) };",
+            "const match = /^\\s*engine;dur=(\\d+(?:\\.\\d+)?)\\s*$/.exec(entry);",
+            "const took = engine === null ? \"\" : ` The engine took ${engine.toFixed(3)} ms.`;",
+            "return `Answered by the Raspberry Pi.${took} The whole request took ${ms} ms.`;",
+            "show(reply.answer, timing(reply.engine, reply.ms));",
+        ] {
+            assert!(PAGE_JS.contains(part), "{part}");
+        }
+        // A result is a line with the count of rows, also "0 rows", as on the project page.
+        // An error is a box with a thick left border, so it does not look like a result.
+        for part in [
+            "return n === 1 ? \"1 row\" : `${n.toLocaleString(\"en-US\")} rows`;",
+            "parts.push(paragraph(\"count\", rowCount(answer.rows.length)));",
+            "parts.push(paragraph(\"error\", `Error: ${answer.error}`));",
+        ] {
+            assert!(PAGE_JS.contains(part), "{part}");
+        }
+        let error = between(PAGE_CSS, "\n.error {", "}")[0];
+        for part in ["border-left-width: 4px;", "color: var(--error);"] {
+            assert!(error.contains(part), "{part}");
+        }
+        let site_css = include_str!("../../site/site.css");
+        assert_eq!(error, between(site_css, "\n.error {", "}")[0]);
+        assert!(PAGE_CSS.contains("\n.count {\n  margin-bottom: 4px;\n}"));
         // Text from the server goes into the page as text.
         for part in [
             "innerHTML",
@@ -1101,8 +1201,8 @@ mod tests {
         }
     }
 
-    /// The project page and this page have the same lead, the same line about the factory and
-    /// the same two lists of examples.
+    /// The project page and this page have the same line about the factory and the same two
+    /// lists of examples. Each lead names the places where the engine runs.
     #[test]
     fn page_examples_are_those_of_the_project_page() {
         let site = include_str!("../../site/index.html");
@@ -1110,15 +1210,25 @@ mod tests {
         assert_eq!(lists(PAGE_HTML), (works, not_built));
         assert!(examples(works).len() <= 10);
         assert!(examples(not_built).len() >= 2);
-        for start in ["<p class=\"lead\">", "<p class=\"made\">"] {
-            let line = |html: &str| between(html, start, "</p>")[0].to_string();
-            assert_eq!(line(PAGE_HTML), line(site), "{start}");
-        }
-        // The lead is two sentences: what a person can do, and the rule.
+        let line = |html: &str, start: &str| between(html, start, "</p>")[0].to_string();
         assert_eq!(
-            between(site, "<p class=\"lead\">", "</p>")[0],
-            "Type SQL in your browser and get an answer, with no install. lekha gives the same \
-             answer as SQLite, and when it cannot answer, it says so and never guesses."
+            line(PAGE_HTML, "<p class=\"made\">"),
+            line(site, "<p class=\"made\">")
+        );
+        // The lead of this page: the Raspberry Pi serves the page and runs each script.
+        assert_eq!(
+            line(PAGE_HTML, "<p class=\"lead\">"),
+            "lekha is a SQL database. A Raspberry Pi 5 with 8 GB of memory in the owner's home \
+             serves this page and runs each script that you send with \"Run\". lekha gives the \
+             same answer as SQLite, and when it cannot answer, it says so and never guesses."
+        );
+        // The lead of the project page: the Raspberry Pi and the browser.
+        assert_eq!(
+            line(site, "<p class=\"lead\">"),
+            "lekha is a SQL database that runs in two places: on a Raspberry Pi 5 with 8 GB of \
+             memory in the owner's home, which answers each \"Ask the Pi\", and in your browser \
+             with no install, which answers each \"Run\". It gives the same answer as SQLite, and \
+             when it cannot answer, it says so and never guesses."
         );
         // Each name is there one time.
         let mut names: Vec<String> = examples(works)

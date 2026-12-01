@@ -29,7 +29,8 @@ AI coding agents wrote all of its code, SQLite's public test suite scores it, an
 
 In the browser: https://bettersandeep.github.io/lekha/.
 The button "Run" uses the engine in your browser.
-The button "Ask the Pi" sends the same script to the same engine on a Raspberry Pi.
+The button "Ask the Pi" sends the same script to the same engine on a Raspberry Pi 5 with 8 GB of memory in the owner's home.
+The answer shows how long the engine took, and for "Ask the Pi" also the time of the whole request.
 
 From a terminal, with no install:
 
@@ -743,6 +744,9 @@ The live page and the server run each request as one script on a new database: `
 The SQL of a request has 2,000 bytes at most.
 There is no hidden state. Nothing is kept after a request, so a script that reads a table makes that table first, and the page and the server give the same answer for the same text.
 A transaction can cover statements of the script, and a transaction that is still open at the end of the request ends with its database.
+Each answer of the engine to `POST /query` of the server, a result or an error, has the header `Server-Timing: engine;dur=<milliseconds with 3 decimals>`: the time of the engine from the start of the script to the end of its last statement, without the read of the request and the write of the answer.
+With `LEKHA_ALLOW_ORIGIN`, the server also sends `Access-Control-Expose-Headers: Server-Timing`, so the live page, on a different origin, can read it.
+Both pages show that time and the time of the whole request, and the live page shows the time of the engine in the browser after "Run".
 
 ### The command line
 
@@ -987,9 +991,13 @@ The box holds a script: one statement, or more with a `;` between them. On load,
 The list "Examples that work" has 10 examples, each with a short name: tables, `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`, `CROSS JOIN`, a subquery, `CASE`, the rules of NULL and of division, and `ROLLBACK`.
 The list "Not built yet" has three scripts that give an error today. A result says how many rows it has.
 The button "Run" runs the script in the engine in the browser, on a new database.
-The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi.
+The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi 5 with 8 GB of memory in the owner's home.
+The lead of the page names the two places.
 The two have the same limits, 100,000 row combinations and 1,000 rows for one run, and nothing is kept after a run.
-The result then says that the answer came from the Raspberry Pi, and how many milliseconds the request took.
+The result then says that the Raspberry Pi answered, the time of the engine on the Pi from the header `Server-Timing`, and the time of the whole request, for example "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms.".
+Without the header, it has only the time of the whole request.
+After "Run", the result says "Answered by the engine in your browser." and the time of the engine in the browser, in the same form.
+The score line leads with SQLite's whole suite: the records that pass of `tests/slt/fullsuite.txt`, of all records, and the percent. Then it has the numbers of the test files in this repo, and one sentence says what a record is.
 When the Pi gives no answer in 5 seconds, a status that is not 200, or text that is not the JSON of `server/README.md`, the page says that the Pi did not answer.
 A link with `?q=<sql>` runs in the browser only.
 The address is the constant `PI_URL` in `site/site.js`.

@@ -19,10 +19,12 @@ if [ "$status" -eq 3 ]; then
 elif [ "$status" -ne 0 ]; then
   exit "$status"
 fi
+# The score line of the page needs suite.json: the numbers of tests/slt/fullsuite.txt. An error stops the build.
+python3 make_suite.py
 cargo build --manifest-path wasm/Cargo.toml --release --locked --target wasm32-unknown-unknown
 rm -rf dist
 mkdir dist
-cp index.html site.css site.js score-map.svg score.json challenges.json dist/
+cp index.html site.css site.js score-map.svg score.json suite.json challenges.json dist/
 if [ -f journey.json ]; then
   cp journey.json dist/
 fi

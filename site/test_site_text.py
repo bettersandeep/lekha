@@ -80,10 +80,11 @@ class PageOrderTest(unittest.TestCase):
         # No other rule limits the height of the map.
         self.assertEqual(SITE_CSS.count("max-height"), 1)
 
-    def test_the_lead_is_two_sentences_and_a_line_names_the_factory(self):
+    def test_the_lead_names_the_pi_and_the_browser_and_a_line_names_the_factory(self):
         self.assertIn(
-            '<p class="lead">Type SQL in your browser and get an answer, with no install. '
-            "lekha gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>\n"
+            '<p class="lead">lekha is a SQL database that runs in two places: on a Raspberry Pi 5 with 8 GB of memory '
+            'in the owner\'s home, which answers each "Ask the Pi", and in your browser with no install, which answers '
+            'each "Run". It gives the same answer as SQLite, and when it cannot answer, it says so and never guesses.</p>\n'
             '<p class="made">AI coding agents wrote the code, in a '
             '<a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> '
             "named yantra.</p>\n",
@@ -97,22 +98,83 @@ def between(text, start, end):
     return [part.split(end, 1)[0] for part in text.split(start)[1:]]
 
 
+def score_line():
+    """The text of the score line in site.js: from the first count to the commit in smaller text."""
+    start = SITE_JS.index("`${count(suite.passed)} of ${count(suite.applicable)}")
+    return SITE_JS[start : SITE_JS.index("measured,\n", start)]
+
+
 class FirstScreenTest(unittest.TestCase):
-    def test_the_score_line_uses_plain_words_and_keeps_the_commit_in_smaller_text(self):
-        self.assertIn("SQL statements of SQLite's own tests in this repo give SQLite's answer: ${percent}%. ", SITE_JS)
+    def test_the_score_line_leads_with_the_whole_suite_and_keeps_the_commit_in_smaller_text(self):
+        line = score_line()
+        whole = line.index(
+            "${count(suite.passed)} of ${count(suite.applicable)} records of SQLite's whole test suite "
+            "(${count(suite.files)} files) give SQLite's answer: ${percent(suite)}%. "
+        )
+        repo = line.index(
+            "In the test files of this repo, ${count(score.passed)} of ${count(score.applicable)} records do: "
+            "${percent(score)}%. "
+        )
+        self.assertLess(whole, repo)
+        self.assertIn('return Promise.all([load("suite.json"), load("score.json")])', SITE_JS)
         self.assertIn('measured.className = "commit";', SITE_JS)
         self.assertIn('measured.append("Measured at commit ", commit, ".");', SITE_JS)
         self.assertIn('document.createElement("small")', SITE_JS)
         self.assertNotIn("Score: ", SITE_JS)
-        self.assertNotIn("records of ${what}", SITE_JS)
 
-    def test_the_score_line_does_not_call_each_counted_record_a_query(self):
+    def test_the_score_line_calls_each_counted_record_a_record_and_says_what_a_record_is(self):
         # The count has each record of the harness: a query, and also a `statement ok` or a
         # `statement error`. A statement that gives no rows is not a query.
-        sentence = SITE_JS[SITE_JS.index("${count(score.passed)} of ${count(score.applicable)}") :]
-        sentence = sentence[: sentence.index("`")]
-        self.assertNotIn("quer", sentence)
-        self.assertIn(" SQL statements ", sentence)
+        definition = '"A record is a query with its expected rows, or a statement that must work or must fail. "'
+        line = score_line()
+        self.assertEqual(line.count(definition), 1)
+        # Each other sentence says "records", and not "queries" or "statements".
+        for sentence in line.replace(definition, "").split(". "):
+            self.assertNotIn("quer", sentence)
+            self.assertNotIn("statement", sentence)
+        self.assertEqual(line.replace(definition, "").count(" records "), 2)
+        self.assertNotIn("SQL statements of SQLite", SITE_JS)
+
+    def test_after_run_the_page_shows_the_time_of_the_engine_in_the_browser(self):
+        code = SITE_JS[SITE_JS.index("async function execute(") : SITE_JS.index("function engineMs(")]
+        # The time is the call of the engine only, and not the load of the module.
+        self.assertIn(
+            "const start = performance.now();\n"
+            "    const packed = run(input, bytes.length);\n"
+            "    const took = performance.now() - start;\n",
+            code,
+        )
+        self.assertIn("return { answer: JSON.parse(json), engine: took };", code)
+        self.assertIn('show(answer, took === null ? undefined : timing("the engine in your browser", took));', SITE_JS)
+
+    def test_after_ask_the_pi_the_page_shows_the_time_of_the_engine_and_of_the_whole_request(self):
+        self.assertIn('return { answer, ms, engine: engineMs(response.headers.get("Server-Timing")) };', SITE_JS)
+        self.assertIn('show(reply.answer, timing("the Raspberry Pi", reply.engine, reply.ms));', SITE_JS)
+        # Without the header, the line has only the time of the whole request.
+        self.assertIn('const took = engine === null ? "" : ` The engine took ${engine.toFixed(3)} ms.`;', SITE_JS)
+        self.assertIn('const whole = ms === undefined ? "" : ` The whole request took ${ms} ms.`;', SITE_JS)
+        self.assertIn("return `Answered by ${where}.${took}${whole}`;", SITE_JS)
+        self.assertNotIn("This answer came from the Raspberry Pi", SITE_JS)
+
+    def test_the_page_and_the_page_of_the_pi_read_the_header_in_the_same_way(self):
+        page_js = (Path(__file__).parent.parent / "server" / "page" / "page.js").read_text(encoding="utf-8")
+
+        def engine_ms(text):
+            start = text.index("function engineMs(header) {")
+            return text[start : text.index("\n}\n", start)]
+
+        self.assertEqual(engine_ms(SITE_JS), engine_ms(page_js))
+        self.assertIn(r"const match = /^\s*engine;dur=(\d+(?:\.\d+)?)\s*$/.exec(entry);", engine_ms(SITE_JS))
+
+    def test_ask_the_pi_is_next_to_run_with_the_same_weight(self):
+        self.assertIn('>Run</button> <button id="pi" type="button">Ask the Pi</button></p>', INDEX_HTML)
+
+        def rule(name):
+            text = SITE_CSS[SITE_CSS.index(f"\n{name} {{\n") :]
+            return [line for line in text[: text.index("}")].splitlines() if "padding" in line or "font-" in line]
+
+        self.assertEqual(rule("#run"), rule("#pi"))
+        self.assertIn("  font-weight: 600;", rule("#pi"))
 
     def test_a_result_says_how_many_rows_it_has(self):
         self.assertIn('return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;', SITE_JS)

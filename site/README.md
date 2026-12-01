@@ -4,10 +4,12 @@ The demo site of lekha.
 It has three parts: the playground page, the score map and the history of the score.
 That is their order in `index.html`, after the header: the section "Try it", the score map, and "How the score grew".
 The order in the file is the order for a screen reader and for the keyboard.
-The header has a lead of two sentences: a person can type SQL in the browser and get an answer with no install, and the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
+The header has a lead of two sentences: lekha runs in two places, on a Raspberry Pi 5 with 8 GB of memory in the owner's home, which answers each "Ask the Pi", and in the browser with no install, which answers each "Run"; and the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
 A line after the lead says that AI coding agents wrote the code, and links to the picture of the factory named yantra.
-Then the score in plain words: how many SQL statements of SQLite's own tests in this repo give SQLite's answer, as a number and a percent, with the commit of the measurement in smaller text.
-The count has each record of the harness: a query, a statement that must succeed, and a statement that must give an error. So the line says "SQL statements", not "queries".
+Then the score in plain words, with the commit of the measurement in smaller text.
+It leads with SQLite's whole suite: the records that pass, of all records, and the percent, from `suite.json`.
+Then the same three numbers for the test files in this repo, from `score.json`.
+The count has each record of the harness: a query with its expected rows, a statement that must work, and a statement that must fail. So the line says "records", and one sentence says what a record is.
 
 - At a width of 1100 pixels or more, the page has two columns: "Try it" on the left, the score map and the history on the right.
 - Below 1100 pixels the page is one column in the order of the file.
@@ -20,6 +22,9 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
 - `make_map.py`: draws the score map.
   Python 3, standard library only.
 - `test_make_map.py`: the test of `make_map.py`.
+- `make_suite.py`: writes `suite.json`, the score on SQLite's whole suite, for the score line.
+  Python 3, standard library only.
+- `test_make_suite.py`: the test of `make_suite.py`.
 - `make_journey.py`: writes `journey.json`, the score after each merge of a pull request.
   Python 3, standard library only.
   It calls `git`.
@@ -37,7 +42,7 @@ The workflow `.github/workflows/pages.yml` builds the site and publishes it with
 - `build.sh`: builds the folder `dist/`, which is ready to publish.
 - `Dockerfile`: the image for the build of the site: Rust with the wasm target, `git` and `python3`.
 
-git ignores each output: `slt-map.tsv`, `score-map.svg`, `score.json`, `journey.json`, `dist/` and `wasm/target/`.
+git ignores each output: `slt-map.tsv`, `score-map.svg`, `score.json`, `suite.json`, `journey.json`, `dist/` and `wasm/target/`.
 The outputs are not in the repo, because a copy in the repo would be wrong after the next change of the score.
 
 ## The score map
@@ -59,6 +64,23 @@ The first command writes `site/slt-map.tsv`.
 Each line is `<file>`, `<line>` and `P` or `F`, with a tab between them.
 The second command writes `site/score-map.svg` and `site/score.json`.
 The same input gives the same output, byte for byte.
+
+## The score on the whole suite
+
+`make_suite.py` writes `site/suite.json` for the first numbers of the score line.
+It takes no argument and uses no network.
+It reads `tests/slt/fullsuite.txt`: one line `<file> <passed>` for each of the 618 files of SQLite's whole suite that the harness runs.
+
+```
+{"passed": <passed>, "applicable": 5899831, "files": 618}
+```
+
+`passed` is the sum of the counts, and `files` is the number of lines.
+`tests/slt/fullsuite.txt` has no count of all records, so `applicable` is the constant `APPLICABLE` of the script: the count of all records of the line `slt total:` of the harness on the whole suite, and of the row "All 14 parts" of `docs/completeness.md`.
+A test checks the constant against that row.
+The files of the suite are fixed by `tests/slt/FULLSUITE.SHA256`, so the constant changes only with a change of the measure.
+A line that is not `<file> <count>`, a file with no line, and more records that pass than `APPLICABLE` are errors, with status 1.
+`build.sh` runs it, and an error stops the build.
 
 ## The history of the score
 
@@ -143,7 +165,8 @@ The title of a day is a link only when `post` starts with `https://github.com/qo
 
 The page runs a SQL script in the real engine, in the browser.
 The engine is `lekha.wasm`.
-The page uses no server, no script of a different site, no font from the network and no tracking.
+The page uses no script of a different site, no font from the network and no tracking.
+Its only server is the Raspberry Pi of "Ask the Pi".
 
 A script is one statement, or more statements with a `;` between them. One `;` after the last statement is allowed.
 The box has room for 6 lines.
@@ -162,6 +185,13 @@ The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other 
 
 A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
 An error is a box with a thick left border in the colour of an error, so it does not look like a result.
+"Ask the Pi" sits next to "Run", with the same padding, font and weight.
+
+A line below the answer says where the engine ran and how long it took:
+
+- After "Run": "Answered by the engine in your browser. The engine took 0.051 ms." The time is the call of `run` of `lekha.wasm`, with the JSON that it writes, and not the load of the module. A browser gives the page a coarse clock, so the time of a short script can show as 0.000 ms. When the engine did not run the script, for example for SQL that is too long, there is no line.
+- After "Ask the Pi": "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182 ms." The time of the engine is the header `Server-Timing: engine;dur=<ms>` of the server, which `server/README.md` describes. The page can read it because the server sends `Access-Control-Expose-Headers: Server-Timing`. Without the header, the line has only the time of the whole request.
+
 One line below the buttons says that "Ask the Pi" runs the script on a Raspberry Pi. It has 40 characters at most, so it fits one line at 390 pixels.
 Ctrl or Cmd + Enter also runs. The button "Run" says so in its `title`, and in `aria-keyshortcuts` for a screen reader.
 
@@ -209,7 +239,8 @@ An image from before the section "How the score grew" has no `git` and no `pytho
 Make it again with the same command.
 
 Make the score map first.
-`build.sh` runs `make_journey.py`, so the build needs `python3`, `git` and the `.git` folder of the checkout.
+`build.sh` runs `make_journey.py` and `make_suite.py`, so the build needs `python3`, `git`, the `.git` folder of the checkout and `tests/slt/fullsuite.txt`.
+It copies `suite.json` to `dist/`.
 The image has the two programs, and the command below copies the `.git` folder with the checkout.
 It copies `journey.json` and `challenges.json` to `dist/`.
 When the history has no merge of a pull request (status 3), the build goes on with no `journey.json`.

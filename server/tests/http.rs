@@ -95,6 +95,37 @@ fn query() {
     );
 }
 
+/// The number of the header `Server-Timing: engine;dur=<number>` of an answer, which has
+/// 3 decimals.
+fn engine_ms(answer: &str) -> f64 {
+    let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+    let lines: Vec<&str> = head
+        .split("\r\n")
+        .filter_map(|line| line.strip_prefix("Server-Timing: "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{answer}");
+    let number = lines[0].strip_prefix("engine;dur=").expect(answer);
+    let (_, decimals) = number.split_once('.').expect(answer);
+    assert_eq!(decimals.len(), 3, "{answer}");
+    number.parse().expect(answer)
+}
+
+/// The server sends the time of the engine for an answer that works and for one that is an
+/// error. The body does not change.
+#[test]
+fn query_has_the_time_of_the_engine() {
+    let addr = start("", LONG);
+    let answer = post(addr, "SELECT 7 / 2");
+    assert_eq!(body(&answer), r#"{"ok":true,"rows":[["3"]]}"#);
+    assert!(engine_ms(&answer) >= 0.0);
+    let answer = post(addr, "SELECT 1 FROM t");
+    assert_eq!(body(&answer), r#"{"ok":false,"error":"no such table: t"}"#);
+    assert!(engine_ms(&answer) >= 0.0);
+    // An answer of the engine only: not the health, and not a request that it refused.
+    assert!(!send(addr, HEALTH).contains("Server-Timing"));
+    assert!(!post(addr, &" ".repeat(2001)).contains("Server-Timing"));
+}
+
 /// A request is a script: its statements run on one new database, and the next request
 /// starts with no table. The rows are the answer of SQLite 3.46.1 for the same statements.
 #[test]
@@ -249,7 +280,14 @@ fn cors_headers_only_when_configured() {
         assert!(answer.contains(header), "{answer}");
     }
     let allow = "Access-Control-Allow-Origin: https://a.example\r\n";
-    assert!(post(addr, "SELECT 1").contains(allow));
+    // The page of the origin can read the time of the engine.
+    let expose = "Access-Control-Expose-Headers: Server-Timing\r\n";
+    let answer = post(addr, "SELECT 1");
+    assert!(
+        answer.contains(allow) && answer.contains(expose),
+        "{answer}"
+    );
+    assert!(engine_ms(&answer) >= 0.0);
     assert!(send(addr, b"garbage\r\n\r\n").contains(allow));
 
     let addr = start("", LONG);

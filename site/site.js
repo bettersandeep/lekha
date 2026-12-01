@@ -13,33 +13,60 @@ const compiled = fetch("lekha.wasm")
 let engine = null;
 let newest = 0; // The number of the newest run.
 
-// Returns { ok: true, rows } or { ok: false, error }.
+// Returns { answer, engine }. The answer is { ok: true, rows } or { ok: false, error }.
+// The engine is the time of the call of the engine in milliseconds, or null when the engine
+// did not run the script. It has the JSON that the module writes, and not the load of the module.
 async function execute(text) {
   const bytes = new TextEncoder().encode(text);
   if (bytes.length > MAX_SQL) {
-    return { ok: false, error: `The SQL is longer than ${MAX_SQL} bytes.` };
+    return { answer: { ok: false, error: `The SQL is longer than ${MAX_SQL} bytes.` }, engine: null };
   }
   try {
     engine ??= (await WebAssembly.instantiate(await compiled)).exports;
   } catch (error) {
-    return { ok: false, error: `The engine did not load: ${error.message}` };
+    return { answer: { ok: false, error: `The engine did not load: ${error.message}` }, engine: null };
   }
   const { memory, alloc, dealloc, run } = engine;
   try {
     const input = alloc(bytes.length);
     new Uint8Array(memory.buffer, input, bytes.length).set(bytes);
+    const start = performance.now();
     const packed = run(input, bytes.length);
+    const took = performance.now() - start;
     dealloc(input, bytes.length);
     const output = Number(packed >> 32n);
     const length = Number(packed & 0xffffffffn);
     const json = new TextDecoder().decode(new Uint8Array(memory.buffer, output, length));
     dealloc(output, length);
-    return JSON.parse(json);
+    return { answer: JSON.parse(json), engine: took };
   } catch (error) {
     // A panic of the engine is a trap. The next run gets a new instance.
     engine = null;
-    return { ok: false, error: `The engine stopped on this input: ${error.message}. This is a bug in lekha.` };
+    const message = `The engine stopped on this input: ${error.message}. This is a bug in lekha.`;
+    return { answer: { ok: false, error: message }, engine: null };
   }
+}
+
+// The time of the engine on the Pi, in milliseconds, from the header "Server-Timing: engine;dur=<ms>"
+// of POST /query (server/README.md). null when the header or its entry "engine" is missing.
+// A proxy can add entries of its own, and the browser joins them with ", ".
+// server/page/page.js has the same function.
+function engineMs(header) {
+  if (header === null) return null;
+  for (const entry of header.split(",")) {
+    const match = /^\s*engine;dur=(\d+(?:\.\d+)?)\s*$/.exec(entry);
+    if (match !== null) return Number(match[1]);
+  }
+  return null;
+}
+
+// The line below an answer: where the engine ran, and how long it took.
+// The time of the whole request is there only for the Pi. Without the time of the engine,
+// the line has only the time of the whole request.
+function timing(where, engine, ms) {
+  const took = engine === null ? "" : ` The engine took ${engine.toFixed(3)} ms.`;
+  const whole = ms === undefined ? "" : ` The whole request took ${ms} ms.`;
+  return `Answered by ${where}.${took}${whole}`;
 }
 
 // True when the value has the shape that server/README.md gives for POST /query:
@@ -55,9 +82,10 @@ function isAnswer(value) {
 }
 
 // Sends the SQL to the engine on the Raspberry Pi.
-// Returns { answer, ms } with an answer in the form of execute(),
-// or { reason } when the Pi did not answer.
+// Returns { answer, ms, engine } with an answer in the form of execute(), the time of the whole
+// request and the time of the engine on the Pi (or null), or { reason } when the Pi did not answer.
 // The body is a string, so the request is a simple CORS request with no preflight.
+// The server names Server-Timing in Access-Control-Expose-Headers, so this page can read it.
 async function askPi(text) {
   const control = new AbortController();
   let late = false;
@@ -85,7 +113,7 @@ async function askPi(text) {
       return { reason: "the response was not JSON" };
     }
     if (!isAnswer(answer)) return { reason: "the response was not in the expected form" };
-    return { answer, ms };
+    return { answer, ms, engine: engineMs(response.headers.get("Server-Timing")) };
   } catch (error) {
     if (late) return { reason: `no answer in ${PI_TIMEOUT_MS / 1000} seconds` };
     return { reason: `the request failed (${error.message})` };
@@ -140,10 +168,11 @@ function show(answer, note) {
 // Returns true when this run was still the newest one at its end, and so showed its answer.
 async function run() {
   const number = ++newest;
-  const answer = await execute(sql.value);
+  const { answer, engine: took } = await execute(sql.value);
   // An older run that ends late does not replace the answer of a newer run.
   if (number !== newest) return false;
-  show(answer);
+  // Without a time, the engine did not run the script, and the answer has no line below it.
+  show(answer, took === null ? undefined : timing("the engine in your browser", took));
   return true;
 }
 
@@ -163,7 +192,7 @@ async function ask() {
     result.replaceChildren(error);
     return;
   }
-  show(reply.answer, `This answer came from the Raspberry Pi. The request took ${reply.ms} ms.`);
+  show(reply.answer, timing("the Raspberry Pi", reply.engine, reply.ms));
 }
 
 document.getElementById("run").addEventListener("click", run);
@@ -181,16 +210,33 @@ for (const button of document.querySelectorAll(".examples button")) {
   });
 }
 
-fetch("score.json")
-  .then((response) => {
-    if (!response.ok) throw new Error(`score.json: HTTP ${response.status}`);
-    return response.json();
-  })
-  .then((score) => {
+// The score line. suite.json comes from make_suite.py: the numbers of tests/slt/fullsuite.txt, SQLite's whole suite.
+// score.json comes from make_map.py: the numbers of the test files in this repo.
+(() => {
+  const load = (name) =>
+    fetch(name).then((response) => {
+      if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+      return response.json();
+    });
+  const isScore = (value) =>
+    value !== null &&
+    typeof value === "object" &&
+    Number.isSafeInteger(value.passed) &&
+    Number.isSafeInteger(value.applicable) &&
+    value.passed >= 0 &&
+    value.applicable >= value.passed &&
+    value.applicable > 0;
+  return Promise.all([load("suite.json"), load("score.json")]).then(([suite, score]) => {
+    if (!isScore(suite) || !Number.isSafeInteger(suite.files)) throw new Error("suite.json is not in the expected form");
+    if (!isScore(score)) throw new Error("score.json is not in the expected form");
+    return { suite, score };
+  });
+})()
+  .then(({ suite, score }) => {
     const count = (n) => n.toLocaleString("en-US");
-    const percent = ((100 * score.passed) / score.applicable).toFixed(1);
-    // A record of the harness is one statement or query of SQLite's test files, with the answer of SQLite:
-    // rows, success, or an error. So the sentence calls it a SQL statement, not a query.
+    const percent = (part) => ((100 * part.passed) / part.applicable).toFixed(2);
+    // A record of the harness is a query with the rows of SQLite, or a statement that must work or must fail.
+    // So the line calls each one a record, and one sentence says what a record is.
     // The commit of the measurement follows in smaller text.
     const commit = document.createElement("a");
     commit.href = `https://github.com/bettersandeep/lekha/commit/${encodeURIComponent(score.generated_from_commit)}`;
@@ -201,7 +247,9 @@ fetch("score.json")
     document
       .getElementById("score")
       .append(
-        `${count(score.passed)} of ${count(score.applicable)} SQL statements of SQLite's own tests in this repo give SQLite's answer: ${percent}%. `,
+        `${count(suite.passed)} of ${count(suite.applicable)} records of SQLite's whole test suite (${count(suite.files)} files) give SQLite's answer: ${percent(suite)}%. ` +
+          `In the test files of this repo, ${count(score.passed)} of ${count(score.applicable)} records do: ${percent(score)}%. ` +
+          "A record is a query with its expected rows, or a statement that must work or must fail. ",
         measured,
       );
   })

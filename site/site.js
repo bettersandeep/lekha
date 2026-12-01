@@ -189,8 +189,9 @@ fetch("score.json")
   .then((score) => {
     const count = (n) => n.toLocaleString("en-US");
     const percent = ((100 * score.passed) / score.applicable).toFixed(1);
-    // A record of the harness is one statement or query of SQLite's test files, with the answer of SQLite.
-    // The sentence calls it a test query, and the commit of the measurement follows in smaller text.
+    // A record of the harness is one statement or query of SQLite's test files, with the answer of SQLite:
+    // rows, success, or an error. So the sentence calls it a SQL statement, not a query.
+    // The commit of the measurement follows in smaller text.
     const commit = document.createElement("a");
     commit.href = `https://github.com/bettersandeep/lekha/commit/${encodeURIComponent(score.generated_from_commit)}`;
     commit.textContent = score.generated_from_commit.slice(0, 7);
@@ -200,7 +201,7 @@ fetch("score.json")
     document
       .getElementById("score")
       .append(
-        `${count(score.passed)} of ${count(score.applicable)} of SQLite's own test queries in this repo give SQLite's answer: ${percent}%. `,
+        `${count(score.passed)} of ${count(score.applicable)} SQL statements of SQLite's own tests in this repo give SQLite's answer: ${percent}%. `,
         measured,
       );
   })

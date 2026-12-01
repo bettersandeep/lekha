@@ -99,12 +99,20 @@ def between(text, start, end):
 
 class FirstScreenTest(unittest.TestCase):
     def test_the_score_line_uses_plain_words_and_keeps_the_commit_in_smaller_text(self):
-        self.assertIn("of SQLite's own test queries in this repo give SQLite's answer: ${percent}%. ", SITE_JS)
+        self.assertIn("SQL statements of SQLite's own tests in this repo give SQLite's answer: ${percent}%. ", SITE_JS)
         self.assertIn('measured.className = "commit";', SITE_JS)
         self.assertIn('measured.append("Measured at commit ", commit, ".");', SITE_JS)
         self.assertIn('document.createElement("small")', SITE_JS)
         self.assertNotIn("Score: ", SITE_JS)
         self.assertNotIn("records of ${what}", SITE_JS)
+
+    def test_the_score_line_does_not_call_each_counted_record_a_query(self):
+        # The count has each record of the harness: a query, and also a `statement ok` or a
+        # `statement error`. A statement that gives no rows is not a query.
+        sentence = SITE_JS[SITE_JS.index("${count(score.passed)} of ${count(score.applicable)}") :]
+        sentence = sentence[: sentence.index("`")]
+        self.assertNotIn("quer", sentence)
+        self.assertIn(" SQL statements ", sentence)
 
     def test_a_result_says_how_many_rows_it_has(self):
         self.assertIn('return n === 1 ? "1 row" : `${n.toLocaleString("en-US")} rows`;', SITE_JS)
@@ -117,14 +125,29 @@ class FirstScreenTest(unittest.TestCase):
         self.assertIn("color: var(--error);", rule)
 
     def test_the_hint_under_the_buttons_is_one_paragraph_and_names_the_pi(self):
-        buttons = '<p><button id="run" type="button">Run</button> <button id="pi" type="button">Ask the Pi</button></p>\n'
+        buttons = (
+            '<p><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" '
+            'aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> '
+            '<button id="pi" type="button">Ask the Pi</button></p>\n'
+        )
         after = INDEX_HTML[INDEX_HTML.index(buttons) + len(buttons) :]
         self.assertTrue(
             after.startswith(
-                '<p class="hint">Ctrl or Cmd + Enter also runs. "Ask the Pi" runs it on a Raspberry Pi.</p>\n'
-                '<h3 id="result-title">Result</h3>\n'
+                '<p class="hint">"Ask the Pi" runs it on a Raspberry Pi.</p>\n<h3 id="result-title">Result</h3>\n'
             )
         )
+
+    def test_the_hint_under_the_buttons_fits_one_line_at_390_pixels(self):
+        # At 390px the text is 358px wide: main has 16px of padding on each side.
+        # The hint is 14px (0.875rem). A character of system-ui is about 0.5em wide, and 0.6em
+        # leaves room for a wider font: 40 characters are 336px at most.
+        # This is an estimate from the text. A person checks the page in a browser at 390px.
+        self.assertIn("  padding: 24px 16px 48px;\n", SITE_CSS)
+        rule = SITE_CSS[SITE_CSS.index("figcaption,\n.hint,") :]
+        self.assertIn("font-size: 0.875rem;", rule[: rule.index("}")])
+        buttons = INDEX_HTML.index('<button id="pi" type="button">Ask the Pi</button></p>\n')
+        hint = between(INDEX_HTML[buttons:], '<p class="hint">', "</p>")[0]
+        self.assertLessEqual(len(hint), 40, hint)
 
     def test_each_example_has_a_name_and_the_list_that_works_has_10_at_most(self):
         works = INDEX_HTML[INDEX_HTML.index("<h3>Examples that work</h3>") :]

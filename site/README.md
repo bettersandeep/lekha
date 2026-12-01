@@ -6,7 +6,8 @@ That is their order in `index.html`, after the header: the section "Try it", the
 The order in the file is the order for a screen reader and for the keyboard.
 The header has a lead of two sentences: a person can type SQL in the browser and get an answer with no install, and the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
 A line after the lead says that AI coding agents wrote the code, and links to the picture of the factory named yantra.
-Then the score in plain words: how many of SQLite's own test queries in this repo give SQLite's answer, as a number and a percent, with the commit of the measurement in smaller text.
+Then the score in plain words: how many SQL statements of SQLite's own tests in this repo give SQLite's answer, as a number and a percent, with the commit of the measurement in smaller text.
+The count has each record of the harness: a query, a statement that must succeed, and a statement that must give an error. So the line says "SQL statements", not "queries".
 
 - At a width of 1100 pixels or more, the page has two columns: "Try it" on the left, the score map and the history on the right.
 - Below 1100 pixels the page is one column in the order of the file.
@@ -161,7 +162,8 @@ The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other 
 
 A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
 An error is a box with a thick left border in the colour of an error, so it does not look like a result.
-One line below the buttons says that Ctrl or Cmd + Enter also runs, and that "Ask the Pi" runs the script on a Raspberry Pi.
+One line below the buttons says that "Ask the Pi" runs the script on a Raspberry Pi. It has 40 characters at most, so it fits one line at 390 pixels.
+Ctrl or Cmd + Enter also runs. The button "Run" says so in its `title`, and in `aria-keyshortcuts` for a screen reader.
 
 Each example has a short name above its SQL. A click on the SQL puts it in the box and runs it.
 The list "Examples that work" has 10 examples:

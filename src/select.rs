@@ -733,21 +733,28 @@ impl Limits {
     /// the addition. A `SELECT` that reads no row combination is never an error.
     /// With no limit, the count stops at the largest number of 64 bits.
     /// The row combinations are units of the work limit too, one for each. The work limit is
-    /// checked after this limit, and before a row is read: `Work::charge`.
+    /// checked after this limit, and before a row is read: `Work::charge`. A number that does
+    /// not fit 64 bits is above each work limit too: `Work::beyond`.
     fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
         if combinations == Some(0) {
             return Ok(());
         }
-        let units = combinations.unwrap_or(u64::MAX);
         let total = combinations.and_then(|reads| self.combinations.checked_add(reads));
+        let charge = |work: &Work| match combinations {
+            Some(units) => work.charge(units),
+            None => {
+                work.beyond();
+                work.check()
+            }
+        };
         let Some(limit) = self.combination_limit else {
             self.combinations = total.unwrap_or(u64::MAX);
-            return self.work.charge(units);
+            return charge(&self.work);
         };
         match total {
             Some(total) if total <= limit => {
                 self.combinations = total;
-                self.work.charge(units)
+                charge(&self.work)
             }
             _ => {
                 let reads = match combinations {

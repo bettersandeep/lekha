@@ -1261,4 +1261,119 @@ mod tests {
             assert_eq!(units_of(TEN, sql), units, "{sql}");
         }
     }
+
+    // Finding 1 of the review of ticket #218: the sort of a `DELETE` or an `UPDATE` with an
+    // `ORDER BY` charges each row before it computes the terms of that row.
+    #[test]
+    fn sort_of_a_delete_or_an_update_stops_at_the_first_row_after_the_work_limit() {
+        for sql in [
+            "DELETE FROM d ORDER BY a+a+a+a+a LIMIT 1",
+            "UPDATE d SET a = 0 ORDER BY a+a+a+a+a LIMIT 1",
+        ] {
+            let mut db = ten_rows();
+            let before = used(&db);
+            let limit = before + 5;
+            db.set_work_limit(limit);
+            assert_eq!(
+                db.execute(sql).unwrap_err().to_string(),
+                too_much_work(limit),
+                "{sql}"
+            );
+            // The first row of the sort and the 4 operators of its term fit. The second row
+            // passes the limit, and no term of a later row is computed.
+            assert_eq!(used(&db), before + 6, "{sql}");
+            db.set_work_limit(u64::MAX);
+            assert_eq!(
+                script(&mut db, "SELECT count(*), sum(a) FROM d"),
+                "[[Integer(10), Integer(45)]]",
+                "{sql}"
+            );
+        }
+    }
+
+    // Finding 3 of the review of ticket #218: a `WHERE` that reads nothing of a row reads no
+    // row on a table with an index either, when it is false.
+    #[test]
+    fn false_where_with_no_column_reads_no_row_on_a_table_with_an_index() {
+        let setup = format!("{TEN}; CREATE INDEX da ON d(a)");
+        for (sql, units) in [
+            ("DELETE FROM d WHERE 0", 0),
+            ("UPDATE d SET a = 1 WHERE 0", 0),
+            // One comparison, computed one time.
+            ("DELETE FROM d WHERE 1 > 2", 1),
+            ("UPDATE d SET a = 1 WHERE 1 > 2", 1),
+        ] {
+            assert_eq!(units_of(&setup, sql), units, "{sql}");
+        }
+        // A `WHERE` with no column that is true still reads and changes each row.
+        let mut db = Database::new();
+        db.execute_script(&setup).unwrap();
+        assert_eq!(
+            script(
+                &mut db,
+                "DELETE FROM d WHERE 0; UPDATE d SET a = a + 1 WHERE 2 > 1; SELECT count(*), sum(a) FROM d"
+            ),
+            "[[Integer(10), Integer(55)]]"
+        );
+        assert_eq!(
+            script(&mut db, "DELETE FROM d WHERE 1; SELECT count(*) FROM d"),
+            "[[Integer(0)]]"
+        );
+    }
+
+    // Finding 4 of the review of ticket #218: a `BETWEEN` that the first comparison decides
+    // costs that one comparison.
+    #[test]
+    fn between_in_a_where_costs_the_comparisons_that_it_computes() {
+        // 10 rows read. The rows 0 to 4 stop at the first comparison, and the rows 5 to 9
+        // compute both.
+        assert_eq!(units_of(TEN, "SELECT a FROM d WHERE a BETWEEN 5 AND 7"), 25);
+        // So a limit of those units is enough.
+        let mut db = ten_rows();
+        db.set_work_limit(used(&db) + 25);
+        assert_eq!(
+            script(&mut db, "SELECT a FROM d WHERE a BETWEEN 5 AND 7"),
+            "[[Integer(5)], [Integer(6)], [Integer(7)]]"
+        );
+    }
+
+    /// A table `r(a, b, c)` with a unique index on each column and the rows (1, 10, 100),
+    /// (2, 20, 200) and (3, 30, 300).
+    const THREE_UNIQUE: &str = "CREATE TABLE r(a INTEGER, b INTEGER, c INTEGER); \
+                                CREATE UNIQUE INDEX ra ON r(a); CREATE UNIQUE INDEX rb ON r(b); \
+                                CREATE UNIQUE INDEX rc ON r(c); \
+                                INSERT INTO r VALUES(1, 10, 100), (2, 20, 200), (3, 30, 300)";
+
+    // Finding 5 of the review of ticket #218: each row that `REPLACE` removes costs the
+    // lookups of its keys in the draft, one for each unique constraint.
+    #[test]
+    fn replace_costs_the_lookups_of_each_row_that_it_removes() {
+        let sql = "INSERT OR REPLACE INTO r VALUES(1, 20, 300)";
+        // The row in the draft: 1, and 3 for each of the 3 constraints. The 3 rows that it
+        // clashes with go, with 3 lookups each. At the end: the new row and the 3 rows that
+        // move, 1 and two times their 6 keys each, and the 3 removed rows, 1 and their 6
+        // keys each.
+        assert_eq!(units_of(THREE_UNIQUE, sql), 10 + 9 + 4 * 13 + 3 * 7);
+        // A row that clashes with one row through each constraint removes it one time.
+        assert_eq!(
+            units_of(THREE_UNIQUE, "INSERT OR REPLACE INTO r VALUES(1, 10, 100)"),
+            10 + 3 + 4 * 13 + 7
+        );
+        // With a limit without the lookups of the removed rows, the statement is the error of
+        // the limit and changes nothing.
+        let mut db = Database::new();
+        db.execute_script(THREE_UNIQUE).unwrap();
+        let limit = used(&db) + 10 + 4 * 13 + 3 * 7;
+        db.set_work_limit(limit);
+        assert_eq!(
+            script(&mut db, sql),
+            format!("error: {}", too_much_work(limit))
+        );
+        db.set_work_limit(u64::MAX);
+        assert_eq!(
+            script(&mut db, "SELECT a, b, c FROM r ORDER BY a"),
+            "[[Integer(1), Integer(10), Integer(100)], [Integer(2), Integer(20), Integer(200)], \
+             [Integer(3), Integer(30), Integer(300)]]"
+        );
+    }
 }

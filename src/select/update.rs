@@ -338,7 +338,7 @@ pub(super) fn update(
         if updates.len() >= 2 && !independent(table, &touched, &updates) {
             return Err(order_not_known().into());
         }
-        let mut draft = Draft::new(table, rule, &touched);
+        let mut draft = Draft::new(table, rule, work, &touched);
         let mut failed = None;
         for (place, row) in updates {
             compute.charge(draft.row_units())?;
@@ -391,7 +391,7 @@ pub(super) fn update(
         Some(Cell::Int(value)) => Some(*value),
         _ => None,
     };
-    let mut draft = Draft::new(table, rule, &touched);
+    let mut draft = Draft::new(table, rule, work, &touched);
     let mut failed = None;
     for (place, decision) in visits {
         if !decision? {

@@ -146,6 +146,9 @@ pub(super) struct Draft<'t> {
     primary: bool,
     /// The rows that the statement added or changed: the count of `changes()`.
     count: usize,
+    /// The work limit of the database: `REPLACE` counts the lookups of each row that it
+    /// removes there (`resolve`).
+    work: &'t Work,
 }
 
 impl<'t> Draft<'t> {
@@ -153,7 +156,12 @@ impl<'t> Draft<'t> {
     /// statement can change: each column for an `INSERT`, and the assigned ones for an
     /// `UPDATE`. A constraint with no such column cannot fail, so it is not checked.
     /// The draft reads no row and no key of the table here.
-    pub(super) fn new(table: &'t Table, rule: Rule, touched: &dyn Fn(usize) -> bool) -> Self {
+    pub(super) fn new(
+        table: &'t Table,
+        rule: Rule,
+        work: &'t Work,
+        touched: &dyn Fn(usize) -> bool,
+    ) -> Self {
         let mut uniques = Vec::new();
         let primary = table.primary_key.filter(|column| touched(*column));
         if let Some(column) = primary {
@@ -180,6 +188,7 @@ impl<'t> Draft<'t> {
             uniques,
             primary: primary.is_some(),
             count: 0,
+            work,
         }
     }
 
@@ -251,6 +260,9 @@ impl<'t> Draft<'t> {
     /// Follows the rule for the clashes `found` of a row: true when the row goes in, and false
     /// when `IGNORE` skips it. `REPLACE` removes each row that it clashes with, except the row
     /// at `keep`. Each other rule gives the error of the first constraint that it breaks.
+    /// A row that `REPLACE` removes is one unit of the work limit for each constraint, the
+    /// lookups of its keys, counted before the lookups: the charge of the next row of the
+    /// statement, or `end`, then gives the error of the limit.
     fn resolve(&mut self, found: &[(usize, Place)], keep: Option<Place>) -> Result<bool, Error> {
         let Some((first, _)) = found.first() else {
             return Ok(true);
@@ -259,9 +271,11 @@ impl<'t> Draft<'t> {
             Rule::Ignore => Ok(false),
             Rule::Replace => {
                 for (_, place) in found {
-                    if Some(*place) == keep {
+                    // A row that clashes through two constraints goes one time.
+                    if Some(*place) == keep || self.row(*place).is_none() {
                         continue;
                     }
+                    self.work.add(units(self.uniques.len()));
                     self.unkey(*place);
                     match *place {
                         Place::Old(at) => {
@@ -708,7 +722,7 @@ pub(super) fn insert_rows(
     transaction: &mut Transaction,
     next: &mut dyn FnMut() -> Option<Result<Vec<Cell>, Error>>,
 ) -> Result<usize, Failed> {
-    let mut draft = Draft::new(&tables[at], rule, &|_| true);
+    let mut draft = Draft::new(&tables[at], rule, work, &|_| true);
     let mut failed = None;
     while let Some(row) = next() {
         let row = stored(draft.table(), row?)?;

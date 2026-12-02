@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::compute::where_terms;
+use super::compute::{reads_no_row, where_terms};
 use super::limit::{Cut, Limit};
 use super::order::{self, Order};
 use super::tables::{Source, Table, key_order, no_index};
@@ -124,6 +124,16 @@ pub(super) fn decisions(
             Some(true) => each = Some(&terms[*first..]),
             None => {}
         }
+    } else if !order.is_empty() && reads_no_row(tree, filter) {
+        // On a table with an index, a `WHERE` that reads nothing of a row has the same
+        // decision for each row, so one computation is the decision of each one. Only a false
+        // one with no error is taken here, so the decisions and the errors stay the ones of the
+        // computation for each row. Then the statement reads no row and charges none.
+        compute.row.clear();
+        compute.row.extend_from_slice(&table.rows[order[0]]);
+        if let Ok(false) = compute.holds(filter) {
+            return Ok(order.iter().map(|_| Ok(false)).collect());
+        }
     }
     let mut decisions = Vec::with_capacity(order.len());
     for place in order {
@@ -180,9 +190,12 @@ impl Choice {
         };
         // A row of the sort: the value of each term, the values of the row and its place. Two
         // rows that are equal in the terms and in each value are the same row for the cut.
+        // One unit of the work limit for each row of the sort, charged before its terms are
+        // computed, so the first row after the limit stops the statement.
         let width = self.order.hidden.len() + table.columns.len();
         let mut rows = Vec::with_capacity(kept.len());
         for (rank, place) in kept.iter().enumerate() {
+            compute.charge(1)?;
             compute.row.clear();
             compute.row.extend_from_slice(&table.rows[*place]);
             let mut row = Vec::with_capacity(width + 1);
@@ -194,8 +207,6 @@ impl Choice {
             row.push(Cell::Int(rank));
             rows.push(row);
         }
-        // One unit of the work limit for each row of the sort.
-        compute.charge(units(rows.len()))?;
         order::sort(&mut rows, &self.order.terms)?;
         let ordered = table.indexes.is_empty();
         cut.apply(&mut rows, &self.order.terms, ordered, width, false)?;

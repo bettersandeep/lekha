@@ -473,14 +473,15 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// An error of `low` does not stop it, as for `AND` in `after_error`.
     /// Measurements: `docs/sqlite-measurements.md`, sections `Parser::case` and `where_terms`.
     fn between(&mut self, x: Id, low: Id, high: Id, null: bool) -> Option<bool> {
-        // The two comparisons, as for `between_value`.
-        self.tick(2);
+        // One unit of the work limit for each comparison that is computed: the second one only
+        // when the first does not decide.
         let before = self.deferred.mark();
         let x = self.value(x);
         if self.deferred.mark() != before {
             return None;
         }
         let low = self.value(low);
+        self.tick(1);
         let above_low = compare(Token::GreaterEqual, x, low);
         let above_low = self.deferred.computed(above_low);
         let middle = self.deferred.mark();
@@ -488,6 +489,7 @@ impl<'t, 'a> Compute<'t, 'a> {
             return Some(false);
         }
         let high = self.value(high);
+        self.tick(1);
         let below_high = compare(Token::LessEqual, x, high);
         let below_high = self.deferred.computed(below_high);
         let below = below_high.map_or(null, Num::truth);
@@ -1093,6 +1095,37 @@ fn is_fixed(fixed: &[Fixed], term: Id, index: usize) -> bool {
 fn constant_term(tree: &Tree<'_>, term: Id, fixed: &[Fixed], outer: bool) -> bool {
     constant_with(tree, &[term], &|index| is_fixed(fixed, term, index), outer)
         && !changes(tree, term)
+}
+
+/// True when the expression `id` reads nothing of a row: no column, no column of the query
+/// around it, no subquery, no aggregate function and no `changes()`. Each row then gets the
+/// same value of it. Unlike `constant`, an `AND` that is the literal 0 with a column in it is
+/// no such expression: the engine can compute its column.
+pub(super) fn reads_no_row(tree: &Tree<'_>, id: Id) -> bool {
+    let mut todo = vec![id];
+    while let Some(at) = todo.pop() {
+        match tree.get(at) {
+            Expr::Start(
+                Start::Column { .. }
+                | Start::Outer { .. }
+                | Start::Subquery { .. }
+                | Start::CountStar { .. }
+                | Start::Call {
+                    function: Function::Changes,
+                    ..
+                },
+            )
+            | Expr::After {
+                rest: After::InSelect { .. },
+                ..
+            } => return false,
+            Expr::Start(Start::Call { function, .. }) if function.is_aggregate() => {
+                return false;
+            }
+            _ => tree.parts(at, &mut todo),
+        }
+    }
+    true
 }
 
 /// True when the expression `id` calls `changes()`.

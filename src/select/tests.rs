@@ -2770,3 +2770,34 @@ fn long_chain_of_operators_is_an_error_or_a_value() {
     assert_eq!(run(&lists(999)), ints(&[1]));
     assert_eq!(select(&lists(1000)).unwrap_err().to_string(), TOO_HIGH);
 }
+
+// Finding 2 of the review of ticket #218: a number of work units that does not fit 64 bits is
+// above the largest work limit. This test reads no table, so it fails and does not hang.
+#[test]
+fn work_that_does_not_fit_64_bits_is_above_the_largest_work_limit() {
+    let largest = || {
+        let mut limits = Limits::default();
+        limits.work.set_limit(Some(u64::MAX));
+        limits
+    };
+    // A number of row combinations that does not fit, with no limit of row combinations.
+    let mut limits = largest();
+    assert!(limits.count(None).is_err());
+    assert_eq!(limits.work.used(), u64::MAX);
+    // The largest number fits, and one more unit does not.
+    let mut limits = largest();
+    assert!(limits.count(Some(u64::MAX)).is_ok());
+    assert!(limits.count(Some(1)).is_err());
+    let limits = largest();
+    limits.work.add(u64::MAX - 1);
+    assert!(limits.work.check().is_ok());
+    limits.work.add(2);
+    assert!(limits.work.check().is_err());
+    assert_eq!(limits.work.used(), u64::MAX);
+    // With no work limit, the count stops at the largest number and is no error.
+    let mut limits = Limits::default();
+    assert!(limits.count(None).is_ok());
+    limits.work.add(5);
+    assert!(limits.work.check().is_ok());
+    assert_eq!(limits.work.used(), u64::MAX);
+}

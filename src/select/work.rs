@@ -50,13 +50,27 @@ impl Work {
     /// Counts `units` units. A unit above the limit marks the statement: `check` and
     /// `charge` are then its error, and `run` in the parent module makes it the error of the
     /// statement. The caller can go on to the end of the value that it computes.
+    /// A sum that does not fit 64 bits is above each limit, also above the largest one.
     pub(super) fn add(&self, units: u64) {
         if units == 0 {
             return;
         }
-        let used = self.used.load(Ordering::Relaxed).saturating_add(units);
-        self.used.store(used, Ordering::Relaxed);
-        if self.limit.is_some_and(|limit| used > limit) {
+        match self.used.load(Ordering::Relaxed).checked_add(units) {
+            Some(used) => {
+                self.used.store(used, Ordering::Relaxed);
+                if self.limit.is_some_and(|limit| used > limit) {
+                    self.failed.store(true, Ordering::Relaxed);
+                }
+            }
+            None => self.beyond(),
+        }
+    }
+
+    /// Counts a number of units that does not fit 64 bits: it is above each limit, also above
+    /// the largest one. With no limit, the count stops at the largest number of 64 bits.
+    pub(super) fn beyond(&self) {
+        self.used.store(u64::MAX, Ordering::Relaxed);
+        if self.limit.is_some() {
             self.failed.store(true, Ordering::Relaxed);
         }
     }

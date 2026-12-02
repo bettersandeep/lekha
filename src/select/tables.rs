@@ -1628,6 +1628,8 @@ impl<'a> Plan<'a> {
         let mut each = where_terms.as_ref().map(|(terms, _, _)| &terms[..]);
         // The terms that `Compute::check_fixed` checks for each row.
         let mut checked = Vec::new();
+        // The terms that `Compute::holds_terms` computes for each row, in place of the `WHERE`.
+        let mut others = None;
         if let Some((terms, first, fixed)) = &where_terms {
             fix(&mut compute, tree, picked, fixed);
             let decision = compute.before_rows(&terms[..*first]);
@@ -1637,19 +1639,25 @@ impl<'a> Plan<'a> {
                 Some(true) => each = Some(&terms[*first..]),
                 None => {}
             }
-        } else if let Some(filter) = self.filter
-            && let Some((before, rest, fixed)) = compute::fixed_terms(tree, filter)
-        {
-            // Each other `WHERE` computes the terms that SQLite computes before the rows with
-            // a constant in place of a column. For each row, the other terms with such a column
-            // are checked for an error, and then each operand is computed with no constant.
-            fix(&mut compute, tree, picked, &fixed);
-            let decision = compute.before_rows(&before);
+        } else if let Some(filter) = self.filter {
+            // Each other `WHERE` computes the terms that SQLite computes before the rows: no
+            // column, or none left with a constant in place of a column. So a table with an
+            // index and no row gives their error too. Two tables or more do so only with such a
+            // column (`fixed_terms`). For each row, the other terms with such a column are
+            // checked for an error, and then each operand of the terms that are not true before
+            // the rows is computed with no constant. Sections `constant_term` and `propagation`
+            // of `docs/sqlite-measurements.md`.
+            let one = picked.len() == 1;
+            let terms = compute::fixed_terms(tree, filter, one);
+            fix(&mut compute, tree, picked, &terms.fixed);
+            let decision = compute.before_rows(&terms.before);
             compute.row.clear();
-            if decision? == Some(false) {
-                more = false;
+            match decision? {
+                Some(false) => more = false,
+                Some(true) if one && !terms.before.is_empty() => others = Some(terms.each),
+                _ => {}
             }
-            checked = rest;
+            checked = terms.checked;
         }
         // The index of the current row of each table. The last table changes fastest.
         let mut at = vec![0; picked.len()];
@@ -1665,10 +1673,11 @@ impl<'a> Plan<'a> {
             if !checked.is_empty() {
                 compute.check_fixed(&checked)?;
             }
-            let keep = match (each, self.filter) {
-                (Some(terms), _) => compute.keeps(terms)?,
-                (None, Some(filter)) => compute.holds(filter)?,
-                (None, None) => true,
+            let keep = match (each, &others, self.filter) {
+                (Some(terms), _, _) => compute.keeps(terms)?,
+                (None, Some(terms), _) => compute.holds_terms(terms)?,
+                (None, None, Some(filter)) => compute.holds(filter)?,
+                (None, None, None) => true,
             };
             if keep {
                 if let Some(groups) = &mut groups {

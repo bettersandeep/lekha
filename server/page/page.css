@@ -66,8 +66,15 @@ header p {
   flex-wrap: wrap;
   gap: 4px 16px;
 }
+/* When the links wrap, their lines have the gap of the paragraphs of the header: 8px, in the place of the 4px above. */
+.links {
+  row-gap: 8px;
+}
+/* The lead wraps each line as far as it fits. text-wrap: pretty made two of its lines end about 25% short at 390px. */
+/* Its last two words stay together with a space that does not break. */
 .lead {
   font-size: 1.125rem;
+  text-wrap: wrap;
 }
 a {
   color: var(--link);
@@ -119,6 +126,10 @@ button:hover {
   color: var(--back);
   font-family: inherit;
   font-weight: 600;
+}
+/* The line under the button "Run" does not touch it. The button is in the paragraph after the box. */
+#sql + p + .hint {
+  margin-top: 8px;
 }
 .source {
   margin-top: 6px;

@@ -31,8 +31,8 @@ index/orderby/1000/slt_good_0.test 11043
 index/orderby_nosort/10/slt_good_14.test 10052
 index/orderby_nosort/100/slt_good_5.test 10142
 index/orderby_nosort/1000/slt_good_1.test 11043
-index/random/10/slt_good_5.test 9524
-index/random/100/slt_good_0.test 9673
+index/random/10/slt_good_5.test 9529
+index/random/100/slt_good_0.test 9678
 index/random/1000/slt_good_4.test 1032
 index/view/10/slt_good_6.test 950
 index/view/100/slt_good_3.test 1052

@@ -16,13 +16,14 @@ Each score names where its numbers come from, with a link:
 - The test files of this repo: "measured at the build of <commit>", a link to the commit of the build. The workflow runs those files at that commit.
 
 The score line has one text size.
-In the lead and the score line, a space that does not break keeps each number with its unit, such as `8&nbsp;GB`, and the last two words together. The rule `text-wrap: pretty` does the same where the browser has it.
+In the lead and the score line, a space that does not break keeps each number with its unit, such as `8&nbsp;GB`, and the last two words together. The rule `text-wrap: pretty` does the same for the score line where the browser has it.
+The lead has `text-wrap: wrap`: each line takes the words that fit. With `pretty`, two lines of the lead of the page of `server/` ended about 25% short of the column at 390 pixels. By an estimate from the count of characters, no line of either lead but the last ends more than 15% short at 390 pixels. A person checks it in a browser.
 
 - At a width of 1100 pixels or more, the page has two columns: "Try it" on the left, the score map and the history on the right.
 - Below 1100 pixels the page is one column in the order of the file.
 - At each width the score map is in a box that is 360 pixels high at most, with its border, and the box scrolls. The keyboard can reach the box. The map keeps its text alternative and its caption.
 - Below 600 pixels the gaps are smaller, and the lead, the line on the factory and the score line have smaller text, so at 390 by 844 pixels the first screen holds the lead, the box of the SQL, "Run" and "Ask the Pi". This is an estimate from the sizes of the text. A person checks the page in a browser at 1280 and at 390 pixels.
-- The two links of the header have a gap of 16 pixels between them, and of 4 pixels when they wrap.
+- The two links of the header have a gap of 16 pixels between them, and of 8 pixels when they wrap, the gap of the other paragraphs of the header.
 
 The workflow `.github/workflows/pages.yml` builds the site and publishes it with GitHub Pages on each push to `main`.
 
@@ -147,13 +148,15 @@ The section has three parts:
 
 - A chart, as an inline SVG: one step for each merge, with the pass count as the height.
   A large full diamond is a merge that raised the score, and a small open circle is a merge that did not.
+  A diamond is 12 pixels high at each width, and a circle is 6 pixels at most with its line, so the diamond is the larger mark also at 6 pixels for each merge, where it is 4 pixels wide.
   A full square is a merge with `measure_changed`: it added a test file to the measure, so more records are counted.
   It is a square also when the pass count went up, and it does not count in the sentence that says how many merges raised the score.
   The text below the chart explains the square.
   Each mark has the pull request, its title and its pass count as a `<title>` and as an `aria-label`.
   For a square, that text also says that the merge added a test file to the measure.
   `site.js` draws the chart for the width of the page, and draws it again when the width changes.
-  Each merge has 6 pixels of width at least, and each mark is small enough for a gap of 2 pixels to the next mark. When the merges need more width than the page has, as at 390 pixels, the chart keeps that width and its box scrolls sideways. The keyboard can reach the box.
+  Each merge has 6 pixels of width at least, and each mark is narrow enough for a gap of 2 pixels to the next mark. When the merges need more width than the page has, as at 390 pixels, the chart keeps that width and its box scrolls sideways. The keyboard can reach the box.
+  The box opens scrolled to its end, so the newest merge is in view. When the chart is wider than its box, a line under it says that it scrolls sideways. The border is on the box, not on the chart, so the box has its whole border at each width.
   The labels of the counts end 10 pixels left of the chart, so they do not touch the first mark.
 - A table with one row for each day of `challenges.json`.
   Its last column is the pass count after the newest pull request of that day that is in `journey.json`.
@@ -201,7 +204,7 @@ The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other 
 
 A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
 An error is a box with a thick left border in the colour of an error, so it does not look like a result.
-One line below the buttons says that "Ask the Pi" runs the script on a Raspberry Pi. It has 40 characters at most, so it fits one line at 390 pixels.
+One line below the buttons says that "Ask the Pi" runs the script on a Raspberry Pi. It has 40 characters at most, so it fits one line at 390 pixels. It has a gap of 8 pixels to the buttons.
 "Ask the Pi" is next to "Run", with the same style: the same fill, border, size and weight. A rule of their paragraph sets a gap of 12 pixels between them.
 
 Below each answer, one line says who answered, the time of the engine, and the time of the whole run or request, in one form for both:
@@ -209,7 +212,7 @@ Below each answer, one line says who answered, the time of the engine, and the t
 - After "Ask the Pi": "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182.4 ms." The time of the engine is the header `Server-Timing: engine;dur=<ms>` of the Pi, which `server/README.md` describes, with its 3 decimals. The server sends `Access-Control-Expose-Headers: Server-Timing`, so the page can read it. Without the header, the line has only the time of the whole request.
 - After "Run": "Answered by your browser. The engine took 0.1 ms. The whole run took 0.4 ms." The time of the engine is the call of `run` of `lekha.wasm` alone: from the start of the script to the end of its last statement, as on the Pi. It does not count the copy of the script, the new database, the JSON of the answer or the warm-up. The whole run also counts the load of the engine and the warm-up on the first run.
 - The warm-up: the first call of a new instance of the module is slow, because the browser prepares its code on the first use. So a new instance runs the script once with no time, and the answer and its time come from a second run. A trap makes a new instance, so the run after a trap is warmed again. A later script that reaches code of the engine that no run before it reached can still count the preparation of that code.
-- A time of the browser has 1 decimal: the clock of the browser moves in steps of 0.1 ms or more, so a short script can show `0.0 ms`. The Pi measures with the clock of the server, and its time has 3 decimals.
+- A time of the browser has 1 decimal: the clock of the browser moves in steps of 0.1 ms or more. A time that reads `0.0` was under one step, so the line says "under 0.1 ms" for it: "The engine took under 0.1 ms." The Pi measures with the clock of the server, and its time has 3 decimals, also `0.000`.
 - The whole time is never shown lower than the time of the engine of the same answer. When the step of the clock makes it measure lower, the page shows the time of the engine, rounded up to 1 decimal.
 - A space that does not break is between each number and `ms`, so a number never ends a line without its unit.
 Ctrl or Cmd + Enter also runs. The button "Run" says so in its `title`, and in `aria-keyshortcuts` for a screen reader.

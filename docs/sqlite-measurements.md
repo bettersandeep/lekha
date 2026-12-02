@@ -1057,6 +1057,176 @@ Known differences, each one an error here and never a value that SQLite does not
   computes the term `column = constant` first: SQLite gives no row for
   `SELECT t.a FROM t, u WHERE t.a = 7 AND P7` with `t.` in front of each column.
 
+## constant_term
+
+In `src/select/compute.rs`, with `fixed_terms`, `OtherTerms`, `Compute::holds_terms` and
+`Plan::run` in `src/select/tables.rs`. Ticket #231. A term of a `WHERE` that reads no column of a
+row is computed one time before the first row, on each plan of one table, also when the table
+has no row.
+
+Measured on SQLite 3.46.1 with `yt sqlite` on 2 Dec 2026. `X` is `abs(-9223372036854775807 - 1)`.
+Each table is `(a INTEGER, b INTEGER, c INTEGER)`: `t` with no row and no index, `ti` with no row
+and `CREATE INDEX ib ON ti(b)`, `ta` with no row and `CREATE INDEX ia ON ta(a)`, `r` with the
+rows `(1, 10, 100)` and `(2, 20, 200)` and no index, and `ri` with the same rows and an index on
+`b`.
+
+The term alone, and in `AND`, `NOT`, `IN` and `BETWEEN`, on each of `t`, `ti` and `ta`:
+- `SELECT a FROM <table> WHERE X`, `... WHERE (NOT X)` and `... WHERE (X IN (20))` give
+  "integer overflow" on `t`, `ti` and `ta`.
+- `SELECT a FROM ti WHERE a = 1 AND X`, `SELECT a FROM ta WHERE a = 1 AND X` (the index reads
+  `a`), `SELECT a FROM ta WHERE X AND a = 1`, `SELECT a FROM ti WHERE b = 1 AND X` (the index
+  reads `b`), `SELECT a FROM ti WHERE X AND b = 1`, `SELECT a FROM ti WHERE 1 AND NOT X` and
+  `SELECT a FROM ti WHERE X AND 1 = 2` give "integer overflow".
+- `SELECT a FROM ti WHERE 1 = 2 AND X` and `SELECT a FROM ti WHERE b = 1 AND 1 = 2 AND X` give no
+  row: the terms with no column are computed in their order, up to the first that is false.
+- `SELECT a FROM ti WHERE 20 IN (X)`, `... 20 IN (1, X)` and `... 20 IN (20, 2, X)` give
+  "integer overflow", and `... 20 IN (20, X)` gives no row (the section `Parser::in_list`).
+- `SELECT a FROM ti WHERE X BETWEEN 1 AND 2`, `... 5 BETWEEN 1 AND X`, `... 5 BETWEEN X AND 9`
+  and `SELECT a FROM t WHERE X BETWEEN 1 AND 2` give "integer overflow", and
+  `... 5 BETWEEN 9 AND X` on `t` and on `ti` gives no row.
+- `SELECT count(*) FROM t WHERE X`, `SELECT count(*) FROM ti WHERE X` and
+  `SELECT count(*) FROM ta WHERE a = 1 AND X` give "integer overflow".
+- With `GROUP BY b`, `ORDER BY b`, `LIMIT 1` and `DISTINCT` on `ti` the `WHERE X` gives
+  "integer overflow", and with `LIMIT 0` no row. `SELECT EXISTS (SELECT 1 FROM ti WHERE X)` gives
+  "integer overflow".
+In `OR`:
+- `SELECT a FROM ti WHERE 0 OR X` gives "integer overflow", and `... 1 OR X` gives no row.
+- `SELECT a FROM ti WHERE a = 1 OR X`, `... b = 1 OR X` and `... X OR b = 1` give no row: that
+  term has a column, so it is computed with the rows, and the table has none. With rows,
+  `SELECT a FROM ri WHERE b = 10 OR X` and `... X OR b = 10` give "integer overflow".
+- `SELECT a FROM ti WHERE X OR 1` and `SELECT a FROM t WHERE X OR 1` give no row: the section
+  `always`.
+A constant in the `SELECT` list is computed for each row: `SELECT X FROM t`, `SELECT X FROM ti`
+and `SELECT X FROM ta WHERE a = 1` give no row, `SELECT a, X FROM ri WHERE b = 99` gives no row,
+and `SELECT a, X FROM ri WHERE b = 10` gives "integer overflow".
+With rows: `SELECT a FROM ri WHERE b = 10 AND X` and `SELECT count(*) FROM ri WHERE X` give
+"integer overflow", `SELECT a FROM ri WHERE b > 0 AND 1 = 1` gives `1, 2`,
+`SELECT a FROM ri WHERE b = 10 AND (1 OR X)` and `... b = 10 AND 5 NOT BETWEEN 9 AND X` give `1`,
+and `... b = 10 AND NOT (1 OR X)` and `... b = 10 AND 20 NOT IN (20, X)` give no row.
+With a constant in place of a column (the section `propagation`):
+`SELECT a FROM ta WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))` gives "integer overflow",
+and `SELECT a FROM ri WHERE a = 1 AND abs(-9223372036854775807 - (a = 7))` gives `1`.
+A term with a subquery is computed with the rows, and the term with no column before it:
+- `SELECT a FROM ti WHERE (SELECT 0) AND X`, `SELECT a FROM t WHERE (SELECT 0) AND X`,
+  `... X AND (SELECT 0)`, `... (SELECT 1) AND X`, `... a IN (SELECT 1) AND X` and
+  `... EXISTS (SELECT 1) AND X` give "integer overflow".
+- `SELECT a FROM ti WHERE (SELECT X)` gives no row, `SELECT a FROM ri WHERE (SELECT X)` gives
+  "integer overflow", `SELECT a FROM ri WHERE 1 = 2 AND (SELECT X)` gives no row, and
+  `SELECT a FROM ri WHERE (SELECT 0) AND (SELECT X)` gives no row.
+A term with `changes()` is computed with the rows: after `INSERT INTO r VALUES (1, 10, 100), (2,
+20, 200)`, `SELECT a FROM r WHERE changes() = 0 AND X` gives "integer overflow" and
+`SELECT a FROM r WHERE changes() = 2 AND a = 1` gives `1`. With `changes()` at 1,
+`SELECT a FROM r WHERE changes() = 0 AND X` on the table `r` and on `ri` gives "integer overflow".
+An overflow of `+` is a real number in SQLite: `SELECT a FROM ti WHERE 9223372036854775807 + 1 < 0
+AND X` and the same on `t` give no row, and `SELECT a FROM ri WHERE 9223372036854775807 + 1 > 0 AND
+b = 10` and `... b = 10 AND 9223372036854775807 + 1 > 0` give `1`.
+
+A column of the query around a subquery is a constant there, measured on 2 Dec 2026 for finding 2
+of the review of ticket #231. With a table `o(x INTEGER)` with the row 1, and `X1` as
+`abs(-9223372036854775807 - (o.x = 1))`:
+- `SELECT (SELECT 1 FROM t WHERE o.x + X) FROM o`, the same with `ti`,
+  `SELECT (SELECT 1 FROM ti WHERE X) FROM o`, `... WHERE X1`, `... WHERE NOT X1`,
+  `... WHERE o.x IN (X)`, `... WHERE o.x BETWEEN 0 AND X`, `... WHERE X AND o.x = 2`,
+  `SELECT (SELECT 1 FROM ri WHERE b = 99 AND X1) FROM o`,
+  `SELECT (SELECT count(*) FROM ti WHERE X1) FROM o`,
+  `SELECT EXISTS (SELECT 1 FROM ti WHERE X1) FROM o`,
+  `SELECT x FROM o WHERE EXISTS (SELECT 1 FROM ti WHERE X1)`,
+  `SELECT x FROM o WHERE x IN (SELECT a FROM ti WHERE X1)` and
+  `SELECT (SELECT 1 FROM ti WHERE (SELECT 0) AND X1) FROM o` give "integer overflow".
+- `SELECT (SELECT 1 FROM ti WHERE abs(-9223372036854775807 - (o.x = 2))) FROM o`,
+  `... WHERE o.x = 2 AND X` on `ti` and on `t`, `... WHERE o.x BETWEEN 5 AND X`,
+  `... WHERE b = 1 OR X1` and `... WHERE X1 OR 1` give `NULL`.
+- `SELECT (SELECT a FROM ri WHERE b = 10 AND o.x = 1) FROM o` gives `1`, and the same with
+  `o.x = 2` gives `NULL`. `SELECT (SELECT 1 FROM ri WHERE b = 10 OR X1) FROM o` gives `1`.
+- After `DELETE FROM o`, `SELECT (SELECT 1 FROM ti WHERE X1) FROM o` gives no row.
+
+Measured, and not built by ticket #231 (see the known differences below):
+- Two tables: `SELECT t.a FROM t, ti WHERE X` and
+  `SELECT ri.a FROM ri, r WHERE ri.b = r.b AND X` give "integer overflow".
+- `DELETE FROM ti WHERE X`, `DELETE FROM ta WHERE a = 1 AND X`, `UPDATE ti SET a = 1 WHERE X` and
+  `UPDATE t SET a = 1 WHERE X` give "integer overflow".
+- `SELECT a FROM r GROUP BY a HAVING X OR 1` gives `1, 2`.
+
+The engine follows this for a `SELECT` on one table. On a table with no index the order of the
+terms is known (the section `where_terms`). On each other table, `fixed_terms` gives the terms
+with no column, or none left after `propagation`, and `Compute::before_rows` computes them one
+time before the rows, in their order: an error is the error of the statement, and a term that is
+false keeps no row. When they are true, `Compute::holds_terms` computes the other terms for each
+row, so a term such as `X OR 1` is not computed again with each operand. `constant_term` leaves out
+a term with `changes()`, on each plan. Before ticket #231 a table with an index computed these
+terms only for each row, so a table with no row gave no row, and `count(*)` gave 0.
+In a subquery on one table, `fixed_terms` counts a column of the query around it as a constant,
+so its term comes before the rows of the subquery, for each row of the query around it. Before
+finding 2 of the review of ticket #231, `SELECT (SELECT 1 FROM t WHERE o.x + X) FROM o` and the
+same with `ti` gave `NULL`. The unit test
+`term_with_a_column_of_the_query_around_is_computed_before_the_rows` has the statements above.
+Known differences, measured here on 2 Dec 2026 with the same statements:
+- An error here where SQLite gives a value, because a term with an overflow that is a real
+  number in SQLite has no value here: `SELECT a FROM ti WHERE 9223372036854775807 + 1 < 0 AND X`
+  and the same on `t` give "integer overflow" here, and so do
+  `SELECT a FROM ri WHERE 9223372036854775807 + 1 > 0 AND b = 10` and
+  `... b = 10 AND 9223372036854775807 + 1 > 0`, where SQLite gives `1`.
+- An error here where SQLite gives no row: `SELECT a FROM ri WHERE (SELECT 0) AND (SELECT X)`.
+  A table with an index computes each operand of the `WHERE` for each row (`Compute::holds`).
+- On two tables or more, a term with no column is computed before the rows only with a column of
+  `propagation`, as before ticket #231. So `SELECT t.a FROM t, ti WHERE X` gives no row here,
+  where SQLite gives "integer overflow": a value where SQLite gives an error. With rows each row
+  computes it: `SELECT ri.a FROM ri, r WHERE ri.b = r.b AND X` gives "integer overflow" here
+  too. The unit test `engine_time_counts_the_script` of `server/src/lib.rs` needs the engine to
+  read the 100,000 row combinations of `SELECT 1 FROM d, d, d, d, d WHERE 0`, and SQLite reads
+  none, so that test changes with the rule for two tables.
+- `SELECT x FROM o WHERE x IN (SELECT a FROM ti WHERE X1)` gives "no such column: o.x" here:
+  this engine has no column of the query around in an `IN (SELECT ...)`.
+- `SELECT (SELECT 1 FROM ri WHERE b = 10 OR X1) FROM o` gives "integer overflow" here, where
+  SQLite gives `1`: a table with an index computes each operand of the `OR` (`Compute::holds`).
+- A `DELETE` and an `UPDATE` on a table with an index compute each term for each row:
+  `DELETE FROM ti WHERE X`, `DELETE FROM ta WHERE a = 1 AND X` and `UPDATE ti SET a = 1 WHERE X`
+  remove and change no row here, a value where SQLite gives "integer overflow".
+  `UPDATE t SET a = 1 WHERE X` gives "integer overflow" here, and a `DELETE` on a table with no
+  index follows the section `where_terms`.
+- A `HAVING` computes each operand: `SELECT a FROM r GROUP BY a HAVING X OR 1` gives "integer
+  overflow" here.
+
+## always
+
+In `src/select/compute.rs`, for `Compute::decide`. Ticket #231. In a condition (a term of a
+`WHERE`, a `WHEN` of a `CASE`) SQLite replaces an `OR` with an operand that is an integer literal
+that is not 0 with that literal, and an `AND` with an operand that is the literal 0 with 0, after
+it replaced its operands the same way. Then the other operand is not computed. The `AND`s at the
+top of a `WHERE` are terms first (the section `where_terms`), so this is for an `AND` inside a term.
+
+Measured on SQLite 3.46.1 with `yt sqlite` on 2 Dec 2026, with `X`, `t`, `ti`, `r` and `ri` of the
+section `constant_term`:
+- `SELECT a FROM r WHERE X OR 1`, `SELECT a FROM ri WHERE X OR 1`, `... X OR 2`, `... X OR (1)`,
+  `... X OR (2 OR 1)`, `... X OR (X OR 1)`, `... a = 1 OR X OR 1`, `... X BETWEEN 1 AND 2 OR 1`
+  and `SELECT a FROM ri WHERE X OR (1 AND 2)` give `1, 2`, and `SELECT a FROM t WHERE X OR 1` and
+  `SELECT a FROM ti WHERE X OR 1` give no row.
+- `SELECT a FROM r WHERE (X OR 1) AND a = 1`, `... a = 1 AND (X OR 1)` and
+  `SELECT a FROM ri WHERE (X OR 1) AND a = 1` give `1`.
+- `SELECT a FROM r WHERE NOT (X OR 1)` gives no row, and `... NOT (X AND 0)`,
+  `... NOT (X AND (0 OR 0))`, `SELECT a FROM ri WHERE NOT (X AND (0 OR 0))` and
+  `... NOT (X AND (1 AND 0 OR 0))` give `1, 2`.
+- `SELECT a FROM r WHERE a = 1 OR (X AND (0 OR 0))`, the same on `ri`, and
+  `SELECT a FROM r WHERE (X AND (0 OR 0)) OR a = 1` give `1`.
+- `SELECT CASE WHEN X OR 1 THEN 1 ELSE 2 END` gives `1`, `SELECT CASE WHEN X AND (0 OR 0) THEN 1
+  ELSE 2 END` gives `2`, and `SELECT a FROM r WHERE CASE WHEN X OR (1 AND 2) THEN 1 END` gives
+  `1, 2`.
+- `DELETE FROM r WHERE X OR 1` removes each row.
+Not an integer literal that is not 0, so `X` is computed and gives "integer overflow":
+`... X OR 1 = 1`, `... X OR -1`, `... X OR 1.5`, `... X OR 0`, `... X OR NULL`, `... X AND 1`,
+`... X OR a = 1` and `SELECT a FROM ri WHERE X OR (0 OR 0)`. `SELECT a FROM r WHERE X OR TRUE`
+gives `1, 2`, and this engine has no `TRUE`.
+`X AND (0 OR 0)` at the top is two terms: `SELECT a FROM r WHERE X AND (0 OR 0)`, the same on
+`ri` and on `t` give "integer overflow".
+Outside a condition SQLite computes each operand: `SELECT X OR 1` gives "integer overflow".
+
+`Compute::decide` follows this: an `OR` whose right operand `always` finds true is true, and an
+`AND` whose right operand it finds false is false, with no other operand computed. A left operand
+that is an integer literal decides as before. Known difference: a `WHERE` that `Compute::holds`
+computes (two tables or more, an `UPDATE`, a `DELETE` on a table with an index, a `HAVING`)
+computes each operand, so `SELECT a FROM ri WHERE a = 1 OR (X AND (0 OR 0))` gives
+"integer overflow" here, where SQLite gives `1`.
+
 ## Plan::run
 
 In `src/select/tables.rs`. The rule of `Need::Presence`, the value of the parameter `need`

@@ -5018,6 +5018,214 @@ the section `insert_order_known` measured `INSERT OR FAIL INTO u SELECT b + 20, 
 "UNIQUE constraint failed: u.a" with the rows 25 and 27 in `u`. The test of that part is not
 one that ticket #209 may change, so the error stays.
 
+## lookup
+
+In `src/select/scan.rs`: `lookup`, `lookup_term`, `equal_or_in` and `in_order`, with
+`Table::firsts`, `key_order_of` and `Plan::run` in `src/select/tables.rs`, and
+`Compute::probe`. Ticket #266, the first part of #169. Measured with `yt sqlite` on SQLite
+3.46.1, on 2 Dec 2026, before the code of this section. Each file has
+`strftime('%Y-%m-%d %H:%M:%S', 'now')` as its first line: `.yt/eqp.sql` (12:56:54 UTC),
+`.yt/cases.sql` (13:02:26), `.yt/cases2.sql` (13:03:21) and `.yt/upkeep.sql` (13:07:24).
+
+The question: when does SQLite read only the rows of `<column> = <constant>` or
+`<column> IN ( <constants> )`, and does it then give an error that a row outside them would
+give? A lookup here reads fewer rows than a scan, so it must not leave out a row that SQLite
+reads.
+
+### Which term SQLite reads with
+
+`EXPLAIN QUERY PLAN`, file `.yt/eqp.sql`, on `t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER,
+d INTEGER)` with `CREATE INDEX tb ON t(b)` and `CREATE UNIQUE INDEX tc ON t(c)`:
+
+| `SELECT d FROM t WHERE ...` | Plan |
+|---|---|
+| `a = 2`, `2 = a`, `a == 2`, `a = -2`, `a = 1 + 1`, `a = 2.0`, `a = 2.5`, `a = NULL` | `SEARCH t USING INTEGER PRIMARY KEY (rowid=?)` |
+| `a = 2 AND b = 7`, `b = 7 AND a = 2`, `a = 2 AND c = 7`, `c = 7 AND a = 2`, `a = 2 AND b IN (1, 2)`, `a = 2 AND b = 7 AND c = 8`, `a = 2 AND b > 7`, `a = 2 AND (b = 7 OR c = 8)` | `SEARCH t USING INTEGER PRIMARY KEY (rowid=?)` |
+| `a IN (1, 2, 3)`, `a IN (1, 2, 3) AND b = 7`, `b = 7 AND a IN (1, 2)` | `SEARCH t USING INTEGER PRIMARY KEY (rowid=?)` |
+| `a IN (1, 2, ..., 20) AND b = 7` | `SEARCH t USING INDEX tb (b=? AND rowid=?)` |
+| `b = 7`, `b = NULL`, `b = 2.5`, `b IN (1, 2)`, `b = 7 AND d > 0`, `b = 7 AND c > 8` | `SEARCH t USING INDEX tb (b=?)` |
+| `b = 7 AND a > 1` | `SEARCH t USING INDEX tb (b=? AND rowid>?)` |
+| `b = 7 AND c = 8`, `c = 7` | `SEARCH t USING INDEX tc (c=?)` |
+
+`UPDATE t SET d = 5 WHERE a = 2` and `WHERE a IN (1, 2)`, and `DELETE FROM t WHERE a = 2`,
+read `(rowid=?)`; `UPDATE t SET d = 5 WHERE b = 2`, `DELETE FROM t WHERE b = 2` and
+`DELETE FROM t WHERE b IN (1, 2) AND d > 0` read `INDEX tb (b=?)`.
+
+So an `=` on the key wins over each other term, also an `=` on a unique index. An `=` or `IN`
+on the column of an index is read when no other term names a column of an index or the key:
+with `b = 7 AND c = 8` SQLite reads the rows of `c`, and with `b = 7 AND a IN (1, 2)` those
+of the key.
+
+### Errors on rows that SQLite does not read
+
+The same table with the rows `(1, 1, 1, 1), (2, 2, 2, 2), (3, 1, 3, -9223372036854775808)`.
+`abs(-9223372036854775808)` is the error `integer overflow`, so a statement gives it when
+SQLite computes `abs(d)` on the third row. File `.yt/eqp.sql`, and the same statements on a
+table `r` of the same form in `.yt/cases.sql`:
+
+| `SELECT a FROM t WHERE abs(d) > 0 AND ...` | SQLite |
+|---|---|
+| `a = 1`, also with `abs(d) > 0` after it | `1` |
+| `a = 3` | `integer overflow` |
+| `a = NULL`, `a = 1.5` | no row |
+| `a = 1.0` | `1` |
+| `a IN (1, 2)`, `a IN (1, NULL, 2.5, 2.0)` | `1`, `2` |
+| `b = 2`, `b = 2.0`, `b IN (2, 5)` | `2` |
+| `b = 1` | `integer overflow` |
+| `b = NULL`, `b = 2.5` | no row |
+| `a = 1 AND b = 2`, `a = 2 AND b = 1`, `a = 2 AND c = 3` | no row |
+| `a IN (1, 2) AND b = 1` | `1` |
+| `b = 2 AND c = 3` | `integer overflow` |
+
+`UPDATE t SET b = 9 WHERE abs(d) > 0 AND a = 2` and `UPDATE t SET b = 8 WHERE abs(d) > 0 AND
+b = 9` change the second row with no error, `DELETE FROM t WHERE abs(d) > 0 AND a = 2` and
+`... AND b = 5` work, and `DELETE FROM t WHERE abs(d) > 0 AND b = 1` and `UPDATE r SET d = d + 1
+WHERE abs(d) > 0 AND b = 1` are `integer overflow`.
+
+So SQLite computes the other terms on the rows of the term that it reads with, and on no other
+row: the error of the third row comes only when the plan reads that row. `b = 2 AND c = 3`
+reads the row of `c = 3`, the third one, so a lookup by `b` there would miss its error.
+
+### The rows of each type
+
+File `.yt/cases.sql`, `k(a INTEGER PRIMARY KEY, b INTEGER, d INTEGER)` with `CREATE INDEX kb ON
+k(b)` and the rows `(5, 1, 10), (2, 1, 20), (9, NULL, 30), (7, 3, 40), (1, 1, 50), (4, 2, 60)`
+in this order:
+- `SELECT d FROM k WHERE a = 7`, `7 = a`, `a == 7`, `a = 7.0`, `a = 3 + 4`, `a = -(-7)` give
+  `40`, also with `AND d < 45`; `a = 7.5`, `a = NULL`, `a = 100`, `a = 9223372036854775807`,
+  `a = 9223372036854775808.0` and `a = 7 AND d > 45` give no row.
+- `SELECT a, d FROM k WHERE a IN (9, 1, 5, 9, NULL, 2.5, 4.0)` gives `(1,50), (4,60), (5,10),
+  (9,30)`: the order of the key.
+- `SELECT d FROM k WHERE b = 1`, `1 = b` and `b = 1.0` give `50, 20, 10`: the order of the key.
+  `b = 1.5` and `b = NULL` give no row.
+- `SELECT a FROM k WHERE b IN (3, 1, NULL)` gives `1, 2, 5, 7`: the order of the index.
+  `SELECT a, d FROM k WHERE b IN (2, 3) AND d > 45` gives `(4,60)`.
+- `SELECT a FROM k WHERE b = 1 LIMIT 2` gives `1, 2`, with `OFFSET 1` `2, 5`, and with
+  `ORDER BY d` and no `LIMIT` `5, 2, 1`. `SELECT count(*), sum(d) FROM k WHERE b = 1` gives
+  `3, 80`, `SELECT count(*) FROM k WHERE a = 100` gives `0`, `SELECT b, count(*) FROM k WHERE b
+  IN (1, 2) GROUP BY b` gives `(1,3), (2,1)`, and `SELECT DISTINCT b FROM k WHERE a IN (1, 2,
+  4)` gives `1, 2`.
+- `a = 1 AND b = 3`, `a = 1 AND a = 2` and `a = 2 AND 1 = 0` give no row, `a = 2 AND 1 = 1`
+  gives `2`, `SELECT (SELECT d FROM k WHERE a = 4), (SELECT count(*) FROM k WHERE b = 1)` gives
+  `60, 3`, and `SELECT a FROM k AS x WHERE x.a = 4` gives `4`.
+- An index on a `FLOAT` column, `f(a INTEGER PRIMARY KEY, v FLOAT, w INTEGER)` with the rows
+  `(3, 2.0, 1), (1, 2.5, 2), (2, 2, 3), (4, NULL, 4)`: `SELECT a, v FROM f WHERE v = 2` gives
+  `(2,2.0), (3,2.0)`, `v = 2.5` gives `(1,2.5)`, `v IN (2.5, 2)` gives `(2,2.0), (3,2.0),
+  (1,2.5)`, and `v = NULL` gives no row.
+
+File `.yt/cases2.sql`:
+- `u(a INTEGER PRIMARY KEY, b INTEGER)` with `CREATE INDEX ub ON u(b)` and the rows `(4, 1), (2,
+  1), (3, 2), (1, 1)`: `UPDATE u SET a = a + 100 WHERE a IN (2, 3)` leaves `(1,1), (4,1),
+  (102,1), (103,2)`, `UPDATE u SET b = b + 10 WHERE b = 1` then changes three rows, `DELETE FROM
+  u WHERE a = 103` removes one, and `DELETE FROM u WHERE b IN (11, 7)` the other three.
+- `x(a INTEGER PRIMARY KEY, t TEXT)` with `(1, 'p'), (2, NULL), (3, 'q')`: `SELECT a FROM x
+  WHERE t IS NULL AND a = 2` gives `2`, and `SELECT t FROM x WHERE a = 3` gives `'q'`.
+- `n(b INTEGER, c INTEGER)` with no key, `CREATE INDEX nb ON n(b)` and the rows `(3, 1), (1, 2),
+  (3, 3), (NULL, 4), (2, 5)`: `SELECT c FROM n WHERE b = 3` gives `1, 3`, `SELECT c FROM n WHERE
+  b IN (2, 3) ORDER BY c DESC` gives `5, 3, 1`, and after `DELETE FROM n WHERE b = 3`, `SELECT c
+  FROM n ORDER BY c` gives `2, 4, 5`.
+
+File `.yt/upkeep.sql`: the rows that `SELECT ... WHERE <column> = <constant>` finds after each
+change of the rows and of the indexes, on `u(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)` with
+an index on `b` and a unique index on `c`, on `n` above, and on `q(b INTEGER, c INTEGER)` with an
+index on `b` and a unique index on `c`: `UPDATE` of `b` and of the key, `REPLACE`, `INSERT OR
+REPLACE` that removes another row, `DELETE`, `ROLLBACK` of a `DELETE`, of an `UPDATE`, of an
+`INSERT` and of a `DROP INDEX`, `DROP INDEX` and `CREATE INDEX ... DESC`, a `DELETE` that moves
+the rows of `n`, and `UPDATE OR REPLACE`. `lookup_finds_the_rows_of_now_after_each_change` in
+`src/select/scan/tests.rs` has each statement and its rows.
+
+### The real value -2^63
+
+Measured after finding 4 of the local review, with `yt sqlite` on SQLite 3.46.1, on 2 Dec 2026:
+`.yt/min.sql` (13:28:14 UTC), `.yt/min2.sql` (13:28:42), `.yt/min3.sql` (13:29:20) and
+`.yt/min4.sql` (13:32:02). `m(a INTEGER PRIMARY KEY, b INTEGER)` with `CREATE INDEX mb ON m(b)`
+and the rows `(-9223372036854775807 - 1, -9223372036854775807 - 1), (2251799813685248, 2), (7,
+3)`, in `.yt/min3.sql` with the literal and in `.yt/min4.sql` with arithmetic, which the engine
+takes (it takes no real literal of more than 15 digits):
+
+| `SELECT b FROM m WHERE ...` | SQLite |
+|---|---|
+| `a = -9223372036854775808.0`, `-9223372036854775808.0 = a`, `a = -9223372036854775807 - 1.0`, `-4611686018427387904 * 2.0 = a` | no row |
+| `a = -9223372036854775807 - 1` | `-9223372036854775808` |
+| `a IN (-9223372036854775808.0, 7)`, `a IN (-9223372036854775807 - 1.0, 7)` | `3` |
+| `+a = -9223372036854775808.0`, `+a = -9223372036854775807 - 1.0` | `-9223372036854775808` |
+| `a = 2251799813685248.0`, `a = 2251799813685248 * 1.0` | `2` |
+| `a = 9223372036854775807.0`, `a = 9223372036854775807 * 1.0` | no row |
+
+`SELECT count(*) FROM m WHERE a = -9223372036854775808.0` and `... a = -9223372036854775807 -
+1.0` give `0`, and `SELECT a FROM m WHERE b = -9223372036854775808.0` and `... b =
+-9223372036854775807 - 1.0` give `-9223372036854775808`. In `.yt/min2.sql` the whole reals
+2^51 - 1, 2^51, -2^51, -2^51 - 1, 2^52, 2^53, `0.0`, `-0.0` and `7.0` each find their row by the
+key, also with `a == ...`, `... = a`, arithmetic and `IN`, and in `.yt/min.sql` an index on an
+`INTEGER` or a `FLOAT` column finds the integer -2^63 and the real -2^63 with each of the two.
+`EXPLAIN QUERY PLAN` of `a = -9223372036854775808.0` is `SEARCH m USING INTEGER PRIMARY KEY
+(rowid=?)`.
+
+So a read by the key finds no row for the real -2^63, where `=` on a scan (`+a`) is 1 for the
+row of the integer -2^63. Each other value finds by the key the rows that `=` finds.
+
+### Here
+
+`scan::lookup_term` takes a term of the `AND`s at the top of the `WHERE` of a `SELECT` with one
+table in its `FROM`, also a subquery and the `SELECT` of an `INSERT`. The constants are numbers,
+NULL, `+`, `-` and arithmetic, as in the section `mod scan`. It takes:
+- the one term that names the key, when it is `<key> = <constant>`: SQLite reads `rowid=?` with
+  each other term above;
+- else the one term that names a column of an index or the key, when it is `=` or `IN` on the
+  key, or on the first column of an index of an `INTEGER` or `FLOAT` column. A term with a
+  subquery that names such a column, or with `IN ( <select> )`, names it here.
+
+Each other form reads each row as before: two terms on such columns with no `=` on the key
+(`b = 7 AND c = 8` reads the index on `c` in SQLite, `b = 7 AND a IN (1, 2)` the key, and
+`a IN (1, ..., 20) AND b = 7` the index on `b`), an index on a `TEXT` column (SQLite compares
+its values as text), an index whose first column is not the column of the term, and a constant
+whose value is an error here (`Compute::probe`), for example an integer overflow (the section
+`Deferred::computed`). `a IN (1, 2) AND b = 1` above is then the error of the third row here,
+where SQLite gives `1`.
+
+A value finds its rows by its `Key` (the section `Key`): one lookup in `Table::keys` for the key
+and in `Table::firsts` for an index. Two values have the same `Key` exactly when `=` gives 1 for
+them, so the rows are the rows where the term is true: a NULL finds none, `7.0` finds the key
+`7`, and `7.5` none. On the key the real -2^63 finds none, as in SQLite above, and on an index it
+finds the rows of -2^63. The debug build checks each lookup against a read of each row. The
+statement then computes its whole `WHERE` on those rows as before, so the rows that it keeps
+are the rows that a scan keeps, and the rows that it leaves out are rows that SQLite does not
+read either. A row comes in the order in which the engine reads it with no lookup: where the
+order is seen (the section `mod scan`) the order of `reads`, of the index for `Read::Index` and
+if not of the key, and with no such order the order of the places. So each order rule of ticket
+#209 holds as before.
+
+An `UPDATE` and a `DELETE` read each row as before. SQLite reads them by the key and by an index
+too (the plans and the errors above), and the engine would give its answers there. Two tests
+that the ticket does not let change hold the work of before: `DELETE FROM k WHERE a = 3` is 15
+units in `work_limit_counts_rows_operators_keys_and_undo_entries` in `src/lib.rs`, with the 3
+rows of the table read and compared, and `DELETE FROM t WHERE c IS NULL AND pk = 9` is the
+error of the text of a row that is not `pk = 9` in `delete_with_an_error_removes_no_row` in
+`src/select/remove/tests.rs`.
+
+The limits count the rows that a lookup reads: each row is one row combination of a `SELECT`
+and one unit of the work limit, and the sort of the rows in the order of the key or the index is
+one unit for each of them, in place of one for each row of the table. 200 lookups by key on a
+table of 20,000 rows read 200 rows, and their work is 600 units:
+`two_hundred_lookups_by_key_read_two_hundred_rows` in `src/select/scan/tests.rs`. The keys of
+`Table::firsts` are kept by `Table::place_row`, `Table::unplace_row` and
+`Table::replace_places`, with the keys of the primary key and of the unique indexes. Their
+upkeep is not counted as a unit of the work limit.
+
+The tests of this section, each in `src/select/scan/tests.rs`:
+- `lookup_by_the_key_gives_the_rows_of_sqlite_for_each_type`: the rows of `=` and `IN` on the
+  key, with each type of constant.
+- `lookup_by_an_index_gives_the_rows_of_sqlite_in_its_order`: the rows of `=` and `IN` on an
+  index of an `INTEGER` and of a `FLOAT` column and of a table with no key, in their order.
+- `lookup_reads_no_row_that_sqlite_does_not_read`: the errors of the rows that SQLite reads, and
+  no error of a row that it does not read.
+- `lookup_finds_the_rows_of_now_after_each_change`: `Table::firsts` after each change.
+- `two_hundred_lookups_by_key_read_two_hundred_rows`: 200 rows, not 4,000,000, by the work
+  counter.
+- `limits_count_the_rows_that_a_lookup_reads`: the work limit and the limit of row combinations.
+- `lookup_by_the_key_finds_no_row_for_the_real_minus_two_to_the_63`: the section "The real value
+  -2^63".
+
 ## mod changes
 
 In `src/select/changes.rs` (ticket #158). The source is

@@ -10,7 +10,7 @@
 //! `WHERE` for each row combination, with the module `compute`.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::aggregate;
@@ -69,20 +69,28 @@ pub struct Table {
     /// key of a unique index, and no key for an index that is not unique. The module
     /// `conflict` finds the row that a new row clashes with by one lookup here.
     pub(super) places: Vec<Places>,
+    /// For each index of `indexes`, in the same order: the places in `rows` of the rows with
+    /// each value of the first column of the index, with no entry for NULL. The module `scan`
+    /// finds the rows of `<column> = <constant>` with one lookup here (`scan::lookup`).
+    pub(super) firsts: Vec<Firsts>,
 }
 
 /// The place in `Table::rows` of the row of each key of a unique index.
 pub(super) type Places = HashMap<Vec<Key>, usize>;
 
+/// The places in `Table::rows` of the rows with each value of the first column of an index.
+pub(super) type Firsts = HashMap<Key, BTreeSet<usize>>;
+
 impl Table {
-    /// Adds the primary key value and the places of the row at `place` to `keys` and
-    /// `places`. The sets of the unique indexes are not changed here.
+    /// Adds the primary key value and the places of the row at `place` to `keys`, `places`
+    /// and `firsts`. The sets of the unique indexes are not changed here.
     pub(super) fn place_row(&mut self, place: usize) {
         let Table {
             rows,
             keys,
             indexes,
             places,
+            firsts,
             primary_key,
             ..
         } = self;
@@ -101,16 +109,22 @@ impl Table {
                 places.insert(entry, place);
             }
         }
+        for (index, firsts) in indexes.iter().zip(firsts.iter_mut()) {
+            if let Some(value) = first_value(row, index) {
+                firsts.entry(key(value)).or_default().insert(place);
+            }
+        }
     }
 
-    /// Removes the primary key value and the places of the row at `place` from `keys` and
-    /// `places`, when they are the ones of that place.
+    /// Removes the primary key value and the places of the row at `place` from `keys`,
+    /// `places` and `firsts`, when they are the ones of that place.
     pub(super) fn unplace_row(&mut self, place: usize) {
         let Table {
             rows,
             keys,
             indexes,
             places,
+            firsts,
             primary_key,
             ..
         } = self;
@@ -131,19 +145,40 @@ impl Table {
                 places.remove(&entry);
             }
         }
+        for (index, firsts) in indexes.iter().zip(firsts.iter_mut()) {
+            let Some(value) = first_value(row, index) else {
+                continue;
+            };
+            let value = key(value);
+            if let Some(set) = firsts.get_mut(&value) {
+                set.remove(&place);
+                if set.is_empty() {
+                    firsts.remove(&value);
+                }
+            }
+        }
     }
 
-    /// Makes `keys` and `places` again from the rows: after a change that moved rows to other
-    /// places, a `DELETE` or a change of the list of the indexes. Its work follows the number
-    /// of rows, as the work of such a change does.
+    /// Makes `keys`, `places` and `firsts` again from the rows: after a change that moved rows
+    /// to other places, a `DELETE` or a change of the list of the indexes. Its work follows the
+    /// number of rows, as the work of such a change does.
     pub(super) fn replace_places(&mut self) {
         conflict::count_moved(self.rows.len());
         self.keys = HashMap::with_capacity(self.keys.len());
         self.places = self.indexes.iter().map(|_| HashMap::new()).collect();
+        self.firsts = self.indexes.iter().map(|_| HashMap::new()).collect();
         for place in 0..self.rows.len() {
             self.place_row(place);
         }
     }
+}
+
+/// The value of the row in the first column of the index, when it is not NULL: a NULL is equal
+/// to no value, so `<column> = <constant>` never finds it.
+fn first_value<'r>(row: &'r [Cell], index: &Index) -> Option<&'r Cell> {
+    let column = index.columns().first()?;
+    row.get(*column)
+        .filter(|value| !matches!(value, Cell::Null))
 }
 
 /// One table of a `FROM`.
@@ -923,6 +958,7 @@ pub(super) fn create(
         indexes: Vec::new(),
         descending: Vec::new(),
         places: Vec::new(),
+        firsts: Vec::new(),
     });
     transaction.record(Undo::CreateTable);
     Ok(())
@@ -1590,7 +1626,23 @@ impl<'a> Plan<'a> {
         // one unit of the work limit for each row of a table with such a key.
         let plain_result = known_reads && self.grouping.is_none() && need == Need::Result;
         let observed = cut.is_some() || for_insert || plain_result;
-        let keyed: &[Option<Vec<usize>>] = if observed {
+        // A lookup by key on one table reads only the rows of the key (`scan::lookup`), in the
+        // order in which the engine reads each row with none: of the places, or where the order
+        // is seen the order of `reads`. That sort charges one unit for each row that it reads,
+        // and `keyed` is not made. Section `lookup` of `docs/sqlite-measurements.md`.
+        let lookup = match (self.filter, &picked[..]) {
+            (Some(filter), [table]) => match scan::lookup(&mut compute, tree, table, filter) {
+                Some(places) if observed => {
+                    if table.primary_key.is_some() {
+                        compute.charge(units(places.len()))?;
+                    }
+                    Some(scan::in_order(table, places, self.reads.first().copied())?)
+                }
+                found => found,
+            },
+            _ => None,
+        };
+        let keyed: &[Option<Vec<usize>>] = if observed && lookup.is_none() {
             if self.keyed.get().is_none() {
                 compute.charge(key_order_units(picked))?;
             }
@@ -1674,13 +1726,20 @@ impl<'a> Plan<'a> {
         compute.aggregates = Some(Vec::new());
         // A table with no row makes the product 0, also when the product of the other tables
         // does not fit the type. That SELECT reads no row combination, so no limit stops it.
-        let mut more = !picked.iter().any(|table| table.rows.is_empty());
+        // A lookup reads the rows that it found, and no other.
+        let mut more = match &lookup {
+            Some(places) => !places.is_empty(),
+            None => !picked.iter().any(|table| table.rows.is_empty()),
+        };
         if more {
             // `None` is a product that does not fit the type. `Limits::count` has the rule
             // for it.
-            let combinations = picked.iter().try_fold(1u64, |product, table| {
-                product.checked_mul(u64::try_from(table.rows.len()).ok()?)
-            });
+            let combinations = match &lookup {
+                Some(places) => Some(units(places.len())),
+                None => picked.iter().try_fold(1u64, |product, table| {
+                    product.checked_mul(u64::try_from(table.rows.len()).ok()?)
+                }),
+            };
             compute.count(combinations)?;
         }
         // The terms of the `WHERE` that each row computes, in the order of SQLite, when the
@@ -1731,8 +1790,9 @@ impl<'a> Plan<'a> {
             compute.check()?;
             compute.row.clear();
             for (number, (table, index)) in picked.iter().zip(&at).enumerate() {
-                let index = match keyed.get(number) {
-                    Some(Some(order)) => order[*index],
+                let index = match (&lookup, keyed.get(number)) {
+                    (Some(places), _) => places[*index],
+                    (None, Some(Some(order))) => order[*index],
                     _ => *index,
                 };
                 compute.row.extend_from_slice(&table.rows[index]);
@@ -1764,7 +1824,11 @@ impl<'a> Plan<'a> {
                 }
                 table -= 1;
                 at[table] += 1;
-                if at[table] < picked[table].rows.len() {
+                let rows = match &lookup {
+                    Some(places) => places.len(),
+                    None => picked[table].rows.len(),
+                };
+                if at[table] < rows {
                     break;
                 }
                 at[table] = 0;
@@ -1923,12 +1987,20 @@ fn key_order_units(picked: &[&Table]) -> u64 {
 /// in that order. `Plan::key_orders` calls it one time for a plan.
 /// Measurements: `docs/sqlite-measurements.md`, section `same_order`.
 pub(super) fn key_order(table: &Table) -> Result<Option<Vec<usize>>, Error> {
+    key_order_of(table, 0..table.rows.len())
+}
+
+/// `key_order` for the rows at the places `places` only.
+pub(super) fn key_order_of(
+    table: &Table,
+    places: impl ExactSizeIterator<Item = usize>,
+) -> Result<Option<Vec<usize>>, Error> {
     let Some(column) = table.primary_key else {
         return Ok(None);
     };
-    let mut keys = Vec::with_capacity(table.rows.len());
-    for (index, row) in table.rows.iter().enumerate() {
-        match row.get(column) {
+    let mut keys = Vec::with_capacity(places.len());
+    for index in places {
+        match table.rows.get(index).and_then(|row| row.get(column)) {
             Some(Cell::Int(key)) => keys.push((*key, index)),
             _ => return Err(Error("a primary key that is no integer".to_string())),
         }

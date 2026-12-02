@@ -2,10 +2,10 @@
 //!
 //! The syntax is from https://www.sqlite.org/lang_createindex.html.
 //! The engine keeps the name, the table and the columns of an index, and in its table the
-//! direction of an index of one column. It does not use an index to find rows. An index
-//! changes only the order of the rows of a `SELECT` with no `ORDER BY`: the module `scan`.
-//! A unique index also keeps the key of each row of its table, so the check of a new row is
-//! one lookup and does not read the rows.
+//! direction of an index of one column and the rows of each value of its first column
+//! (`Table::firsts`, for `scan::lookup`), and the order of the rows of a `SELECT` with no
+//! `ORDER BY` follows the index (module `scan`). A unique index keeps the key of each row too,
+//! so the check of a new row is one lookup and does not read the rows.
 //! Measurements: `docs/sqlite-measurements.md`, sections `mod index`, `Index`, `NewKeys::check`
 //! and `create_index`.
 

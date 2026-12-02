@@ -20,8 +20,8 @@
 <h2 id="try">Try it</h2>
 <label for="sql">SQL script: one statement, or more with a ; between them</label>
 <textarea id="sql" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10</textarea>
-<p><button id="run" type="button">Run</button></p>
-<p class="hint">Ctrl or Cmd + Enter also runs. "Run" sends the script to this server, which runs the engine.</p>
+<p><button id="run" type="button">Run on the Raspberry Pi</button></p>
+<p class="hint">Ctrl or Cmd + Enter also runs. The button sends the script to the Raspberry Pi that serves this page, which runs the engine.</p>
 <h3 id="result-title">Result</h3>
 <div id="result" role="status" aria-labelledby="result-title"></div>
 <h3>Examples that work</h3>

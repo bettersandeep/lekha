@@ -36,6 +36,10 @@ The log never has the SQL text.
 It expects the binary at `/usr/local/bin/lekha-server`.
 The unit is not tested.
 
+`sqlite-server/` is the same HTTP interface with real SQLite behind it, for the comparison on the page of the Pi.
+It runs next to this server on `127.0.0.1:8081`, and the tunnel sends each path that starts with `/sqlite/` to it.
+`sqlite-server/README.md` has its limits and the install steps.
+
 ## Environment variables
 
 | Name | Default | Meaning |

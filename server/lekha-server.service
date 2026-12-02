@@ -36,7 +36,10 @@ MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=
 SystemCallArchitectures=native
 MemoryMax=128M
-TasksMax=32
+# One core of four, so a busy script leaves the Pi free for the tunnel and sqlite-server.
+CPUQuota=100%
+# The main thread and 4 workers.
+TasksMax=16
 
 [Install]
 WantedBy=multi-user.target

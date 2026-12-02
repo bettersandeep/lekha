@@ -35,6 +35,7 @@ mod transaction;
 mod tree;
 mod update;
 mod value;
+mod work;
 
 use changes::{Changes, Failed};
 use compute::Compute;
@@ -42,6 +43,7 @@ use keywords::is_keyword;
 pub use tables::Table;
 pub use transaction::Transaction;
 use tree::{After, Expr, Function, Id, Start, Tree};
+use work::Work;
 
 /// ponytail: a fixed limit on nested parentheses and unary operators.
 /// Deeper input is an error and not a stack overflow.
@@ -699,9 +701,10 @@ fn too_deep() -> Error {
     Error("the expression is nested too deep".to_string())
 }
 
-/// The two limits of a database on its `SELECT`s, the count for the first one, and the count
-/// of `changes()`. The limits are limits of this engine, for a caller that runs the SQL of a
-/// stranger. They are not limits of SQLite. A new database has no limit.
+/// The limits of a database on its `SELECT`s, the count for the first one, the work limit
+/// with its count, and the count of `changes()`. The limits are limits of this engine, for a
+/// caller that runs the SQL of a stranger. They are not limits of SQLite. A new database has
+/// no limit.
 #[derive(Default)]
 pub struct Limits {
     /// The highest number of row combinations that the `SELECT`s of the database read.
@@ -713,6 +716,9 @@ pub struct Limits {
     /// The highest number of rows in the result of one `SELECT`. The rows of a subquery are
     /// not counted.
     pub result_row_limit: Option<usize>,
+    /// The work limit and the units of each statement so far: the module `work`. Each
+    /// statement counts its units here, also a statement that is an error.
+    pub(crate) work: Work,
     /// The count of `changes()`. It is no limit: it is the other state of the database that
     /// each statement reads, and the write statements set it. The module `changes` has it.
     changes: Changes,
@@ -726,19 +732,22 @@ impl Limits {
     /// is above each limit, also above the largest one, and so is a count that does not fit after
     /// the addition. A `SELECT` that reads no row combination is never an error.
     /// With no limit, the count stops at the largest number of 64 bits.
+    /// The row combinations are units of the work limit too, one for each. The work limit is
+    /// checked after this limit, and before a row is read: `Work::charge`.
     fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
         if combinations == Some(0) {
             return Ok(());
         }
+        let units = combinations.unwrap_or(u64::MAX);
         let total = combinations.and_then(|reads| self.combinations.checked_add(reads));
         let Some(limit) = self.combination_limit else {
             self.combinations = total.unwrap_or(u64::MAX);
-            return Ok(());
+            return self.work.charge(units);
         };
         match total {
             Some(total) if total <= limit => {
                 self.combinations = total;
-                Ok(())
+                self.work.charge(units)
             }
             _ => {
                 let reads = match combinations {
@@ -849,6 +858,10 @@ pub fn execute_script(
 /// A statement that is an error adds nothing to the count of row combinations: the count
 /// goes back to the number of before the statement, also when a subquery or the `SELECT`
 /// of an `INSERT` counted before the error. This is a rule of this engine, not of SQLite.
+/// The units of the work limit stay counted after an error. A statement whose work passed the
+/// work limit is the error of that limit, also when a value with no check after it was the
+/// last work of the statement: each change checks the limit before it is made, so such a
+/// statement changed nothing. The module `work` has the rule.
 fn run(
     tables: &mut Vec<Table>,
     limits: &mut Limits,
@@ -856,7 +869,11 @@ fn run(
     tokens: Vec<Token<'_>>,
 ) -> Result<Vec<Vec<Value>>, Error> {
     let before = limits.combinations;
-    let result = statement(tables, limits, transaction, tokens);
+    limits.work.begin();
+    let mut result = statement(tables, limits, transaction, tokens);
+    if limits.work.failed() {
+        result = Err(limits.work.error());
+    }
     if result.is_err() {
         limits.combinations = before;
     }
@@ -891,11 +908,11 @@ fn statement(
         // Each statement that changes stored data records its undo entry in an open
         // transaction: `transaction::Undo` has the rule.
         "CREATE" if index => {
-            index::create_index(tables, transaction, tokens)?;
+            index::create_index(tables, &limits.work, transaction, tokens)?;
             Ok(Vec::new())
         }
         "CREATE" => {
-            tables::create(tables, transaction, tokens)?;
+            tables::create(tables, &limits.work, transaction, tokens)?;
             Ok(Vec::new())
         }
         // The write statements also set the count of `changes()`: `written` has the rule.
@@ -908,7 +925,7 @@ fn statement(
             written(tables, limits, transaction, done)
         }
         "DROP" => {
-            remove::drop(tables, transaction, tokens)?;
+            remove::drop(tables, &limits.work, transaction, tokens)?;
             Ok(Vec::new())
         }
         "DELETE" => {

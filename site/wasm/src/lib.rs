@@ -14,14 +14,9 @@ use std::cell::RefCell;
 
 use lekha::{Database, Value};
 
-/// The longest SQL that `load` accepts, in bytes. `site.js` has the same limit.
-const MAX_SQL: usize = 2000;
-/// The row combinations that all `SELECT`s of one run read together, at most.
-/// `server/src/lib.rs` has the same limit, so the page and the server give the same answer.
-const MAX_COMBINATIONS: u64 = 100_000;
-/// The rows of the result of one `SELECT`, at most. So an answer has no more rows.
-/// `server/src/lib.rs` has the same limit.
-const MAX_ROWS: usize = 1000;
+/// The longest SQL that `load` accepts, in bytes. `site.js` has the same limit. The engine
+/// has the number for the page and the server.
+const MAX_SQL: usize = lekha::PUBLIC_SQL_BYTES;
 
 /// Gives the page `len` bytes of memory, for the SQL.
 #[unsafe(no_mangle)]
@@ -42,7 +37,7 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 
 type Rows = Vec<Vec<Value>>;
 
-/// A script with its new database, which has the two limits.
+/// A script with its new database, which has the limits of `new_database`.
 struct Script {
     database: Database,
     sql: String,
@@ -99,7 +94,7 @@ pub extern "C" fn take_answer() -> u64 {
     ((Box::into_raw(json).cast::<u8>() as u64) << 32) | len
 }
 
-/// The first call: the checks of the text, and a new database with the two limits.
+/// The first call: the checks of the text, and a new database with the limits.
 fn load_step(sql: &[u8]) -> Step {
     if sql.len() > MAX_SQL {
         return Step::Refused(format!("The SQL is longer than {MAX_SQL} bytes."));
@@ -107,13 +102,19 @@ fn load_step(sql: &[u8]) -> Step {
     let Ok(sql) = std::str::from_utf8(sql) else {
         return Step::Refused("The SQL is not UTF-8.".to_string());
     };
-    let mut database = Database::new();
-    database.set_row_combination_limit(MAX_COMBINATIONS);
-    database.set_result_row_limit(MAX_ROWS);
     Step::Loaded(Script {
-        database,
+        database: new_database(),
         sql: sql.to_string(),
     })
+}
+
+/// The database of one run: a new one, with the limits of the engine for the SQL of a
+/// stranger, `lekha::PUBLIC_LIMITS`. The server has the same limits, so the page and the
+/// server give the same answer.
+fn new_database() -> Database {
+    let mut database = Database::new();
+    database.set_limits(lekha::PUBLIC_LIMITS);
+    database
 }
 
 /// The second call: the statements of the script. Each other step stays as it is.
@@ -518,5 +519,46 @@ mod tests {
         let mut json = String::new();
         quote(&mut json, "a\"b\\c\nd\u{e9}");
         assert_eq!(json, "\"a\\\"b\\\\c\\u000ad\u{e9}\"");
+    }
+
+    // Ticket #218: the page takes each of its limits from the engine, as the server does, so
+    // the two cannot differ.
+    #[test]
+    fn database_of_a_run_has_the_limits_of_the_engine() {
+        assert_eq!(new_database().limits(), lekha::PUBLIC_LIMITS);
+        assert_eq!(MAX_SQL, lekha::PUBLIC_SQL_BYTES);
+        STEP.set(load_step(b"SELECT 1"));
+        STEP.with_borrow(|step| match step {
+            Step::Loaded(script) => assert_eq!(script.database.limits(), lekha::PUBLIC_LIMITS),
+            _ => panic!("load made no database"),
+        });
+        STEP.set(Step::Empty);
+    }
+
+    // Ticket #218: a `WHERE` of 2,000 bytes on 100,000 row combinations is within the limit of
+    // row combinations, and its work is the rows times the size of the `WHERE`. The work limit
+    // ends it.
+    #[test]
+    fn long_where_on_100000_row_combinations_ends_with_the_work_limit() {
+        let start = format!(
+            "{}SELECT count(*) FROM d, d AS e, d AS f, d AS g, d AS h WHERE d.a",
+            table("d", 10)
+        );
+        let sql = format!(
+            "{start}{} > 0",
+            "+d.a".repeat((MAX_SQL - start.len() - 4) / 4)
+        );
+        assert!(
+            sql.len() <= MAX_SQL && sql.len() > MAX_SQL - 8,
+            "{}",
+            sql.len()
+        );
+        let answer = answer(sql.as_bytes());
+        assert!(
+            answer.starts_with(r#"{"ok":false,"error":"statement 3: too much work: "#),
+            "{answer}"
+        );
+        let limit = lekha::PUBLIC_LIMITS.work.unwrap_or_default();
+        assert!(answer.ends_with(&format!("{limit} units\"}}")), "{answer}");
     }
 }

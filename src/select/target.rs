@@ -16,6 +16,7 @@ use super::order::{self, Order};
 use super::tables::{Source, Table, key_order, no_index};
 use super::tree::{Id, Tree};
 use super::value::Cell;
+use super::work::units;
 use super::{Compute, Parser};
 use crate::Error;
 
@@ -84,7 +85,11 @@ impl<'a> Parser<'a> {
 
 /// The places of the rows of `table` in the order of their rowids: the order of the
 /// `INTEGER PRIMARY KEY`, or of the inserts. SQLite reads a table with no index in it.
-pub(super) fn rowid_order(table: &Table) -> Result<Vec<usize>, Error> {
+/// The order of the key is a sort: one unit of the work limit for each row, charged first.
+pub(super) fn rowid_order(compute: &Compute<'_, '_>, table: &Table) -> Result<Vec<usize>, Error> {
+    if table.primary_key.is_some() {
+        compute.charge(units(table.rows.len()))?;
+    }
     Ok(match key_order(table)? {
         Some(order) => order,
         None => (0..table.rows.len()).collect(),
@@ -95,6 +100,8 @@ pub(super) fn rowid_order(table: &Table) -> Result<Vec<usize>, Error> {
 /// It follows the `WHERE` of a `SELECT` on the one table: on a table with no index the terms
 /// with no column are computed one time before the rows, also for a table with no row, and
 /// their error is the error of the statement (`compute::where_terms`).
+/// Each row that the `WHERE` reads is one unit of the work limit, and a row after the limit is
+/// its error. With no `WHERE`, or terms that keep no row, it reads no row.
 /// Measurements: `docs/sqlite-measurements.md`, sections `kept` and `where_terms`.
 pub(super) fn decisions(
     compute: &mut Compute<'_, '_>,
@@ -120,6 +127,7 @@ pub(super) fn decisions(
     }
     let mut decisions = Vec::with_capacity(order.len());
     for place in order {
+        compute.charge(1)?;
         compute.row.clear();
         compute.row.extend_from_slice(&table.rows[*place]);
         decisions.push(match each {
@@ -156,7 +164,7 @@ impl Choice {
             return Ok(Vec::new());
         }
         let order = if keyed || cut.is_some() {
-            rowid_order(table)?
+            rowid_order(compute, table)?
         } else {
             (0..table.rows.len()).collect()
         };
@@ -186,6 +194,8 @@ impl Choice {
             row.push(Cell::Int(rank));
             rows.push(row);
         }
+        // One unit of the work limit for each row of the sort.
+        compute.charge(units(rows.len()))?;
         order::sort(&mut rows, &self.order.terms)?;
         let ordered = table.indexes.is_empty();
         cut.apply(&mut rows, &self.order.terms, ordered, width, false)?;

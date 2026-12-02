@@ -14,6 +14,7 @@ use super::Parser;
 use super::tables::{Key, Table, key, unique_failed};
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
+use super::work::{Work, replaced, unique_indexes, units};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -154,9 +155,13 @@ impl NewKeys {
 /// Each other form is an error here, also where SQLite makes an index. The errors of
 /// SQLite come in its order: the table, the name of the index, and then the columns.
 /// A unique index is an error when two rows of the table are equal in each of its columns.
+/// The work limit counts each row that it reads, each key of a unique index, the places that
+/// it makes again (`replaced`) and the undo entry, whose undo makes them again with the indexes
+/// of before. The rows are charged before they are read, and the rest before the change.
 /// Measurements: `docs/sqlite-measurements.md`, section `create_index`.
 pub(super) fn create_index(
     tables: &mut [Table],
+    work: &Work,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -235,9 +240,13 @@ pub(super) fn create_index(
         columns,
         unique: None,
     };
+    let rows = table.rows.len();
     if unique {
+        // Each row that the scan reads and its key, before it reads the row: the scan stops at
+        // the first key that is there already, so it charges only the rows up to that one.
         let mut keys = HashSet::new();
         for row in &table.rows {
+            work.charge(2)?;
             if let Some(entry) = index.entry(row)
                 && !keys.insert(entry)
             {
@@ -245,7 +254,13 @@ pub(super) fn create_index(
             }
         }
         index.unique = Some(keys);
+    } else {
+        work.charge(units(rows))?;
     }
+    let before = unique_indexes(table);
+    let after = before + usize::from(unique);
+    let undo = transaction.entry_units(replaced(table, rows, before));
+    work.charge(replaced(table, rows, after).saturating_add(undo))?;
     table.indexes.push(index);
     table.replace_places();
     transaction.record(Undo::CreateIndex { table: at });

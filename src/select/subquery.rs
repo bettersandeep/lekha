@@ -389,7 +389,8 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// NULL when it has no row. `first` in the module `tables` has the rule of the first row.
     /// `EXISTS` gives 1 when the subquery has one row or more, and 0 when it has none, and
     /// computes no item of the subquery: `Plan::run` has that rule.
-    /// A subquery that names no column of this query runs one time for a statement.
+    /// A subquery that names no column of this query runs one time for a statement. Each run is
+    /// one unit of the work limit, besides its rows, and the value of a run before is none.
     /// Each error of the subquery stays: no `IN` around it removes it.
     /// Measurements: `docs/sqlite-measurements.md`, section `Compute::subquery`.
     pub(super) fn subquery(&mut self, index: usize, exists: bool) -> Option<Num> {
@@ -402,6 +403,8 @@ impl<'t, 'a> Compute<'t, 'a> {
         if let Some(value) = subquery.value.get() {
             return Ok(*value);
         }
+        // One unit of the work limit for each run.
+        self.tick(1);
         let value = if exists {
             let rows = self.run(subquery, Need::Presence)?;
             Some(Num::Int(i64::from(!rows.is_empty())))

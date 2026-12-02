@@ -4,8 +4,8 @@
 //! `BEGIN` starts an empty undo log, `COMMIT` drops it, and `ROLLBACK` checks it and applies it
 //! in reverse order: the tables of the `BEGIN` come back, or nothing changes. `Undo` has the
 //! rule for each code path that changes stored data. A statement that is an error changes
-//! nothing, inside a transaction too, and the transaction stays open. The two limits of the
-//! database are not in the log, so a `ROLLBACK` gives back no count.
+//! nothing, inside a transaction too, and the transaction stays open. The limits are not in the
+//! log, so a `ROLLBACK` gives back no count, and it charges no work: `Transaction::entry_units`.
 //! `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are errors here.
 //! Measurements: `docs/sqlite-measurements.md`, section `mod transaction`.
 
@@ -89,6 +89,19 @@ impl Transaction {
     pub(super) fn record(&mut self, undo: Undo) {
         if let Some(log) = &mut self.log {
             log.push(undo);
+        }
+    }
+
+    /// The units of the work limit of one undo entry whose apply reads, moves or writes
+    /// `apply` rows and keys: one unit for the entry that the log writes, one for the entry that
+    /// a `ROLLBACK` applies, and `apply`. The statement charges them with the rest of its work,
+    /// before its change, so a `ROLLBACK` charges nothing and never fails on the limit. With no
+    /// open transaction no entry is written, and it is 0.
+    pub(super) fn entry_units(&self, apply: u64) -> u64 {
+        if self.is_open() {
+            apply.saturating_add(2)
+        } else {
+            0
         }
     }
 }

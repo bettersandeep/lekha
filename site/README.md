@@ -195,12 +195,13 @@ Nothing is kept after a run: a table lives for one run, so a script that reads a
 The script stops at the first statement that is an error. When the script has more than one statement, the error text starts with the number of that statement, from 1: `statement 2: no such column: b`.
 A text with no statement, and an empty statement between two `;`, are errors.
 
-One run has two limits. The server of `server/` has the same two numbers, so "Run" and "Ask the Pi" give the same answer for the same script.
+One run has three limits. `wasm/` and the server of `server/` take them from one place, the constant `lekha::PUBLIC_LIMITS` of the engine, so "Run" and "Ask the Pi" give the same answer for the same script. The test `database_of_a_run_has_the_limits_of_the_engine` of `wasm/src/lib.rs` checks the database of a run.
 
 - 100,000 row combinations for all `SELECT`s of the script together. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables: 3 tables of 10 rows each are 1,000. A `SELECT` that takes the count above the limit is an error before it reads a row.
 - 1,000 rows for the result of a `SELECT`. A result with more rows is an error, also for a `SELECT` that is not the last statement.
+- 1,000,000 work units for all statements of the script together: the work limit. It counts the rows that each statement reads, writes and sorts, each operator, comparison and function call, each key that a write changes and each entry of the undo log of a transaction. The statement that takes the count above it is an error that changes nothing: `too much work: the statements of this database need more than the work limit of 1000000 units`. A `WHERE` of 2,000 bytes on 100,000 row combinations ends with this error (test `long_where_on_100000_row_combinations_ends_with_the_work_limit`). The work of a statement that is an error stays counted, and a `ROLLBACK` never fails on this limit. The section "The limits" of the `README.md` at the root has each kind of unit.
 
-The `SELECT` of an `INSERT ... SELECT` counts for the two limits, as each other `SELECT` does.
+The `SELECT` of an `INSERT ... SELECT` counts for the three limits, as each other `SELECT` does.
 
 A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
 An error is a box with a thick left border in the colour of an error, so it does not look like a result.
@@ -243,7 +244,7 @@ It exports five functions by hand: `alloc`, `dealloc`, `load`, `run` and `take_a
 The `unsafe` code for the shared memory is only in `wasm/src/lib.rs`.
 One run is three calls:
 
-- `load` takes a SQL script of 2,000 bytes at most, and makes a new database with the two limits above. It returns 1 when the script can run, and 0 when it cannot, for example when it is not UTF-8.
+- `load` takes a SQL script of 2,000 bytes at most, and makes a new database with the three limits above. It returns 1 when the script can run, and 0 when it cannot, for example when it is not UTF-8.
 - `run` calls `Database::execute_script` on that database. It builds no JSON and frees nothing, so `site.js` times this call alone.
 - `take_answer` returns JSON, `{"ok":true,"rows":[["3",null]]}` or `{"ok":false,"error":"..."}`, and frees the database.
 Each value is a string, so a large integer keeps each digit, a text value of a table is that text, and NULL is `null`.

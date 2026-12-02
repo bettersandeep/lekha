@@ -1071,6 +1071,11 @@ The server keeps nothing after a request.
 Each answer of `POST /query` has the header `Server-Timing`. The section "The page and the server" says what it holds.
 `server/README.md` has the routes, the page, the three limits of a script (row combinations, result rows and work), the other limits and how to run it.
 
+`sqlite-server/` holds `sqlite-server`, a Python program with the routes, the body rules and the JSON answers of `lekha-server`, that runs each script on real SQLite instead.
+The Pi runs it next to `lekha-server`, on `127.0.0.1:8081`, so one script can run on lekha and on SQLite on the same hardware, and a visitor can compare the two answers and the two times.
+Its limits are at least those of `lekha-server`, with a limit of steps of SQLite in place of the work limit, and it refuses `ATTACH`, `VACUUM`, `load_extension` and each pragma that changes more than the database of the request.
+`sqlite-server/README.md` has each limit, the systemd unit and the route of the tunnel for `/sqlite/query`.
+
 ### The live page
 
 `site/` holds the live page.

@@ -1,0 +1,39 @@
+# systemd unit for sqlite-server on Raspberry Pi OS (Debian 12), next to lekha-server.
+# This unit is not tested. README.md has the install commands.
+
+[Unit]
+Description=sqlite-server: real SQLite behind the HTTP interface of lekha-server
+After=network.target
+
+[Service]
+# -I: no user site directory, no PYTHON* variables, and no import from the current directory.
+ExecStart=/usr/bin/python3 -I /usr/local/lib/sqlite-server/server.py
+Environment=SQLITE_SERVER_ADDR=127.0.0.1:8081
+#Environment=LEKHA_ALLOW_ORIGIN=
+Restart=always
+RestartSec=2
+# Exit code 2 is a bad SQLITE_SERVER_ADDR. A restart cannot fix it.
+RestartPreventExitStatus=2
+
+# The sandbox: the lines of server/lekha-server.service, with MemoryMax=256M for Python and
+# SQLite, CPUQuota=100% and TasksMax=16. lekha-server does not have the last two yet.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+MemoryMax=256M
+CPUQuota=100%
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

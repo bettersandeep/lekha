@@ -6,19 +6,24 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lekha_server::{Config, serve};
+use lekha_server::{Config, SiteFile, load_site, serve};
 
 const LONG: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(300);
 const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\nHost: test\r\n\r\n";
 
 fn start(allow_origin: &str, timeout: Duration) -> SocketAddr {
+    start_with_site(allow_origin, timeout, Vec::new())
+}
+
+fn start_with_site(allow_origin: &str, timeout: Duration, site: Vec<SiteFile>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let config = Config {
         allow_origin: allow_origin.to_string(),
         timeout,
         log: false,
+        site,
     };
     thread::spawn(move || serve(listener, config));
     addr
@@ -214,6 +219,77 @@ fn page_files() {
         assert_eq!(status(&answer), "HTTP/1.1 405");
         assert!(answer.contains("Allow: GET\r\n"), "{answer}");
     }
+}
+
+/// With LEKHA_SITE_DIR, the server serves the built site from memory: each file of a known
+/// type, with its type and the policy of the site. No other path, file or method gets a file.
+#[test]
+fn site_files() {
+    let dir = std::env::temp_dir().join(format!("lekha-site-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("vendor/sql.js")).unwrap();
+    std::fs::write(dir.join("index.html"), "<p>site</p>").unwrap();
+    std::fs::write(dir.join("site.js"), "let a = 1;").unwrap();
+    std::fs::write(
+        dir.join("vendor/sql.js/sql-wasm.wasm"),
+        b"\0asm\x01\0\0\0\xff",
+    )
+    .unwrap();
+    std::fs::write(dir.join("vendor/sql.js/README.md"), "not served").unwrap();
+    std::fs::write(dir.join("../lekha-secret.json"), "{}").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/passwd", dir.join("link.json")).unwrap();
+    let site = load_site(&dir).unwrap();
+    let mut paths: Vec<&str> = site.iter().map(|file| file.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["/", "/site.js", "/vendor/sql.js/sql-wasm.wasm"]);
+    let addr = start_with_site("", LONG, site);
+    for (path, content_type, length) in [
+        ("/", "text/html; charset=utf-8", 11),
+        ("/site.js", "text/javascript; charset=utf-8", 10),
+        ("/vendor/sql.js/sql-wasm.wasm", "application/wasm", 9),
+    ] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        stream
+            .write_all(format!("GET {path}?x=1 HTTP/1.1\r\nHost: test\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        let head = String::from_utf8_lossy(&bytes[..bytes.len() - length]).to_string();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        for header in [
+            format!("Content-Type: {content_type}\r\n"),
+            format!("Content-Length: {length}\r\n"),
+            "Cache-Control: no-cache\r\n".to_string(),
+            "Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n".to_string(),
+        ] {
+            assert!(head.contains(&header), "{header} {head}");
+        }
+    }
+    for path in [
+        "/index.html",
+        "/vendor/sql.js/README.md",
+        "/link.json",
+        "/../lekha-secret.json",
+        "/vendor/../site.js",
+        "/vendor/sql.js",
+    ] {
+        let answer = send(
+            addr,
+            format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(status(&answer), "HTTP/1.1 404", "{path} {answer}");
+    }
+    // The routes of the engine stay.
+    assert!(post(addr, "SELECT 1").contains("\"rows\":[[\"1\"]]"));
+    let answer = send(
+        addr,
+        b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(status(&answer), "HTTP/1.1 405");
+    let _ = std::fs::remove_file(dir.join("../lekha-secret.json"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

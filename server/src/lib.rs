@@ -7,9 +7,11 @@
 
 use std::cell::Cell;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -33,6 +35,12 @@ const PAGE_JS: &str = include_str!("../page/page.js");
 const PAGE_POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; \
 style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; \
 frame-ancestors 'none'\r\n";
+/// The policy of the files of the built site, when `LEKHA_SITE_DIR` is set.
+/// The page compiles two WebAssembly modules, lekha and SQLite, so it needs 'wasm-unsafe-eval'.
+/// It still loads code only from this server, and talks to this server only.
+const SITE_POLICY: &str = "Content-Security-Policy: default-src 'none'; \
+script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; \
+connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
 const PREFLIGHT: &str = "Access-Control-Allow-Methods: POST, OPTIONS\r\n\
 Access-Control-Allow-Headers: content-type\r\n\
 Access-Control-Max-Age: 600\r\n";
@@ -44,6 +52,69 @@ pub struct Config {
     pub timeout: Duration,
     /// Print one line per request to stdout.
     pub log: bool,
+    /// The files of the built site, from `load_site`. Empty: the server serves its own small page.
+    pub site: Vec<SiteFile>,
+}
+
+/// One file of the built site, with its whole HTTP response ready.
+pub struct SiteFile {
+    /// `/` for `index.html`, else `/` and the path of the file in the folder.
+    pub path: String,
+    pub http: Vec<u8>,
+}
+
+/// The type of a file of the site, by its extension. `None`: the server does not serve it.
+fn site_type(name: &Path) -> Option<&'static str> {
+    Some(match name.extension()?.to_str()? {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "wasm" => "application/wasm",
+        _ => return None,
+    })
+}
+
+/// Reads the built site (`site/dist`) into memory, once, at the start.
+/// The server answers only the paths of these files, so a request cannot reach another file.
+/// A symbolic link and a file of another type are not served.
+pub fn load_site(dir: &Path) -> io::Result<Vec<SiteFile>> {
+    let mut files = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(dir.join(&folder))? {
+            let entry = entry?;
+            let name = folder.join(entry.file_name());
+            // file_type does not follow a symbolic link.
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(name);
+                continue;
+            }
+            let (true, Some(content_type), Some(text)) =
+                (kind.is_file(), site_type(&name), name.to_str())
+            else {
+                continue;
+            };
+            let bytes = fs::read(dir.join(&name))?;
+            let mut http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\n\
+                 {SITE_POLICY}\r\n",
+                bytes.len()
+            )
+            .into_bytes();
+            http.extend_from_slice(&bytes);
+            let path = if text == "index.html" {
+                "/".to_string()
+            } else {
+                format!("/{text}")
+            };
+            files.push(SiteFile { path, http });
+        }
+    }
+    Ok(files)
 }
 
 #[derive(Debug, PartialEq)]
@@ -430,17 +501,17 @@ fn finish(
     config: &Config,
     start: Instant,
     (method, path, bytes_in): (&str, &str, usize),
-    response: &Response,
+    (status, http): (u16, &[u8]),
 ) {
     let _ = stream.set_write_timeout(Some(config.timeout));
-    let _ = stream.write_all(response.to_http(&config.allow_origin).as_bytes());
+    let _ = stream.write_all(http);
     if config.log {
         // println! panics when stdout is closed. A worker must not stop for that.
         let _ = writeln!(
             io::stdout(),
             "{method} {} {} in={bytes_in} ms={}",
             path.get(..64).unwrap_or(path),
-            response.status,
+            status,
             start.elapsed().as_millis()
         );
     }
@@ -453,20 +524,41 @@ fn handle(stream: &TcpStream, config: &Config) {
         end: start + config.timeout,
     };
     match read_request(&mut reader) {
-        Ok(request) => finish(
-            stream,
-            config,
-            start,
-            (&request.method, &request.path, request.body.len()),
-            &respond(&request, &config.allow_origin),
-        ),
-        Err(status) => finish(
-            stream,
-            config,
-            start,
-            ("-", "-", 0),
-            &Response::error(status),
-        ),
+        Ok(request) => {
+            let seen = (
+                request.method.as_str(),
+                request.path.as_str(),
+                request.body.len(),
+            );
+            let file = config
+                .site
+                .iter()
+                .find(|file| request.method == "GET" && file.path == request.path);
+            match file {
+                Some(file) => finish(stream, config, start, seen, (200, &file.http)),
+                None => {
+                    let response = respond(&request, &config.allow_origin);
+                    let http = response.to_http(&config.allow_origin);
+                    finish(
+                        stream,
+                        config,
+                        start,
+                        seen,
+                        (response.status, http.as_bytes()),
+                    );
+                }
+            }
+        }
+        Err(status) => {
+            let http = Response::error(status).to_http(&config.allow_origin);
+            finish(
+                stream,
+                config,
+                start,
+                ("-", "-", 0),
+                (status, http.as_bytes()),
+            );
+        }
     }
 }
 
@@ -497,8 +589,14 @@ pub fn serve(listener: TcpListener, config: Config) {
         };
         if let Err(TrySendError::Full(stream)) = queue.try_send(stream) {
             // The answer is small, so this write does not block the accept loop.
-            let response = Response::error(503);
-            finish(&stream, &config, Instant::now(), ("-", "-", 0), &response);
+            let http = Response::error(503).to_http(&config.allow_origin);
+            finish(
+                &stream,
+                &config,
+                Instant::now(),
+                ("-", "-", 0),
+                (503, http.as_bytes()),
+            );
         }
     }
 }

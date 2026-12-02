@@ -110,18 +110,24 @@ pub(super) fn units(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// The keys of one row of `table` in its key maps: the primary key value in `Table::keys`, and
-/// for each unique index the key in `Table::places` and in the index. A change that adds or
-/// removes a row with each of its keys writes or removes this many keys.
+/// The keys of one row of `table` in its key maps: the primary key value in `Table::keys`, for
+/// each unique index the key in `Table::places` and in the index, and for each other index its
+/// place in `Table::firsts`. A change that adds or removes a row with each of its keys writes or
+/// removes this many keys.
+// ponytail: the place of a unique index in `firsts` is not counted: that index already counts
+// two keys for each row, so the count stays within a small factor of the work.
 pub(super) fn row_keys(table: &Table) -> u64 {
-    u64::from(table.primary_key.is_some()) + units(unique_indexes(table)).saturating_mul(2)
+    let unique = unique_indexes(table);
+    let others = table.indexes.len() - unique;
+    u64::from(table.primary_key.is_some()) + units(unique).saturating_mul(2) + units(others)
 }
 
 /// The work of `Table::replace_places` on a table of `rows` rows: each row is read, and its
-/// primary key value and its places in the unique indexes are written again. `unique` is the
-/// number of unique indexes of the table at that time.
-pub(super) fn replaced(table: &Table, rows: usize, unique: usize) -> u64 {
-    let keys = u64::from(table.primary_key.is_some()) + units(unique);
+/// primary key value, its places in the unique indexes and its places in `Table::firsts` for
+/// the other indexes are written again. `indexes` is the number of indexes of the table at that
+/// time.
+pub(super) fn replaced(table: &Table, rows: usize, indexes: usize) -> u64 {
+    let keys = u64::from(table.primary_key.is_some()) + units(indexes);
     units(rows).saturating_mul(1 + keys)
 }
 

@@ -1,4 +1,5 @@
-//! The order in which SQLite 3.46.1 reads the rows of each table of a `SELECT`: `Read`.
+//! The order in which SQLite 3.46.1 reads the rows of each table of a `SELECT`: `Read`, and the
+//! rows that a lookup by key reads: `lookup`.
 //!
 //! SQL promises no order of the rows with no `ORDER BY`. SQLite reads a table with an `INTEGER
 //! PRIMARY KEY` in the order of the key, and its planner can read an index in place of the
@@ -6,14 +7,17 @@
 //! measurements show one rule, and `Read::Unknown` where they do not: a cut of a `LIMIT` there
 //! stays the error of the module `limit`. The engine does not copy the planner of SQLite. It
 //! follows the measured forms of one table with one index on one column, and no other.
-//! Measurements: `docs/sqlite-measurements.md`, section `mod scan`.
+//! Measurements: `docs/sqlite-measurements.md`, sections `mod scan` and `lookup`.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
+use super::Compute;
+use super::compute::zero;
 use super::order::compare_keys;
-use super::tables::{Item, Table, Type};
+use super::tables::{Item, Key, Table, Type, key, key_order_of};
 use super::tree::{After, Expr, Id, Start, Tree};
-use super::value::Cell;
+use super::value::{Cell, Num, compare};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -446,6 +450,198 @@ fn negated(tree: &Tree<'_>, id: Id, key: usize, column: usize) -> bool {
     named && constants
 }
 
+/// The real value -2^63, which is the integer `i64::MIN` exactly.
+const MIN_REAL: f64 = -9_223_372_036_854_775_808.0;
+
+/// The places of the rows of `table` where the term of `lookup_term` is true, in the order of the
+/// places, found with one lookup in `Table::keys` or `Table::firsts` for each value: a NULL finds
+/// none, and a number the rows that `=` finds, but the real -2^63 none by the key. `None` when the
+/// `SELECT` reads each row as before, also for a constant with an error. The caller computes the
+/// whole `WHERE` on these rows.
+/// Measurements: `docs/sqlite-measurements.md`, section `lookup`.
+pub(super) fn lookup(
+    compute: &mut Compute<'_, '_>,
+    tree: &Tree<'_>,
+    table: &Table,
+    filter: Id,
+) -> Option<Vec<usize>> {
+    let (column, constants) = lookup_term(tree, table, filter)?;
+    let by_key = table.primary_key == Some(column);
+    let mut values = Vec::with_capacity(constants.len());
+    for constant in constants {
+        let value = compute.probe(constant)?;
+        // SQLite 3.46.1 finds no row by the key for the real value -2^63, where a scan finds the
+        // row of the integer -2^63: section `lookup`, "The real value -2^63".
+        let lost = |value: &Num| by_key && matches!(value, Num::Real(real) if *real == MIN_REAL);
+        values.push(value.filter(|value| !lost(value)));
+    }
+    let first = table
+        .indexes
+        .iter()
+        .position(|index| index.columns().first() == Some(&column));
+    let mut found = BTreeSet::new();
+    for value in values.iter().flatten() {
+        let value = key(&Cell::of(Some(*value)));
+        match (by_key, &value, first) {
+            (true, Key::Integer(integer), _) => found.extend(table.keys.get(integer)),
+            (true, _, _) => {}
+            (false, _, Some(at)) => {
+                let places = table.firsts.get(at).and_then(|firsts| firsts.get(&value));
+                found.extend(places.into_iter().flatten());
+            }
+            (false, _, None) => return None,
+        }
+    }
+    let found: Vec<usize> = found.into_iter().collect();
+    debug_assert_eq!(
+        found,
+        equal_rows(table, column, &values),
+        "lookup of column {column}"
+    );
+    Some(found)
+}
+
+/// The places of the rows whose value in `column` is equal to one of `values`, as `=` compares,
+/// read row by row: the check of the debug build that `lookup` finds the same rows.
+fn equal_rows(table: &Table, column: usize, values: &[Option<Num>]) -> Vec<usize> {
+    let equal = |cell: &Cell, value: Num| {
+        let cell = match cell {
+            Cell::Int(integer) => Num::Int(*integer),
+            Cell::Real(real) => Num::Real(*real),
+            Cell::Null | Cell::Text(_) => return false,
+        };
+        let result = compare(Token::Equal, Some(cell), Some(value));
+        matches!(result, Ok(Some(result)) if result.truth())
+    };
+    let mut places = Vec::new();
+    for (place, row) in table.rows.iter().enumerate() {
+        let Some(cell) = row.get(column) else {
+            continue;
+        };
+        if values.iter().flatten().any(|value| equal(cell, *value)) {
+            places.push(place);
+        }
+    }
+    places
+}
+
+/// The column and the constants of the term of the `WHERE` `filter` that SQLite 3.46.1 surely
+/// reads the rows with: the one term that names the key, when it is `=`, and else the one term
+/// that names a column of an index or the key, when it is `=` or `IN` on the key or on the first
+/// column of an index of an `INTEGER` or `FLOAT` column. A subquery that names such a column, and
+/// `IN ( <select> )`, name it. Measurements: `docs/sqlite-measurements.md`, section `lookup`.
+fn lookup_term(tree: &Tree<'_>, table: &Table, filter: Id) -> Option<(usize, Vec<Id>)> {
+    if zero(tree, filter) {
+        return None;
+    }
+    let terms = conjuncts(tree, Some(filter));
+    if let Some(key) = table.primary_key {
+        let on_key: Vec<Id> = terms
+            .iter()
+            .copied()
+            .filter(|term| touches(tree, *term, &|column| column == key))
+            .collect();
+        if let [term] = on_key[..]
+            && let Some((column, constants)) = equal_or_in(tree, term)
+            && column == key
+            && is_equal(tree, term)
+        {
+            return Some((column, constants));
+        }
+    }
+    let indexed = |column: usize| {
+        table.primary_key == Some(column)
+            || table
+                .indexes
+                .iter()
+                .any(|index| index.columns().contains(&column))
+    };
+    let named: Vec<Id> = terms
+        .iter()
+        .copied()
+        .filter(|term| touches(tree, *term, &indexed))
+        .collect();
+    let [term] = named[..] else {
+        return None;
+    };
+    let (column, constants) = equal_or_in(tree, term)?;
+    let first = table
+        .indexes
+        .iter()
+        .any(|index| index.columns().first() == Some(&column));
+    let numeric = matches!(table.types.get(column), Some(Type::Integer | Type::Float));
+    let usable = table.primary_key == Some(column) || (first && numeric);
+    usable.then_some((column, constants))
+}
+
+/// The column and the constants of `<column> = <constant>`, `<constant> = <column>` or
+/// `<column> IN ( <constants> )`, with the constants of `constant`.
+fn equal_or_in(tree: &Tree<'_>, term: Id) -> Option<(usize, Vec<Id>)> {
+    let Expr::After { left, rest } = tree.get(term) else {
+        return None;
+    };
+    match rest {
+        After::Comparison(Token::Equal, right) => {
+            for (side, other) in [(*left, *right), (*right, *left)] {
+                if let Some(column) = bare(tree, side)
+                    && constant(tree, other)
+                {
+                    return Some((column, vec![other]));
+                }
+            }
+            None
+        }
+        After::In { list } if list.iter().all(|item| constant(tree, *item)) => {
+            Some((bare(tree, *left)?, list.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// True for a term `=`, false for an `IN`.
+fn is_equal(tree: &Tree<'_>, term: Id) -> bool {
+    matches!(
+        tree.get(term),
+        Expr::After {
+            rest: After::Comparison(Token::Equal, _),
+            ..
+        }
+    )
+}
+
+/// True when the expression names a column of `named`, also in a subquery, or has an
+/// `IN ( <select> )`: `names` for each set of columns.
+fn touches(tree: &Tree<'_>, id: Id, named: &dyn Fn(usize) -> bool) -> bool {
+    nodes(tree, id).into_iter().any(|id| match tree.get(id) {
+        Expr::Start(Start::Column { index, .. }) => named(*index),
+        Expr::Start(Start::Subquery { outer, .. }) => outer.iter().any(|index| named(*index)),
+        Expr::After {
+            rest: After::InSelect { .. },
+            ..
+        } => true,
+        _ => false,
+    })
+}
+
+/// The places `places` in the order in which `Plan::run` reads the rows of `table` with the read
+/// `read` when the order is seen: the order of the index (`index_order`), and else of the
+/// `INTEGER PRIMARY KEY` (`key_order`), or of the places for a table with no such key.
+pub(super) fn in_order(
+    table: &Table,
+    places: Vec<usize>,
+    read: Option<Read>,
+) -> Result<Vec<usize>, Error> {
+    match read {
+        Some(Read::Index { column, descending }) => {
+            index_order_of(table, column, descending, places.into_iter())
+        }
+        _ => Ok(match key_order_of(table, places.iter().copied())? {
+            Some(order) => order,
+            None => places,
+        }),
+    }
+}
+
 /// The places of the rows of `table` in the order of its index on `column`: the values, NULL
 /// first, or with `descending` the other way with NULL last, and two equal values in the order
 /// of the `INTEGER PRIMARY KEY`. The values compare as in an `ORDER BY`: `compare_keys`.
@@ -455,11 +651,24 @@ pub(super) fn index_order(
     column: usize,
     descending: bool,
 ) -> Result<Vec<usize>, Error> {
+    index_order_of(table, column, descending, 0..table.rows.len())
+}
+
+/// `index_order` for the rows at the places `places` only.
+fn index_order_of(
+    table: &Table,
+    column: usize,
+    descending: bool,
+    places: impl ExactSizeIterator<Item = usize>,
+) -> Result<Vec<usize>, Error> {
     let Some(key) = table.primary_key else {
         return Err(Error("an index order with no primary key".to_string()));
     };
-    let mut entries = Vec::with_capacity(table.rows.len());
-    for (place, row) in table.rows.iter().enumerate() {
+    let mut entries = Vec::with_capacity(places.len());
+    for place in places {
+        let Some(row) = table.rows.get(place) else {
+            return Err(Error(format!("the table has no row at place {place}")));
+        };
         let (Some(Cell::Int(number)), Some(value)) = (row.get(key), row.get(column)) else {
             return Err(Error("a primary key that is no integer".to_string()));
         };

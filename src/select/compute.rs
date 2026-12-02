@@ -276,6 +276,18 @@ impl<'t, 'a> Compute<'t, 'a> {
         }
     }
 
+    /// The value of the expression `id` with no column, for the key of a lookup
+    /// (`scan::lookup`), or `None` when it has an error. The error leaves no trace here: the
+    /// caller then reads the rows as before, and the `WHERE` computes the expression again,
+    /// with its error. Each operator counts for the work limit, as in `value`.
+    pub(super) fn probe(&mut self, id: Id) -> Option<Option<Num>> {
+        let start = self.deferred.mark();
+        let value = self.value(id);
+        let clean = self.deferred.mark() == start;
+        self.deferred.truncate(start);
+        clean.then_some(value)
+    }
+
     /// The decision of the `AND` of the conditions `terms`, in their order, for a `WHERE`: a
     /// NULL is false. A term is computed after a term with an error too, and a later term that
     /// is false decides with each value of that error: the error is then removed, if

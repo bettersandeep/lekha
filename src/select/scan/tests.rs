@@ -1,5 +1,6 @@
-use super::super::Table;
 use super::super::testing::{check_database, run};
+use super::super::{Limits, Table, execute_one};
+use crate::{Database, Value};
 
 /// Runs each statement and checks that it gives no row and no error.
 fn setup(tables: &mut Vec<Table>, statements: &[&str]) {
@@ -499,4 +500,420 @@ fn generated_rounds_give_the_order_of_sqlite() {
     println!("scan probe of the form of pull request 208: {probe:?}");
     assert_eq!(differ, Vec::<String>::new());
     assert_eq!((all.agree, probe.agree), (400 * 79, 400 * 6));
+}
+
+/// The table `k` of the section `lookup` of `docs/sqlite-measurements.md`, file `.yt/cases.sql`:
+/// a key, an index on `b`, and the rows in this order.
+fn lookup_table() -> Vec<Table> {
+    let mut tables = Vec::new();
+    setup(
+        &mut tables,
+        &[
+            "CREATE TABLE k(a INTEGER PRIMARY KEY, b INTEGER, d INTEGER)",
+            "CREATE INDEX kb ON k(b)",
+            "INSERT INTO k VALUES (5, 1, 10), (2, 1, 20), (9, NULL, 30), (7, 3, 40), (1, 1, 50), \
+             (4, 2, 60)",
+        ],
+    );
+    tables
+}
+
+// Ticket #266. `<column> = <constant>` on the key finds its row by the key, with each type of
+// constant: an integer, a real number equal to an integer, another real number, NULL and
+// arithmetic. The rows are those of SQLite 3.46.1, file `.yt/cases.sql`.
+#[test]
+fn lookup_by_the_key_gives_the_rows_of_sqlite_for_each_type() {
+    let mut tables = lookup_table();
+    cases(
+        &mut tables,
+        &[
+            "SELECT d FROM k WHERE a = 7 => 40",
+            "SELECT d FROM k WHERE 7 = a => 40",
+            "SELECT d FROM k WHERE a == 7 => 40",
+            "SELECT d FROM k WHERE a = 7.0 => 40",
+            "SELECT d FROM k WHERE a = 7.5 => ",
+            "SELECT d FROM k WHERE a = NULL => ",
+            "SELECT d FROM k WHERE a = 3 + 4 => 40",
+            "SELECT d FROM k WHERE a = -(-7) => 40",
+            "SELECT d FROM k WHERE a = 100 => ",
+            "SELECT d FROM k WHERE a = 9223372036854775807 => ",
+            "SELECT d FROM k WHERE a = 7 AND d > 45 => ",
+            "SELECT d FROM k WHERE a = 7 AND d < 45 => 40",
+            "SELECT d FROM k WHERE d < 45 AND a = 7 AND b = 3 => 40",
+            "SELECT a, d FROM k WHERE a IN (9, 1, 5, 9, NULL, 2.5, 4.0) => 1,50 | 4,60 | 5,10 | 9,30",
+            "SELECT count(*) FROM k WHERE a = 100 => 0",
+            "SELECT DISTINCT b FROM k WHERE a IN (1, 2, 4) => 1 | 2",
+            "SELECT a FROM k WHERE a = 1 AND b = 3 => ",
+            "SELECT a FROM k WHERE a = 1 AND a = 2 => ",
+            "SELECT a FROM k WHERE a = 2 AND 1 = 1 => 2",
+            "SELECT a FROM k WHERE a = 2 AND 1 = 0 => ",
+            "SELECT (SELECT d FROM k WHERE a = 4), (SELECT count(*) FROM k WHERE b = 1) => 60,3",
+            "SELECT a FROM k AS x WHERE x.a = 4 => 4",
+        ],
+    );
+}
+
+// Ticket #266. `<column> = <constant>` and `IN` on the first column of an index find their rows
+// there, in the order of the section `mod scan`: of the key for `=`, of the index for `IN`. The
+// rows are those of SQLite 3.46.1, file `.yt/cases.sql`.
+#[test]
+fn lookup_by_an_index_gives_the_rows_of_sqlite_in_its_order() {
+    let mut tables = lookup_table();
+    cases(
+        &mut tables,
+        &[
+            "SELECT d FROM k WHERE b = 1 => 50 | 20 | 10",
+            "SELECT d FROM k WHERE 1 = b => 50 | 20 | 10",
+            "SELECT d FROM k WHERE b = 1.0 => 50 | 20 | 10",
+            "SELECT d FROM k WHERE b = 1.5 => ",
+            "SELECT d FROM k WHERE b = NULL => ",
+            "SELECT a FROM k WHERE b IN (3, 1, NULL) => 1 | 2 | 5 | 7",
+            "SELECT a, d FROM k WHERE b IN (2, 3) AND d > 45 => 4,60",
+            "SELECT a FROM k WHERE b = 1 LIMIT 2 => 1 | 2",
+            "SELECT a FROM k WHERE b = 1 LIMIT 2 OFFSET 1 => 2 | 5",
+            "SELECT a FROM k WHERE b = 1 ORDER BY d => 5 | 2 | 1",
+            "SELECT count(*), sum(d) FROM k WHERE b = 1 => 3,80",
+            "SELECT b, count(*) FROM k WHERE b IN (1, 2) GROUP BY b => 1,3 | 2,1",
+        ],
+    );
+    // An index on a `FLOAT` column: the integer 2 finds the real value 2.0.
+    setup(
+        &mut tables,
+        &[
+            "CREATE TABLE f(a INTEGER PRIMARY KEY, v FLOAT, w INTEGER)",
+            "CREATE INDEX fv ON f(v)",
+            "INSERT INTO f VALUES (3, 2.0, 1), (1, 2.5, 2), (2, 2, 3), (4, NULL, 4)",
+        ],
+    );
+    cases(
+        &mut tables,
+        &[
+            "SELECT a, v FROM f WHERE v = 2 => 2,2.0 | 3,2.0",
+            "SELECT a, v FROM f WHERE v = 2.5 => 1,2.5",
+            "SELECT a, v FROM f WHERE v IN (2.5, 2) => 2,2.0 | 3,2.0 | 1,2.5",
+            "SELECT a, v FROM f WHERE v = NULL => ",
+        ],
+    );
+    // A table with no key: the rows of the index in the order of their inserts.
+    setup(
+        &mut tables,
+        &[
+            "CREATE TABLE n(b INTEGER, c INTEGER)",
+            "CREATE INDEX nb ON n(b)",
+            "INSERT INTO n VALUES (3, 1), (1, 2), (3, 3), (NULL, 4), (2, 5)",
+        ],
+    );
+    cases(
+        &mut tables,
+        &[
+            "SELECT c FROM n WHERE b = 3 => 1 | 3",
+            "SELECT c FROM n WHERE b IN (2, 3) ORDER BY c DESC => 5 | 3 | 1",
+        ],
+    );
+}
+
+// Ticket #266. A lookup reads only the rows of the key, so an error that SQLite gives on another
+// row is not there, and an error on a row of the key stays. Where SQLite can read the rows by
+// another term, the engine reads each row as before: `b = 2 AND c = 3` reads the unique index on
+// `c` in SQLite. `a IN (1, 2) AND b = 1` reads the key there, and the engine reads each row and
+// gives the error of the third row, where SQLite gives `1`. The answers of SQLite 3.46.1 are in
+// the section `lookup` of `docs/sqlite-measurements.md`, with the literal -9223372036854775808
+// of the file there.
+#[test]
+fn lookup_reads_no_row_that_sqlite_does_not_read() {
+    let mut db = Database::new();
+    check_database(
+        &mut db,
+        &[
+            (
+                "CREATE TABLE r(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER, d INTEGER)",
+                "",
+            ),
+            ("CREATE INDEX rb ON r(b)", ""),
+            ("CREATE UNIQUE INDEX rc ON r(c)", ""),
+            (
+                "INSERT INTO r VALUES (1, 1, 1, 1), (2, 2, 2, 2), \
+                 (3, 1, 3, -9223372036854775807 - 1)",
+                "",
+            ),
+            ("SELECT a FROM r WHERE abs(d) > 0 AND a = 1", "1"),
+            (
+                "SELECT a FROM r WHERE abs(d) > 0 AND a = 3",
+                "error: integer overflow",
+            ),
+            ("SELECT a FROM r WHERE abs(d) > 0 AND a = NULL", ""),
+            ("SELECT a FROM r WHERE abs(d) > 0 AND a = 1.5", ""),
+            (
+                "SELECT a FROM r WHERE abs(d) > 0 AND a IN (1, NULL, 2.5, 2.0)",
+                "1 | 2",
+            ),
+            ("SELECT a FROM r WHERE abs(d) > 0 AND b = 2", "2"),
+            (
+                "SELECT a FROM r WHERE abs(d) > 0 AND b = 1",
+                "error: integer overflow",
+            ),
+            ("SELECT a FROM r WHERE abs(d) > 0 AND b IN (2, 5)", "2"),
+            ("SELECT a FROM r WHERE abs(d) > 0 AND a = 2 AND c = 3", ""),
+            (
+                "SELECT a FROM r WHERE abs(d) > 0 AND b = 2 AND c = 3",
+                "error: integer overflow",
+            ),
+            (
+                "SELECT a FROM r WHERE abs(d) > 0 AND a IN (1, 2) AND b = 1",
+                "error: integer overflow",
+            ),
+            // A text value of a row that the lookup does not read is no error.
+            ("CREATE TABLE x(a INTEGER PRIMARY KEY, t TEXT)", ""),
+            ("INSERT INTO x VALUES (1, 'p'), (2, NULL), (3, 'q')", ""),
+            ("SELECT a FROM x WHERE t IS NULL AND a = 2", "2"),
+            ("SELECT t FROM x WHERE a = 3", "'q'"),
+        ],
+    );
+}
+
+// Ticket #266. `Table::firsts` follows each change of the rows and of the indexes: `UPDATE`,
+// `REPLACE`, `INSERT OR REPLACE`, `UPDATE OR REPLACE`, `DELETE`, which moves the rows of a table
+// with no key, `ROLLBACK` of each of them, and `CREATE INDEX` and `DROP INDEX`. The debug build
+// checks each lookup against a read of each row. The rows are those of SQLite 3.46.1, file
+// `.yt/upkeep.sql` of the section `lookup` of `docs/sqlite-measurements.md`.
+#[test]
+fn lookup_finds_the_rows_of_now_after_each_change() {
+    let mut db = Database::new();
+    check_database(
+        &mut db,
+        &[
+            (
+                "CREATE TABLE u(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)",
+                "",
+            ),
+            ("CREATE INDEX ub ON u(b)", ""),
+            ("CREATE UNIQUE INDEX uc ON u(c)", ""),
+            (
+                "INSERT INTO u VALUES (4, 1, 40), (2, 1, 20), (3, 2, 30), (1, 1, 10)",
+                "",
+            ),
+            ("SELECT a FROM u WHERE b = 1 ORDER BY a", "1 | 2 | 4"),
+            ("UPDATE u SET b = 2 WHERE a = 4", ""),
+            ("SELECT a FROM u WHERE b = 2 ORDER BY a", "3 | 4"),
+            ("UPDATE u SET a = a + 100 WHERE a = 3", ""),
+            ("SELECT b FROM u WHERE a = 103", "2"),
+            ("SELECT b FROM u WHERE a = 3", ""),
+            ("REPLACE INTO u VALUES (2, 5, 50)", ""),
+            ("SELECT a FROM u WHERE b = 1 ORDER BY a", "1"),
+            ("SELECT a FROM u WHERE b = 5", "2"),
+            ("INSERT OR REPLACE INTO u VALUES (7, 2, 10)", ""),
+            ("SELECT a FROM u WHERE b = 1 ORDER BY a", ""),
+            ("SELECT a FROM u WHERE b = 2 ORDER BY a", "4 | 7 | 103"),
+            ("SELECT a FROM u WHERE a = 1", ""),
+            ("DELETE FROM u WHERE c = 40", ""),
+            ("SELECT a FROM u WHERE b = 2 ORDER BY a", "7 | 103"),
+            ("BEGIN", ""),
+            ("DELETE FROM u WHERE b = 2", ""),
+            ("SELECT count(*) FROM u WHERE b = 2", "0"),
+            ("SELECT count(*) FROM u WHERE a = 7", "0"),
+            ("ROLLBACK", ""),
+            ("SELECT a FROM u WHERE b = 2 ORDER BY a", "7 | 103"),
+            ("SELECT c FROM u WHERE a = 7", "10"),
+            ("BEGIN", ""),
+            ("UPDATE u SET b = 9 WHERE a = 7", ""),
+            ("SELECT a FROM u WHERE b = 9", "7"),
+            ("ROLLBACK", ""),
+            ("SELECT a FROM u WHERE b = 9", ""),
+            ("SELECT a FROM u WHERE b = 2 ORDER BY a", "7 | 103"),
+            ("DROP INDEX ub", ""),
+            ("SELECT a FROM u WHERE b = 2 ORDER BY a", "7 | 103"),
+            ("CREATE INDEX ub2 ON u(b DESC)", ""),
+            (
+                "SELECT a FROM u WHERE b IN (2, 5) ORDER BY a",
+                "2 | 7 | 103",
+            ),
+            ("BEGIN", ""),
+            ("DROP INDEX ub2", ""),
+            ("ROLLBACK", ""),
+            ("SELECT a FROM u WHERE b = 5", "2"),
+            ("BEGIN", ""),
+            ("INSERT INTO u VALUES (8, 5, 80)", ""),
+            ("SELECT a FROM u WHERE b = 5 ORDER BY a", "2 | 8"),
+            ("ROLLBACK", ""),
+            ("SELECT a FROM u WHERE b = 5 ORDER BY a", "2"),
+            ("SELECT a FROM u WHERE a = 8", ""),
+            ("CREATE TABLE n(b INTEGER, c INTEGER)", ""),
+            ("CREATE INDEX nb ON n(b)", ""),
+            (
+                "INSERT INTO n VALUES (3, 1), (1, 2), (3, 3), (NULL, 4), (2, 5)",
+                "",
+            ),
+            ("DELETE FROM n WHERE c = 2", ""),
+            ("SELECT c FROM n WHERE b = 3", "1 | 3"),
+            ("SELECT c FROM n WHERE b = 2", "5"),
+            ("BEGIN", ""),
+            ("DELETE FROM n WHERE c = 1", ""),
+            ("SELECT c FROM n WHERE b = 3", "3"),
+            ("ROLLBACK", ""),
+            ("SELECT c FROM n WHERE b = 3", "1 | 3"),
+            ("UPDATE n SET b = 3 WHERE c = 5", ""),
+            ("SELECT c FROM n WHERE b = 3", "1 | 3 | 5"),
+            ("SELECT c FROM n WHERE b = NULL", ""),
+            ("CREATE TABLE q(b INTEGER, c INTEGER)", ""),
+            ("CREATE INDEX qb ON q(b)", ""),
+            ("CREATE UNIQUE INDEX qc ON q(c)", ""),
+            ("INSERT INTO q VALUES (1, 1), (2, 2), (1, 3)", ""),
+            ("INSERT OR REPLACE INTO q VALUES (5, 2)", ""),
+            ("SELECT c FROM q WHERE b = 1 ORDER BY c", "1 | 3"),
+            ("SELECT c FROM q WHERE b = 5", "2"),
+            ("SELECT c FROM q WHERE b = 2", ""),
+            ("UPDATE OR REPLACE q SET c = 1 WHERE c = 3", ""),
+            ("SELECT c FROM q WHERE b = 1", "1"),
+            ("SELECT count(*) FROM q", "2"),
+        ],
+    );
+}
+
+/// A table `t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)` with `rows` rows: `a` from 0, `b`
+/// two times `a`, and `c` the rest of `a` divided by 7.
+fn keyed_rows(rows: i64) -> String {
+    let values: Vec<String> = (0..rows)
+        .map(|a| format!("({a}, {}, {})", a * 2, a % 7))
+        .collect();
+    format!("INSERT INTO t VALUES {}", values.join(", "))
+}
+
+// Ticket #266: 200 lookups by key on 20,000 rows read 200 rows, not 4,000,000. The count of
+// row combinations has the rows that each `SELECT` reads, and the work limit counts them too:
+// each lookup is 3 units, the row that it reads, the sort of that one row by the key and the
+// `=` that the `WHERE` computes on it.
+#[test]
+fn two_hundred_lookups_by_key_read_two_hundred_rows() {
+    let mut tables = Vec::new();
+    let mut limits = Limits::default();
+    let create = "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)";
+    let insert = keyed_rows(20_000);
+    for sql in [create, insert.as_str()] {
+        let rows = execute_one(&mut tables, &mut limits, sql);
+        assert!(rows.is_ok_and(|rows| rows.is_empty()), "{sql}");
+    }
+    let (combinations, work) = (limits.combinations, limits.work.used());
+    for n in 0..200 {
+        let a = n * 97 % 20_000;
+        let sql = format!("SELECT b FROM t WHERE a = {a}");
+        let rows = execute_one(&mut tables, &mut limits, &sql);
+        let want = vec![vec![Value::Integer(a * 2)]];
+        assert!(rows.is_ok_and(|rows| rows == want), "{sql}");
+    }
+    assert_eq!(limits.combinations - combinations, 200);
+    assert_eq!(limits.work.used() - work, 600);
+}
+
+// Ticket #266. The work limit and the limit of row combinations count the rows that a lookup
+// reads, not the rows of the table: with 20 units and 3 row combinations left, a lookup by
+// the key and one by an index work, and a `SELECT` that reads each of the 1,000 rows is the
+// error of the limit.
+#[test]
+fn limits_count_the_rows_that_a_lookup_reads() {
+    let mut db = Database::new();
+    let insert = keyed_rows(1_000);
+    let statements = [
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)",
+        "CREATE INDEX tb ON t(b)",
+        insert.as_str(),
+    ];
+    for sql in statements {
+        assert!(db.execute(sql).is_ok_and(|rows| rows.is_empty()), "{sql}");
+    }
+    let limit = db.limits.work.used() + 20;
+    db.set_work_limit(limit);
+    db.set_row_combination_limit(3);
+    check_database(
+        &mut db,
+        &[
+            ("SELECT c FROM t WHERE a = 500", "3"),
+            ("SELECT a FROM t WHERE b = 998", "499"),
+            ("SELECT a FROM t WHERE b = 999", ""),
+            (
+                "SELECT count(*) FROM t WHERE c = 5",
+                "error: too many row combinations: this SELECT reads 1000, the statements \
+                 before it read 2, and the limit is 3",
+            ),
+        ],
+    );
+    db.set_row_combination_limit(1_000_000);
+    let error = format!(
+        "error: too much work: the statements of this database need more than the work limit \
+         of {limit} units"
+    );
+    check_database(&mut db, &[("SELECT count(*) FROM t WHERE c = 5", &error)]);
+}
+
+// Ticket #266, finding 4 of the local review. SQLite finds no row by the `INTEGER PRIMARY KEY`
+// for the real value -2^63, also in an `IN`, where `+a`, a scan, finds the row of the integer
+// -2^63. An index on `b` finds it, and each other whole real finds its row by the key. The
+// engine takes no real literal of more than 15 digits, so the real values are arithmetic. The
+// rows are those of SQLite 3.46.1, file `.yt/min4.sql` of the section `lookup` of
+// `docs/sqlite-measurements.md`.
+#[test]
+fn lookup_by_the_key_finds_no_row_for_the_real_minus_two_to_the_63() {
+    let mut db = Database::new();
+    check_database(
+        &mut db,
+        &[
+            ("CREATE TABLE m(a INTEGER PRIMARY KEY, b INTEGER)", ""),
+            ("CREATE INDEX mb ON m(b)", ""),
+            (
+                "INSERT INTO m VALUES (-9223372036854775807 - 1, -9223372036854775807 - 1), \
+                 (2251799813685248, 2), (7, 3)",
+                "",
+            ),
+            ("SELECT b FROM m WHERE a = -9223372036854775807 - 1.0", ""),
+            ("SELECT b FROM m WHERE -4611686018427387904 * 2.0 = a", ""),
+            (
+                "SELECT b FROM m WHERE a = -9223372036854775807 - 1",
+                "-9223372036854775808",
+            ),
+            (
+                "SELECT b FROM m WHERE a IN (-9223372036854775807 - 1.0, 7)",
+                "3",
+            ),
+            (
+                "SELECT count(*) FROM m WHERE a = -9223372036854775807 - 1.0",
+                "0",
+            ),
+            (
+                "SELECT a FROM m WHERE b = -9223372036854775807 - 1.0",
+                "-9223372036854775808",
+            ),
+            (
+                "SELECT b FROM m WHERE +a = -9223372036854775807 - 1.0",
+                "-9223372036854775808",
+            ),
+            ("SELECT b FROM m WHERE a = 2251799813685248 * 1.0", "2"),
+            ("SELECT b FROM m WHERE a = 9223372036854775807 * 1.0", ""),
+        ],
+    );
+}
+
+// A finding of the review of PR #279: each index that is not unique keeps a key for each row
+// in `Table::firsts`, so a write counts one more unit for each such index and each row. Five
+// such indexes on 100 new rows are 500 more units than no index.
+#[test]
+fn an_index_that_is_not_unique_counts_its_keys_in_the_work_limit() {
+    let insert = keyed_rows(100);
+    let mut work = Vec::new();
+    for indexes in [0, 5] {
+        let mut tables = Vec::new();
+        let mut limits = Limits::default();
+        let mut statements =
+            vec!["CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)".to_string()];
+        for index in 0..indexes {
+            statements.push(format!("CREATE INDEX i{index} ON t(b)"));
+        }
+        for sql in &statements {
+            let rows = execute_one(&mut tables, &mut limits, sql);
+            assert!(rows.is_ok_and(|rows| rows.is_empty()), "{sql}");
+        }
+        let before = limits.work.used();
+        let rows = execute_one(&mut tables, &mut limits, &insert);
+        assert!(rows.is_ok_and(|rows| rows.is_empty()));
+        work.push(limits.work.used() - before);
+    }
+    assert_eq!(work[1] - work[0], 5 * 100);
 }

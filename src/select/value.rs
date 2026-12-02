@@ -66,6 +66,11 @@ impl Deferred {
         });
     }
 
+    /// Removes each error that is after the mark `mark`, also an error that stays.
+    pub(super) fn truncate(&mut self, mark: usize) {
+        self.errors.truncate(mark);
+    }
+
     /// Takes all errors out, and gives the first one in the order of the statement.
     pub(super) fn first(&mut self) -> Option<Error> {
         self.errors.drain(..).next().map(|(error, _)| error)

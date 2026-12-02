@@ -3992,7 +3992,9 @@ first row of a subquery, at each of the two places of the cut. `sure` in
 `src/select/order.rs` has it: a place is sure when the two rows there differ in a term of the
 `ORDER BY`, or when each row that is equal to them in the terms has the same values with the
 same types. With no `ORDER BY` the order is sure for one table with no primary key and no
-index, with no `GROUP BY`. A place at the start or at the end of the rows is always sure.
+index, with no `GROUP BY`. Ticket #209 adds each read that the section `mod scan` knows: one
+table with an `INTEGER PRIMARY KEY`, with or without one index of one number column, in the
+forms there. A place at the start or at the end of the rows is always sure.
 - Rows that are equal in the terms and have the same values: `SELECT a FROM o ORDER BY a LIMIT
   3` gives `NULL, NULL, 1`, `SELECT a FROM o ORDER BY a LIMIT 1` gives `NULL`, and
   `SELECT a, b FROM o ORDER BY a LIMIT 4` gives `(NULL, 2)`, `(NULL, 6)`, `(1, 4)`, `(1.5, 3)`.
@@ -4221,7 +4223,9 @@ On `CREATE TABLE q(id INTEGER PRIMARY KEY, v INTEGER)` with the inserts `(5, 1)`
 
 Here: with a `LIMIT`, `Plan::run` reads such a table in the order of `key_order`. With no
 `LIMIT` it reads it in the order of the inserts, as before the ticket, and the rule of the
-section `first` for a subquery with no `LIMIT` did not change.
+section `first` for a subquery with no `LIMIT` did not change. Ticket #209 changed this: a
+statement with no `LIMIT` and no group gives its rows in the order of the key too, section
+`mod scan`.
 
 The second review of the pull request found that a correlated subquery runs its plan once for
 each row of the query around it, and that `Plan::run` sorted each table with a key again in
@@ -4421,7 +4425,9 @@ On `g` and `q`:
 ### One table with an index and no ORDER BY
 
 There is no one rule: SQLite reads the index in place of the table for some statements.
-`want` is the order of the inserts, `ORDER BY rowid`, and `alt` is the order of the index:
+These tables have no `INTEGER PRIMARY KEY`, and their forms stay the error. Ticket #209
+measured the rule for a table with such a key and one index of one number column: section
+`mod scan`. `want` is the order of the inserts, `ORDER BY rowid`, and `alt` is the order of the index:
 its columns and then `rowid`. Each cell is "rule / other" of the 64 tables with that index.
 
 | Statement | index `(a)` | `(a, b)` | `(c)` | `(b, a)` |
@@ -4632,6 +4638,290 @@ offset and the count of the `LIMIT` together, and two rows that are equal in eac
 the order in which they came. The measurements of that order are in the section
 `same_order`, part "ORDER BY with equal sort keys at the cut", and in the section
 `Grouping::directions`. The values of the terms compare as in the section `sort`.
+
+## mod scan
+
+In `src/select/scan.rs`: `reads`, `classify`, `mixed`, `term_of` and `index_order`, with
+`Plan::run` and `Plan::key_orders` in `src/select/tables.rs`, the field `descending` of `Table`
+and its undo in `src/select/transaction.rs`. Ticket #209. Measured with `yt sqlite` on SQLite
+3.46.1, on 2 Dec 2026, before the code of this section. Each file has
+`strftime('%Y-%m-%d %H:%M:%S', 'now')` as its first line: `.yt/eqp.sql` (06:20:24 UTC),
+`.yt/gen.sql` (06:26:28), `.yt/gen2.sql` (06:29:46) and `.yt/cases.sql` (06:36:09). This run had
+no network, and no document of SQLite promises one of these orders: each rule is from the
+measurements and is true for SQLite 3.46.1 only.
+
+The question: in which order does a `SELECT` with no `ORDER BY` give the rows of one table with
+an `INTEGER PRIMARY KEY`, with no index and with one index on one column, with no `WHERE`, with
+a `WHERE` on the key, with a `WHERE` on the column of the index, and with `LIMIT` and `OFFSET`?
+
+### Which index each form reads
+
+`EXPLAIN QUERY PLAN`, file `.yt/eqp.sql`, on `t(id INTEGER PRIMARY KEY, v INTEGER)` and
+`p(id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)` with `CREATE INDEX tv ON t(v)` and
+`CREATE INDEX pv ON p(v)`, and the rows `(86,15),(2,48),(56,7),(4,26),(54,32)` (with `w` 1 to 5
+in `p`):
+
+| Statement | Plan |
+|---|---|
+| `SELECT id, v FROM t`, `SELECT * FROM t`, `SELECT id FROM t`, `SELECT v FROM t`, `SELECT v, id FROM t LIMIT 3 OFFSET 1` | `SCAN t` |
+| `SELECT id, v FROM t WHERE v > 23`, also with `LIMIT 3`, `WHERE 23 < v`, `WHERE v > (SELECT 23)` | `SEARCH t USING COVERING INDEX tv (v>?)` |
+| `WHERE v = 26`, `v = +26`, `v IN (7, 48)`, `v IS NULL` | `SEARCH t USING COVERING INDEX tv (v=?)` |
+| `WHERE v BETWEEN 7 AND 30`, `v > 3 AND v < 30`, `v IS NOT NULL AND v < 30` | `SEARCH t USING COVERING INDEX tv (v>? AND v<?)` |
+| `WHERE v IS NOT NULL` | `SEARCH t USING COVERING INDEX tv (v>?)` |
+| `WHERE v <> 26`, `WHERE v + 0 > 23` | `SCAN t` |
+| `WHERE id > 3`, `id = 4`, `id IN (2, 54)`, `id BETWEEN 2 AND 60` | `SEARCH t USING INTEGER PRIMARY KEY (rowid>?)`, `(rowid=?)`, `(rowid=?)`, `(rowid>? AND rowid<?)` |
+| `WHERE id > 3 AND v > 20` | `SEARCH t USING INTEGER PRIMARY KEY (rowid>?)` |
+| `WHERE id > 3 AND v = 20` | `SEARCH t USING COVERING INDEX tv (v=? AND rowid>?)` |
+| `WHERE id = 3 AND v > 20` | `SEARCH t USING INTEGER PRIMARY KEY (rowid=?)` |
+| `WHERE v > 3 OR id < 2` | `MULTI-INDEX OR`, with `tv (v>?)` and `(rowid<?)` |
+| `SELECT * FROM p`, `SELECT w FROM p`, `SELECT * FROM p WHERE w > 2`, `SELECT id, v FROM p WHERE w > 2` | `SCAN p` |
+| `SELECT id, v FROM p`, `SELECT v FROM p`, `SELECT id FROM p` | `SCAN p USING COVERING INDEX pv` |
+| `SELECT * FROM p WHERE v > 23`, `WHERE v = 23` | `SEARCH p USING INDEX pv (v>?)`, `(v=?)` |
+| `SELECT * FROM p WHERE id > 3` | `SEARCH p USING INTEGER PRIMARY KEY (rowid>?)` |
+
+File `.yt/gen2.sql`: `SELECT id, v FROM h` on `h(id INTEGER PRIMARY KEY, v FLOAT, w INTEGER)` with
+an index on `v`, and `SELECT id, v FROM f` on `f(id INTEGER PRIMARY KEY, v INTEGER, t TEXT)` with
+an index on `v`, are `SCAN ... USING COVERING INDEX`, and `SELECT * FROM f` is `SCAN f`.
+`SELECT * FROM c WHERE v IS NOT NULL AND v < 3` is `SEARCH c USING INDEX cv (v>? AND v<?)`, and
+`SELECT * FROM d WHERE v IS NOT NULL` on a `DESC` index is `SCAN d`.
+`WHERE id BETWEEN 1 AND 9 AND v > 2`, `WHERE id IN (1, 2, 3) AND v > 2` and `WHERE id < 9 AND v
+IS NOT NULL` read the key, and `WHERE v BETWEEN 1 AND 3 AND id >= 2` and `WHERE id > 1 AND v IN
+(1, 2)` read the index. File `.yt/cases.sql`: `SELECT id, v FROM p WHERE id > 5 AND v > 10` is
+`SEARCH p USING COVERING INDEX pv (v>?)`, and `SELECT * FROM p WHERE v IS NOT NULL` is `SCAN p`.
+
+So SQLite reads the table in the order of the key, or the index: by its values and then by the
+key, as its rows are kept. An index scan of the whole table happens only when the index has
+each column that the statement reads and the table is wider than the index.
+
+### The generated tables
+
+`yt sqlite` runs one statement for each line and has no loop. So a trigger `AFTER INSERT ON
+seed` makes each round, and `INSERT INTO seed` of the numbers 1 to 400, from a recursive `WITH`,
+runs 400 rounds. Each round empties the tables and fills them from the seed `s`, with `x` from 1
+to `n = 3 + (s * 7) % 12`, in the order of `x`:
+- `id = (x * 37 + s * 13) % 41 - 8`: the keys are not in the order of the inserts.
+- `v = CASE WHEN (x + s) % 9 = 0 THEN NULL ELSE (x * x + s * x) % 7 END`: few values, so many
+  rows are equal in `v`, and some are NULL. `w = (x * 3 + s * x) % 5`.
+- `a(id, v)` with no index, `b(id, v)` with `CREATE INDEX bv ON b(v)`, `c(id, v, w)` with
+  `CREATE INDEX cv ON c(v)`, `d(id, v, w)` with `CREATE INDEX dv ON d(v DESC)`, `e(id, v, w)`
+  with `CREATE UNIQUE INDEX ew ON e(w)` and `w = (x * 7 + s) % 53` (no two rows equal),
+  `h(id, v FLOAT, w)` with `v + 0.5 * (x % 2)` and an index on `v`, and `f(id, v, t TEXT)` with
+  `t = 'r' || x` and an index on `v`. `id` is the `INTEGER PRIMARY KEY`, and each other column
+  is `INTEGER` but where named.
+- The constants: `c1 = s % 7 - 1`, `c2 = s % 7 + 1`, `k1 = (s * 3) % 41 - 8`,
+  `k2 = (s * 3) % 41 + 7`, `c3 = (s * 5) % 53`, and `LIMIT 1 + s % 5 OFFSET (s / 5) % 4`.
+
+For each shape the trigger runs `INSERT INTO g SELECT new.s, <shape>, quote(...) || ',' || ...
+FROM <table> ...`: the statement itself, with the same columns, so the rows of `g` get its
+order. It adds `want` and `alt` to `wt`: the rows as one text in the order of an `ORDER BY`, the
+rule (`want`) and the other order (`alt`), with the `LIMIT` after it. The last lines compare
+`got`, the rows of `g` of the shape in the order of their insert, with the two. At the end, on
+the tables of round 400, `SELECT * FROM b` and `SELECT id, v FROM b WHERE v > 1` gave the rows of
+`got` of that round in the same order, also for `SELECT id, v FROM c`: the statement in the
+`INSERT` reads as the statement alone does.
+
+In the table, "rule" is the number of the 400 rounds where `got` is `want`, "other" where it is
+`alt`, "differ" where `want` and `alt` are not the same text (so the round tells the two orders
+apart), and "no row" where the statement gives no row. A shape with `L` has the `LIMIT`.
+
+| Shape | Statement | `want` | rule | other | differ | no row |
+|---|---|---|---|---|---|---|
+| 1 | `SELECT id, v FROM a` | `id` | 400 | 15 | 385 | 0 |
+| 2 | `SELECT id, v FROM a WHERE v > c1` | `id` | 400 | 164 | 236 | 4 |
+| 3 L | `SELECT id, v FROM a WHERE id > k1` | `id` | 400 | 169 | 231 | 124 |
+| 4 | `SELECT id, v FROM a ORDER BY v` | `v, id` | 400 | 38 | 362 | 0 |
+| 5 | `SELECT id, v FROM b` | `id` | 400 | 15 | 385 | 0 |
+| 6 | `SELECT v FROM b` | `id` | 400 | 15 | 385 | 0 |
+| 7 | `SELECT id, v FROM b WHERE v > c1` | `v, id` | 400 | 164 | 236 | 4 |
+| 8 | `... FROM b WHERE v = c1` | `id` | 400 | 291 | 109 | 207 |
+| 9 | `... FROM b WHERE v IN (c1, c2, c1 + 4)` | `v, id` | 400 | 282 | 118 | 11 |
+| 10 | `... FROM b WHERE v BETWEEN c1 AND c2` | `v, id` | 400 | 149 | 251 | 6 |
+| 11 | `... FROM b WHERE v IS NULL` | `id` | 400 | 345 | 55 | 78 |
+| 12 | `... FROM b WHERE v IS NOT NULL` | `v, id` | 400 | 18 | 382 | 0 |
+| 13 | `... FROM b WHERE v IS NOT NULL AND v < c2` | `v, id` | 400 | 180 | 220 | 42 |
+| 14 | `... FROM b WHERE v <> c1` | `id` | 400 | 29 | 371 | 0 |
+| 15 | `... FROM b WHERE v + 0 > c1` | `id` | 400 | 164 | 236 | 4 |
+| 16 | `... FROM b WHERE id > k1` | `id` | 400 | 134 | 266 | 58 |
+| 17 | `... FROM b WHERE id > k1 AND v > c1` | `id` | 400 | 267 | 133 | 98 |
+| 18 | `... FROM b WHERE id < k2 AND v < c2` | `id` | 400 | 209 | 191 | 66 |
+| 19 | `... FROM b WHERE v = +c1` | `id` | 400 | 291 | 109 | 207 |
+| 20 | `... FROM b WHERE +v > c1` | `id` | 400 | 164 | 236 | 4 |
+| 21 | `... FROM b WHERE c1 < v` | `v, id` | 400 | 164 | 236 | 4 |
+| 22 | `... FROM b WHERE v NOT BETWEEN c1 AND c2` | `id` | 400 | 133 | 267 | 16 |
+| 23 | `... FROM b WHERE v NOT IN (c1, c2)` | `id` | 400 | 75 | 325 | 10 |
+| 24 | `... FROM b WHERE id IN (k1, k1 + 3, k1 + 7, k1 + 12, k1 + 20) AND v > c1` | `id` | 400 | 382 | 18 | 286 |
+| 25 L | `... FROM b WHERE v > c1` | `v, id` | 400 | 187 | 213 | 90 |
+| 26 L | `SELECT id, v FROM b` | `id` | 400 | 43 | 357 | 7 |
+| 27 | `SELECT * FROM c` | `id` | 400 | 15 | 385 | 0 |
+| 28 | `SELECT id, v FROM c` | `v, id` | 400 | 15 | 385 | 0 |
+| 29 | `SELECT v FROM c` | `v, id` | 400 | 15 | 385 | 0 |
+| 30 | `SELECT id FROM c` | `v, id` | 400 | 15 | 385 | 0 |
+| 31 | `SELECT w FROM c` | `id` | 400 | 91 | 309 | 0 |
+| 32 | `SELECT * FROM c WHERE v > c1` | `v, id` | 400 | 164 | 236 | 4 |
+| 33 | `SELECT id, v FROM c WHERE w > 1` | `id` | 400 | 118 | 282 | 80 |
+| 34 | `SELECT * FROM c WHERE v IS NOT NULL` | `id` | 400 | 18 | 382 | 0 |
+| 35 | `SELECT id, v FROM c WHERE v IS NOT NULL` | `v, id` | 400 | 18 | 382 | 0 |
+| 36 | `SELECT id, w FROM c WHERE v < c2` | `v, id` | 400 | 180 | 220 | 42 |
+| 37 | `SELECT id, v FROM c WHERE id > k1` | `id` | 400 | 134 | 266 | 58 |
+| 38 | `SELECT id, v FROM c WHERE v <> c1` | `v, id` | 400 | 29 | 371 | 0 |
+| 39 L | `SELECT id, v FROM c` | `v, id` | 400 | 43 | 357 | 7 |
+| 40 L | `SELECT * FROM c WHERE v > c1` | `v, id` | 400 | 187 | 213 | 90 |
+| 41 | `SELECT id, v FROM d` | `v DESC, id` | 400 | 4 | 396 | 0 |
+| 42 | `SELECT * FROM d WHERE v > c1` | `v DESC, id` | 400 | 140 | 260 | 4 |
+| 43 L | `SELECT id, v FROM d WHERE v BETWEEN c1 AND c2` | `v DESC, id` | 400 | 141 | 259 | 100 |
+| 44 | `SELECT * FROM d` | `id` | 400 | 4 | 396 | 0 |
+| 45 | `SELECT id, w FROM e WHERE w > c3` | `w, id` | 400 | 110 | 290 | 38 |
+| 46 | `SELECT id, w FROM e` | `w, id` | 400 | 0 | 400 | 0 |
+| 47 L | `SELECT * FROM e WHERE w < c3` | `w, id` | 400 | 159 | 241 | 122 |
+| 48 | `... FROM b WHERE v > c1 AND v < c2 + 2` | `v, id` | 400 | 260 | 140 | 4 |
+| 49 | `... FROM b WHERE v >= c1 AND id <> k1` | `v, id` | 400 | 94 | 306 | 5 |
+| 50 | `... FROM b WHERE v > c1 OR id < k1` | `v, id` | 113 | 38 | 339 | 1 |
+| 51 | `... FROM b WHERE id BETWEEN k1 AND k2` | `id` | 400 | 171 | 229 | 63 |
+| 52 | `... FROM b WHERE id IN (k1, k1 + 3, k1 + 7, k1 + 12, k1 + 20)` | `id` | 400 | 339 | 61 | 227 |
+| 53 | `SELECT id, v FROM d WHERE v IS NOT NULL` | `v DESC, id` | 400 | 14 | 386 | 0 |
+| 54 | `... FROM b WHERE id > k1 AND v IN (c1, c2)` | `v, id` | 400 | 345 | 55 | 128 |
+| 55 | `... FROM b WHERE id >= k1 AND v BETWEEN c1 AND c2` | `v, id` | 400 | 274 | 126 | 97 |
+| 56 | `SELECT DISTINCT v FROM a` (`want`: `GROUP BY v ORDER BY min(id)`, `alt`: `ORDER BY v`) | | 400 | 15 | 385 | 0 |
+| 61 | `SELECT * FROM c WHERE v IS NOT NULL AND v < c2` | `v, id` | 400 | 180 | 220 | 42 |
+| 62 | `SELECT * FROM c WHERE v IN (c1, c2, c1 + 4)` | `v, id` | 400 | 282 | 118 | 11 |
+| 63 | `SELECT * FROM c WHERE v BETWEEN c1 AND c2` | `v, id` | 400 | 149 | 251 | 6 |
+| 64 | `SELECT * FROM d WHERE v IS NOT NULL` | `id` | 400 | 14 | 386 | 0 |
+| 65 | `... FROM b WHERE id BETWEEN k1 AND k2 AND v > c1` | `id` | 400 | 307 | 93 | 120 |
+| 66 | `... FROM b WHERE v > c1 AND v < c2 + 2 AND id > k1` | `v, id` | 400 | 327 | 73 | 109 |
+| 67 | `SELECT id, v FROM h` | `v, id` | 400 | 11 | 389 | 0 |
+| 68 | `SELECT id, v FROM h WHERE v > c1 + 0.5` | `v, id` | 400 | 116 | 284 | 4 |
+| 69 L | `SELECT * FROM h WHERE id > k1` | `id` | 400 | 161 | 239 | 124 |
+| 70 | `SELECT id, v FROM f` | `v, id` | 400 | 15 | 385 | 0 |
+| 71 | `SELECT * FROM f` | `id` | 400 | 15 | 385 | 0 |
+| 72 L | `SELECT id, v FROM f WHERE v < c2` | `v, id` | 400 | 200 | 200 | 121 |
+| 73 | `... FROM b WHERE id < k2 AND v IS NOT NULL` | `id` | 400 | 54 | 346 | 10 |
+| 74 | `SELECT id, v FROM c WHERE id > k1 AND v > c1` | `v, id` | 400 | 267 | 133 | 98 |
+| 75 | `SELECT * FROM c WHERE id > k1 AND v BETWEEN c1 AND c2` | `v, id` | 400 | 278 | 122 | 110 |
+| 76 L | `... FROM b WHERE id > k1 AND v > c1` | `id` | 400 | 287 | 113 | 211 |
+| 77 | `... FROM b WHERE v > c1 AND id IN (k1, k1 + 3, k1 + 7, k1 + 12, k1 + 20)` | `id` | 400 | 382 | 18 | 286 |
+| 78 | `... FROM b WHERE v BETWEEN c1 AND c2 AND id >= k1` | `v, id` | 400 | 274 | 126 | 97 |
+| 79 | `... FROM b WHERE v IN (c1, c2) AND id > k1` | `v, id` | 400 | 345 | 55 | 128 |
+| 80 | `... FROM b WHERE v > c1 AND id > k1` | `id` | 400 | 267 | 133 | 98 |
+| 81 | `... FROM b WHERE v = c1 AND id > k1` | `id` | 400 | 360 | 40 | 283 |
+| 82 | `SELECT id, v FROM c WHERE v > c1 AND w = 2` | `v, id` | 400 | 368 | 32 | 181 |
+| 83 L | `SELECT id FROM b WHERE v > c1` | `v, id` | 400 | 187 | 213 | 90 |
+| 84 L | `SELECT v FROM a WHERE v > c1` | `id` | 400 | 205 | 195 | 90 |
+
+`...` is `SELECT id, v`. For shape 55 and 74 the script had the order of the key as `want` and
+the order of the index as `alt`. Each of the 400 rounds gave the order of the index, and 274
+(shape 55) and 267 (shape 74) gave the order of the key, which was the same text in those rounds.
+The table gives the two shapes with the order of the index as `want`, the rule that the engine
+follows and that `generated_rounds_give_the_order_of_sqlite` holds, so its numbers are the
+measured numbers of the script with `rule` and `other` swapped. `want` of shape 50 gave 113,
+`alt` 38: an `OR` has no one rule. Each other shape gave its `want` on each of the 400 rounds,
+so 24,000 + 9,600 statements, 79 shapes with a rule on 400 rounds each, gave the rule.
+
+### The rule
+
+For one table with an `INTEGER PRIMARY KEY` `k` and no `ORDER BY`, `GROUP BY`, aggregate
+function or `DISTINCT`:
+- With no index, the order of the key, with each `WHERE` (shapes 1, 2, 3, 84, and the section
+  `same_order`). An `ORDER BY` with equal sort keys keeps that order (shape 4), and a `DISTINCT`
+  keeps the first row of each value in it (shape 56), also with no `LIMIT`.
+- With one index on one column `c`, ascending, descending or unique:
+  - `c = <constant>`, `c IS NULL` or `k = <constant>`: the rows have one value of `c` or one key,
+    so the order of the key is the order of the index (shapes 8, 11, 19, 81).
+  - A term on `c` (`<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, also as `<constant> < c`) and none on
+    `k`: the order of the index, with each set of columns (shapes 7, 9, 10, 13, 21, 25, 32, 36,
+    40, 42, 43, 45, 47, 48, 61, 62, 63, 68, 72, 82, 83). `IS NOT NULL` alone: the order of the
+    index when the index has each column that the statement reads (shapes 12, 35, 53), and the
+    order of the key if not (shapes 34, 64).
+  - A term on `k` and none on `c`: the order of the key (shapes 16, 37, 51, 52, 69).
+  - No term on `k` or `c` (also `c <> x`, `c + 0 > x`, `+c > x`, `c NOT BETWEEN`, `c NOT IN`,
+    `k <> x`, and terms on other columns): the order of the index when the index has each column
+    that the statement reads and the table has 3 columns or more (shapes 28, 29, 30, 38, 39, 41,
+    46, 67, 70), and the order of the key if not (shapes 5, 6, 14, 15, 20, 22, 23, 26, 27, 31,
+    33, 44, 71). The type of a third column does not change it (shape 70 has a `TEXT` column).
+  - Terms on `k` and `c` together: one end of a range on `k` with both ends on `c`, or with an
+    `IN` on `c` when the index has each column: the order of the index (shapes 54, 55, 66, 75,
+    78, 79). One end on each, when the index has each column of a table of 3 columns: the index
+    (shape 74). On a table of 2 columns, a range or an `IN` on `k` with one end on `c`, or one
+    end on `k` with `c IS NOT NULL`: the order of the key (shapes 17, 18, 24, 65, 73, 76, 77,
+    80). Each other combination is not measured.
+  - An `OR` on `k` or `c`: no rule (shape 50).
+- The order of the index is the order of its values, NULL first, the numbers by their value,
+  and two equal values in the order of the key; a `DESC` index has the values the other way,
+  with NULL last, and the key still ascending (shapes 41, 42, 43, 53).
+
+The width of a table in SQLite comes from the declared types of its columns, and an index on a
+`TEXT` or `VARCHAR(<n>)` column has the width of that type. The engine keeps no `<n>`, so an
+index on a text column has no rule here.
+
+### The rows of each form
+
+File `.yt/cases.sql`, on `n`, `t`, `p`, `d` and `f`, each with the rows `(86,15)`, `(2,48)`,
+`(56,7)`, `(4,26)`, `(54,32)`, `(9,NULL)`, `(30,26)`, `(71,7)` in this order (`w` 1 to 8 in `p`,
+`d` and `f`, and in `f` the values `15.5, 48.0, 7.25, 26.0, 32.5, NULL, 26.0, 7.25`). `n` has no
+index, `t` (2 columns) and `p` (3 columns) an index on `v`, `d` one on `v DESC` and `f` one on
+its `FLOAT` column `v`. The tests of `src/select/scan/tests.rs` hold each statement and its rows.
+- No index: `SELECT * FROM n` gives `(2,48), (4,26), (9,NULL), (30,26), (54,32), (56,7), (71,7),
+  (86,15)`, `SELECT v FROM n WHERE id > 5` gives `NULL, 26, 32, 7, 7, 15`, `SELECT id, v FROM n
+  ORDER BY v` gives `(9,NULL), (56,7), (71,7), (86,15), (4,26), (30,26), (54,32), (2,48)`, and
+  `SELECT DISTINCT v FROM n` gives `48, 26, NULL, 32, 7, 15`.
+- No term: `SELECT * FROM t` and `SELECT id, v FROM t` give the order of the key; `SELECT id, v
+  FROM p` gives `(9,NULL), (56,7), (71,7), (86,15), (4,26), (30,26), (54,32), (2,48)`; `SELECT *
+  FROM p` gives the order of the key; `SELECT id, v FROM d` gives `(2,48), (54,32), (4,26),
+  (30,26), (86,15), (56,7), (71,7), (9,NULL)`.
+- The key: `SELECT * FROM t WHERE id > 5` gives `(9,NULL), (30,26), (54,32), (56,7), (71,7),
+  (86,15)`, and `SELECT v FROM t WHERE id IN (86, 4, 30)` gives `26, 26, 15`.
+- The index: `SELECT id, v FROM t WHERE v > 23` gives `(4,26), (30,26), (54,32), (2,48)`,
+  `v = +26` gives `(4,26), (30,26)`, `v IN (48, 7, 26)` gives `(56,7), (71,7), (4,26), (30,26),
+  (2,48)`, `v IS NOT NULL AND v < 30` gives `(56,7), (71,7), (86,15), (4,26), (30,26)`, `v <> 26`
+  gives `(2,48), (54,32), (56,7), (71,7), (86,15)`, and `SELECT * FROM p WHERE v IS NOT NULL`
+  gives the order of the key.
+- Both: `SELECT id, v FROM t WHERE id > 5 AND v > 10` gives `(30,26), (54,32), (86,15)`, `id >= 5
+  AND v BETWEEN 7 AND 30` gives `(56,7), (71,7), (86,15), (30,26)`, and `SELECT id, v FROM p WHERE
+  id > 5 AND v > 10` gives `(86,15), (30,26), (54,32)`.
+- `LIMIT`: `SELECT id, v FROM t WHERE v > 23 LIMIT 3` gives `(4,26), (30,26), (54,32)`, the
+  example of the ticket on more rows, `SELECT id, v FROM p LIMIT 3 OFFSET 1` gives `(56,7),
+  (71,7), (86,15)`, and `SELECT id, v FROM d WHERE v BETWEEN 7 AND 30 LIMIT 3` gives `(4,26),
+  (30,26), (86,15)`. `SELECT id, v FROM t WHERE v > 10 OR id < 5 LIMIT 2` gives `(86,15), (4,26)`.
+- `INSERT INTO r SELECT id, v FROM t WHERE v > 10`, then `... FROM p` and `... FROM n`, on `r(a
+  INTEGER, b INTEGER)`, give `r` its rows in the three orders above, one after the other.
+- The direction of an index and a transaction: on `d`, after `BEGIN` and `DROP INDEX dv`,
+  `SELECT id, v FROM d` gives the order of the key; after `CREATE INDEX dv ON d(v)` it gives the
+  ascending order of the index; after `ROLLBACK` it gives the `DESC` order again. After `BEGIN`,
+  `DROP INDEX dv` and `ROLLBACK`, `SELECT id, v FROM d WHERE v > 10` gives `(2,48), (54,32),
+  (4,26), (30,26), (86,15)`, and after `DROP INDEX dv` with no transaction, the order of the key.
+
+### Here
+
+`scan::reads` gives the order of each table, `Read`. `classify` has the rule above for one table
+with an `INTEGER PRIMARY KEY` and one index on one `INTEGER` or `FLOAT` column, and `Read::Unknown`
+for each form that the rule does not cover: an index of more columns, two indexes, an index on
+the key or on a text column, a term that names `k` or `c` in a form that is not in the list
+(an `OR`, `IS`, a subquery, `IN ( <select> )`, a column on both sides), and each combination of
+terms that is not measured. A table with an index in a `SELECT` with `GROUP BY`, an aggregate
+function, `DISTINCT` or `ORDER BY` is `Read::Unknown` too: SQLite can read an index for them,
+and that is not measured here. Two or more tables with a `WHERE` have no rule, as before.
+
+`Plan::run` reads the rows in the order of `reads` when the order is seen: with a `LIMIT`, in an
+`INSERT` (ticket #250: `rows_for_insert` tells the `INSERT` that the order is the one of SQLite
+when each read is known), and in the result of a statement with no `GROUP BY` and no aggregate
+function when each read is known. A statement with a group, a subquery of an `IN` or an `EXISTS`
+with no `LIMIT`, and a read with no rule and no `LIMIT` make no sort: their order is not seen,
+or not known. `Plan::key_orders` makes the order of each table one time for a plan, with
+`key_order` or `index_order`, and the run that makes it charges one unit of the work limit for
+each row of a table with an `INTEGER PRIMARY KEY`, the rule of ticket #218. With a `LIMIT` and a
+read with no rule, a cut between two rows is the error of the section `mod limit`, as before.
+
+The engine keeps the direction of an index of one column in `Table::descending`. A `DROP INDEX`
+moves it to `Transaction::directions` in an open transaction, and the undo of that `DROP INDEX`
+puts it back with the index, so a `ROLLBACK` gives the index its direction again. `BEGIN` and
+`COMMIT` empty that list and read no table.
+
+An `INSERT ... SELECT` from a table with an index keeps the rule of ticket #250 for a clash:
+the `SELECT` gives its rows in the order of `reads`, but `rows_for_insert` calls that order not
+known, so `FAIL`, and `IGNORE` or `REPLACE` with two rows that clash and differ, stay the error
+of an order that is not known. SQLite gives a value there: part "Rows with the same values" of
+the section `insert_order_known` measured `INSERT OR FAIL INTO u SELECT b + 20, b + 20 FROM s`,
+"UNIQUE constraint failed: u.a" with the rows 25 and 27 in `u`. The test of that part is not
+one that ticket #209 may change, so the error stays.
 
 ## mod changes
 

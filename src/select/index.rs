@@ -1,8 +1,9 @@
 //! `CREATE INDEX`, and the check of a unique index for the new rows of a table.
 //!
 //! The syntax is from https://www.sqlite.org/lang_createindex.html.
-//! The engine keeps the name, the table and the columns of an index. It does not use an index
-//! to find rows, so an index changes the result of no `SELECT`.
+//! The engine keeps the name, the table and the columns of an index, and in its table the
+//! direction of an index of one column. It does not use an index to find rows. An index
+//! changes only the order of the rows of a `SELECT` with no `ORDER BY`: the module `scan`.
 //! A unique index also keeps the key of each row of its table, so the check of a new row is
 //! one lookup and does not read the rows.
 //! Measurements: `docs/sqlite-measurements.md`, sections `mod index`, `Index`, `NewKeys::check`
@@ -183,11 +184,13 @@ pub(super) fn create_index(
     }
     parser.pos += 1;
     let mut names = Vec::new();
+    let mut descending = false;
     loop {
         names.push(parser.name()?);
-        // The order of an index column changes no result, so it is not kept.
-        if !parser.keyword("ASC") {
-            parser.keyword("DESC");
+        // The direction of an index of one column gives the order in which SQLite reads its
+        // rows: the module `scan`.
+        if !parser.keyword("ASC") && parser.keyword("DESC") {
+            descending = true;
         }
         match parser.peek() {
             Some(Token::Comma) => parser.pos += 1,
@@ -261,6 +264,8 @@ pub(super) fn create_index(
     let after = before + usize::from(unique);
     let undo = transaction.entry_units(replaced(table, rows, before));
     work.charge(replaced(table, rows, after).saturating_add(undo))?;
+    let one_column = index.columns.len() == 1;
+    table.descending.push(one_column.then_some(descending));
     table.indexes.push(index);
     table.replace_places();
     transaction.record(Undo::CreateIndex { table: at });

@@ -230,9 +230,17 @@ td {
 /* The chart keeps its width: on a narrow screen its box scrolls, so the marks stay apart. */
 .chart svg {
   display: block;
+  flex: none;
+}
+/* The labels of the axis stay at the left side of the box when the chart scrolls. */
+.chart .labels {
+  position: sticky;
+  left: 0;
+  background: var(--box);
 }
 /* The border is on the box, not on the chart, so the box has its whole border also when the chart is wider. */
 .chart .scroll {
+  display: flex;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--box);

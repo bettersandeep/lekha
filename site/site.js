@@ -484,14 +484,18 @@ Promise.all(
   // Each merge has MIN_STEP pixels at least, so the chart can be wider than the space. Then its box scrolls.
   // Each mark is at most `half` wide on each side of its middle, so two marks next to each other have a gap of 2 pixels
   // at least. Only the height of a diamond is more than `half`.
+  // The labels of the axis are in a column of their own, which stays at the left side of the box when the chart scrolls.
+  // It returns the column and the chart.
   function chart(merges, space) {
     const height = 220;
-    const left = 56;
+    const left = 4;
     const right = 12;
     const top = 18;
     const bottom = 28;
     const most = Math.max(...merges.map((merge) => merge.passed));
-    const step = Math.max(MIN_STEP, (space - left - right) / merges.length);
+    // ponytail: 8 pixels for each character of the widest label, more than a character of 12px text needs.
+    const gutter = 8 * count(most).length + 10;
+    const step = Math.max(MIN_STEP, (space - gutter - left - right) / merges.length);
     const width = Math.ceil(left + right + step * merges.length);
     const half = Math.min(6, (step - 2) / 2);
     const fixed = (n) => String(Math.round(n * 10) / 10);
@@ -519,12 +523,12 @@ Promise.all(
 
     // The axes. The marks have the same numbers, so a screen reader does not need this part.
     const axes = svg("g", { "aria-hidden": "true" });
-    // A label ends 10 pixels left of the line, and the first mark starts right of the line, so they never touch.
+    const labels = svg("svg", { class: "labels", viewBox: `0 0 ${gutter} ${height}`, width: gutter, height, "aria-hidden": "true" });
+    // A label ends 10 pixels left of the line (6 in its column and 4 in the chart), and the first mark starts right of
+    // the line, so they never touch.
     for (const passed of most === 0 ? [0] : [0, most]) {
-      axes.append(
-        svg("line", { class: "axis", x1: left, x2: width - right, y1: y(passed), y2: y(passed) }),
-        svg("text", { x: left - 10, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed)),
-      );
+      axes.append(svg("line", { class: "axis", x1: left, x2: width - right, y1: y(passed), y2: y(passed) }));
+      labels.append(svg("text", { x: gutter - 6, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed)));
     }
     axes.append(svg("text", { x: left, y: height - 9 }, `#${first.pr}`));
     if (merges.length > 1) {
@@ -563,7 +567,7 @@ Promise.all(
       }
       root.append(mark);
     });
-    return root;
+    return [labels, root];
   }
 
   // The chart with its text. It draws again when the width of the page changes.
@@ -611,7 +615,7 @@ Promise.all(
       const space = Math.max(CHART_MIN_WIDTH, Math.min(CHART_WIDTH, box));
       if (space !== drawn) {
         drawn = space;
-        holder.replaceChildren(chart(merges, space));
+        holder.replaceChildren(...chart(merges, space));
         // The newest merge is on the right, so the box opens at its end.
         holder.scrollLeft = holder.scrollWidth;
       }
@@ -991,7 +995,7 @@ async function compare(text, lekha, number) {
   h2.textContent = "lekha";
   const p2 = document.createElement("p");
   p2.textContent = /\bFROM\b/i.test(last)
-    ? "reads the rows of each table of the statement one by one, and keeps the rows that the WHERE keeps. It does not use a key or an index to find rows yet, so where SQLite finds a few rows by its key, lekha reads them all."
+    ? "reads the rows of each table of the statement one by one, and keeps the rows that the WHERE keeps. It uses a key or an index only for a SELECT on one table with = or IN and numbers, on the INTEGER PRIMARY KEY or on the first column of an index of an INTEGER or FLOAT column. In each other case, also in joins, UPDATE and DELETE, it reads every row."
     : "computes the values, with no table.";
   lekhaBox.append(h2, p2);
   plans.push(lekhaBox, sqliteBox);

@@ -17,6 +17,7 @@
 <p class="made">AI coding agents wrote the code, in a <a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> named yantra.</p>
 <p id="score"></p>
 <p class="links"><a href="https://github.com/bettersandeep/lekha">Source on GitHub</a> <a href="https://github.com/bettersandeep/lekha/blob/main/AGENTS.md">Rules for the agents</a></p>
+<p class="note">lekha keeps all data in memory. Each run starts with an empty database, and nothing is saved. Files on disk are not built yet.</p>
 </header>
 <section class="play" aria-labelledby="try">
 <h2 id="try">Try it</h2>
@@ -26,6 +27,15 @@
 <p class="hint">"Ask the Pi" runs it on a Raspberry Pi.</p>
 <h3 id="result-title">Result</h3>
 <div id="result" role="status" aria-labelledby="result-title"></div>
+<section class="compare" id="compare" aria-labelledby="compare-title" hidden>
+<h3 id="compare-title">The same script in real SQLite</h3>
+<p id="verdict"></p>
+<div id="sqlite-result"></div>
+<div id="bars" class="bars"></div>
+<h3>How each engine ran it</h3>
+<div id="plans" class="plans"></div>
+<p class="hint">SQLite runs in your browser too: SQLite 3.45.2, compiled to WebAssembly (sql.js 1.10.3), loaded from this site.</p>
+</section>
 <h3>Examples that work</h3>
 <p class="hint">Each run starts with an empty database, so each example makes its own tables.</p>
 <ul class="examples">

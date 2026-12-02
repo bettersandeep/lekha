@@ -15,7 +15,7 @@ use super::Parser;
 use super::tables::{Key, Table, key, unique_failed};
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
-use super::work::{Work, replaced, unique_indexes, units};
+use super::work::{Work, replaced, units};
 use crate::Error;
 use crate::lexer::Token;
 
@@ -260,8 +260,8 @@ pub(super) fn create_index(
     } else {
         work.charge(units(rows))?;
     }
-    let before = unique_indexes(table);
-    let after = before + usize::from(unique);
+    let before = table.indexes.len();
+    let after = before + 1;
     let undo = transaction.entry_units(replaced(table, rows, before));
     work.charge(replaced(table, rows, after).saturating_add(undo))?;
     let one_column = index.columns.len() == 1;

@@ -797,6 +797,7 @@ The database counts the units from the time when it is new, over the statements 
 A statement that takes the count above the limit is an error that names the limit, `too much work: the statements of this database need more than the work limit of 1000000 units`, and it changes nothing, as each statement that is an error. Inside a transaction the transaction stays open. The count stays above the limit, so each later statement with work is the same error. A statement with no unit, such as `SELECT 1` or `COMMIT`, still runs.
 A `ROLLBACK`, and the rollback of a constraint error of `OR ROLLBACK`, never fail on this limit and cost no unit: each statement in a transaction pays for the undo of its entry in the log when it writes the entry. The log applies its entries in reverse order, so each entry finds its table with the rows that it had when the entry was written, and the units paid are the bound of its undo.
 A write pays for each row and key that it changes before it changes the first one. A statement that passes the limit there changes nothing.
+An index that is not unique keeps a key for each row too, for the lookup by its first column, so it adds one key to the cost of each row that a write adds, removes or moves.
 
 The units:
 

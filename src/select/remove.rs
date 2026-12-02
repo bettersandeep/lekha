@@ -165,9 +165,9 @@ fn kept<'a>(
 /// open transaction the undo entry, whose undo makes the places of each index again.
 fn drop_index_units(table: &Table, at: usize, transaction: &Transaction) -> u64 {
     let rows = table.rows.len();
-    let before = unique_indexes(table);
+    let before = table.indexes.len();
     let unique = table.indexes.get(at).is_some_and(Index::is_unique);
-    let after = before - usize::from(unique);
+    let after = before.saturating_sub(1);
     let keys = if unique { units(rows) } else { 0 };
     let undo = transaction.entry_units(replaced(table, rows, before));
     keys.saturating_add(replaced(table, rows, after))
@@ -187,7 +187,7 @@ fn delete_units(table: &Table, removed: usize, transaction: &Transaction) -> u64
     let undo = units(removed)
         .saturating_mul(1 + units(unique))
         .saturating_add(units(stay))
-        .saturating_add(replaced(table, rows, unique));
+        .saturating_add(replaced(table, rows, table.indexes.len()));
     apply.saturating_add(transaction.entry_units(undo))
 }
 

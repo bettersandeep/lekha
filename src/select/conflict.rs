@@ -438,7 +438,7 @@ impl Done {
             let delete = removed
                 .saturating_mul(1 + units(unique))
                 .saturating_add(units(rows))
-                .saturating_add(replaced(table, rows, unique));
+                .saturating_add(replaced(table, rows, table.indexes.len()));
             undo = undo.saturating_add(transaction.entry_units(delete));
         }
         if added > 0 {

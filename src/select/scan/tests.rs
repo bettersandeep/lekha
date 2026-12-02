@@ -890,3 +890,30 @@ fn lookup_by_the_key_finds_no_row_for_the_real_minus_two_to_the_63() {
         ],
     );
 }
+
+// A finding of the review of PR #279: each index that is not unique keeps a key for each row
+// in `Table::firsts`, so a write counts one more unit for each such index and each row. Five
+// such indexes on 100 new rows are 500 more units than no index.
+#[test]
+fn an_index_that_is_not_unique_counts_its_keys_in_the_work_limit() {
+    let insert = keyed_rows(100);
+    let mut work = Vec::new();
+    for indexes in [0, 5] {
+        let mut tables = Vec::new();
+        let mut limits = Limits::default();
+        let mut statements =
+            vec!["CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)".to_string()];
+        for index in 0..indexes {
+            statements.push(format!("CREATE INDEX i{index} ON t(b)"));
+        }
+        for sql in &statements {
+            let rows = execute_one(&mut tables, &mut limits, sql);
+            assert!(rows.is_ok_and(|rows| rows.is_empty()), "{sql}");
+        }
+        let before = limits.work.used();
+        let rows = execute_one(&mut tables, &mut limits, &insert);
+        assert!(rows.is_ok_and(|rows| rows.is_empty()));
+        work.push(limits.work.used() - before);
+    }
+    assert_eq!(work[1] - work[0], 5 * 100);
+}

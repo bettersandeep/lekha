@@ -7,9 +7,18 @@ const MAX_SQL = 2000; // Bytes. wasm/src/lib.rs has the same limit.
 const PI_HOST = "lekha.bettersandeep.com";
 const ON_PI = location.hostname === PI_HOST;
 const PI_URL = ON_PI ? "/query" : `https://${PI_HOST}/query`;
+// Real SQLite on the same Pi, as its own service (sqlite-server/), with the same answer form.
+const PI_SQLITE_URL = ON_PI ? "/sqlite/query" : `https://${PI_HOST}/sqlite/query`;
 const PI_TIMEOUT_MS = 5000;
 const sql = document.getElementById("sql");
 const result = document.getElementById("result");
+// The last line of the comparison says where SQLite ran. The page has the line of a run in the browser.
+const BROWSER_SOURCE = document.getElementById("compare-source").textContent;
+const PI_SOURCE =
+  "On the Raspberry Pi, real SQLite runs next to lekha as its own service, on the same hardware, behind Python. The times are those of each engine on the Pi, without the network.";
+// Under this time the Pi shows no speed comparison. sqlite-server adds a fixed time to each script: on a Mac,
+// 0.074 ms against 0.020 ms for the same script in bare SQLite, and 17.5 ms against 17.0 ms for a big one (2 Dec).
+const PI_MIN_MS = 5;
 const compiled = fetch("lekha.wasm")
   .then((response) => response.arrayBuffer())
   .then((bytes) => WebAssembly.compile(bytes));
@@ -94,7 +103,7 @@ function engineTime(header) {
 // whole request as the browser measured them, and the time of the engine on the Pi (null when the header is missing),
 // or { reason } when the Pi did not answer.
 // The body is a string, so the request is a simple CORS request with no preflight.
-async function askPi(text) {
+async function askPi(url, text) {
   const control = new AbortController();
   let late = false;
   // The limit covers the full request: the headers and the body of the response.
@@ -104,7 +113,7 @@ async function askPi(text) {
   }, PI_TIMEOUT_MS);
   const start = performance.now();
   try {
-    const response = await fetch(PI_URL, {
+    const response = await fetch(url, {
       method: "POST",
       body: text,
       signal: control.signal,
@@ -221,7 +230,9 @@ async function ask() {
   waiting.className = "hint source";
   waiting.textContent = "Asking the Raspberry Pi.";
   result.replaceChildren(waiting);
-  const reply = await askPi(sql.value);
+  // Both requests go at once. Each engine time comes from its own Server-Timing, so the two do not slow each other's number.
+  const sqliteAsked = askPi(PI_SQLITE_URL, sql.value);
+  const reply = await askPi(PI_URL, sql.value);
   if (number !== newest) return;
   if (reply.answer === undefined) {
     const error = document.createElement("p");
@@ -230,7 +241,42 @@ async function ask() {
     result.replaceChildren(error);
     return;
   }
+  // The answer of lekha shows at once. A slow SQLite only delays the comparison.
   show(reply.answer, timeNote("the Raspberry Pi", reply.engine, "request", reply.ms));
+  const sqliteReply = await sqliteAsked;
+  if (number !== newest) return;
+  comparePi(sql.value, reply, sqliteReply);
+}
+
+// The comparison of a run on the Pi: lekha and SQLite on the same hardware. No plans: the Pi sends none.
+function comparePi(text, reply, sqliteReply) {
+  document.getElementById("plans-title").hidden = true;
+  document.getElementById("plans").replaceChildren();
+  document.getElementById("compare-source").textContent = PI_SOURCE;
+  if (sqliteReply.answer === undefined) {
+    const verdict = document.getElementById("verdict");
+    verdict.className = "verdict";
+    verdict.textContent = `SQLite on the Raspberry Pi did not answer: ${sqliteReply.reason}.`;
+    document.getElementById("sqlite-result").replaceChildren();
+    document.getElementById("bars").replaceChildren();
+  } else {
+    const a = reply.engine === null ? null : Number(reply.engine);
+    const b = sqliteReply.engine === null ? null : Number(sqliteReply.engine);
+    // As in the browser: no speed comparison when SQLite gives an error.
+    const timed = a !== null && b !== null && sqliteReply.answer.ok;
+    if (!timed || Math.max(a, b) < PI_MIN_MS) {
+      fillCompare(text, reply.answer, sqliteReply.answer, null);
+      if (timed) {
+        const line = document.createElement("p");
+        line.className = "hint";
+        line.textContent = `Both engines took under ${PI_MIN_MS} ms. SQLite on the Pi runs behind Python, which adds a small fixed time to each script, so a short script does not compare the two engines. Try a bigger script.`;
+        document.getElementById("bars").replaceChildren(line);
+      }
+    } else {
+      fillCompare(text, reply.answer, sqliteReply.answer, { a, b, aText: `${reply.engine} ms`, bText: `${sqliteReply.engine} ms`, floor: 0.0005, tiny: 0, tinyText: "" });
+    }
+  }
+  document.getElementById("compare").hidden = false;
 }
 
 document.getElementById("run").addEventListener("click", run);
@@ -846,19 +892,11 @@ function bar(name, ms, max, label) {
   return line;
 }
 
-async function compare(text, lekha, number) {
-  const panel = document.getElementById("compare");
-  let SQL;
-  try {
-    SQL = await loadSqlite();
-  } catch {
-    panel.hidden = true;
-    return;
-  }
-  if (number !== newest) return;
-  runSqlite(SQL, text); // The first run of a new module is slow, as for lekha: a warm-up with no time.
-  const sqlite = runSqlite(SQL, text);
-  const plan = sqlitePlan(SQL, text);
+// The verdict, the rows of SQLite where they differ, and a bar for each engine time.
+// `times` is { a, b, aText, bText, floor, tiny, tinyText }: the times of lekha and SQLite in ms and as text,
+// the least time to divide by, and the time under which the clock is too coarse to compare, with its line. It is null when there is no time.
+// Returns the last statement of the script.
+function fillCompare(text, lekha, sqlite, times) {
   const parts = statements(text);
   const last = parts.length > 0 ? parts[parts.length - 1] : "";
   const ordered = /\bORDER\s+BY\b/i.test(last);
@@ -884,21 +922,43 @@ async function compare(text, lekha, number) {
   document.getElementById("sqlite-result").replaceChildren(...side);
 
   const bars = [];
-  if (typeof lekha.engineMs === "number" && sqlite.ok) {
-    const a = lekha.engineMs;
-    const b = sqlite.ms;
+  if (times !== null) {
+    const { a, b, aText, bText, floor, tiny, tinyText } = times;
     const max = Math.max(a, b);
-    const show1 = (ms) => (ms < 0.1 ? "under 0.1 ms" : `${oneDecimal(ms)} ms`);
-    bars.push(bar("lekha", a, max, show1(a)), bar("SQLite", b, max, show1(b)));
+    bars.push(bar("lekha", a, max, aText), bar("SQLite", b, max, bText));
     const line = document.createElement("p");
     line.className = "hint";
-    if (a < 0.1 && b < 0.1) line.textContent = "Both took under 0.1 ms, too short for the clock of the browser. Try a bigger script.";
-    else if (a > b * 1.1) line.textContent = `SQLite was ${oneDecimal(a / Math.max(b, 0.05))} times faster on this script.`;
-    else if (b > a * 1.1) line.textContent = `lekha was ${oneDecimal(b / Math.max(a, 0.05))} times faster on this script.`;
+    if (a < tiny && b < tiny) line.textContent = tinyText;
+    else if (a > b * 1.1) line.textContent = `SQLite was ${oneDecimal(a / Math.max(b, floor))} times faster on this script.`;
+    else if (b > a * 1.1) line.textContent = `lekha was ${oneDecimal(b / Math.max(a, floor))} times faster on this script.`;
     else line.textContent = "About the same time.";
     bars.push(line);
   }
   document.getElementById("bars").replaceChildren(...bars);
+  return last;
+}
+
+async function compare(text, lekha, number) {
+  const panel = document.getElementById("compare");
+  let SQL;
+  try {
+    SQL = await loadSqlite();
+  } catch {
+    panel.hidden = true;
+    return;
+  }
+  if (number !== newest) return;
+  runSqlite(SQL, text); // The first run of a new module is slow, as for lekha: a warm-up with no time.
+  const sqlite = runSqlite(SQL, text);
+  const plan = sqlitePlan(SQL, text);
+  const show1 = (ms) => (ms < 0.1 ? "under 0.1 ms" : `${oneDecimal(ms)} ms`);
+  const times = typeof lekha.engineMs === "number" && sqlite.ok
+    ? { a: lekha.engineMs, b: sqlite.ms, aText: show1(lekha.engineMs), bText: show1(sqlite.ms), floor: 0.05, tiny: 0.1,
+        tinyText: "Both took under 0.1 ms, too short for the clock of the browser. Try a bigger script." }
+    : null;
+  const last = fillCompare(text, lekha, sqlite, times);
+  document.getElementById("plans-title").hidden = false;
+  document.getElementById("compare-source").textContent = BROWSER_SOURCE;
 
   const plans = [];
   const sqliteBox = document.createElement("div");

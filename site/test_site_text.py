@@ -576,6 +576,26 @@ class PiRunTest(unittest.TestCase):
         # It hides the panel before it waits for the Pi, so an old comparison never stays next to a new answer.
         self.assertLess(ask.index('getElementById("compare").hidden = true'), ask.index("await askPi("))
 
+    def test_a_run_on_the_pi_compares_with_sqlite_on_the_pi(self):
+        self.assertIn('const PI_SQLITE_URL = ON_PI ? "/sqlite/query" : `https://${PI_HOST}/sqlite/query`;', SITE_JS)
+        start = SITE_JS.index("async function ask(")
+        ask = SITE_JS[start:SITE_JS.index("\n}\n", start)]
+        self.assertIn("askPi(PI_SQLITE_URL, sql.value)", ask)
+        self.assertIn("comparePi(sql.value, reply, sqliteReply);", ask)
+        start = SITE_JS.index("function comparePi(")
+        pi = SITE_JS[start:SITE_JS.index("\n}\n", start)]
+        # When SQLite on the Pi does not answer, the answer of lekha stays and the line says why.
+        self.assertIn("SQLite on the Raspberry Pi did not answer: ${sqliteReply.reason}.", pi)
+        # The Pi times are the text of Server-Timing, with its 3 decimals.
+        self.assertIn("aText: `${reply.engine}\u00a0ms`, bText: `${sqliteReply.engine}\u00a0ms`", pi)
+        # Python in front of SQLite adds a fixed time, so a short script gets no speed comparison.
+        self.assertIn("const PI_MIN_MS = 5;", SITE_JS)
+        self.assertIn("Math.max(a, b) < PI_MIN_MS", pi)
+        # No speed comparison when SQLite gives an error.
+        self.assertIn("const timed = a !== null && b !== null && sqliteReply.answer.ok;", pi)
+        # The answer of lekha shows before the page waits for SQLite.
+        self.assertLess(ask.index("show(reply.answer"), ask.index("await sqliteAsked"))
+
 
 if __name__ == "__main__":
     unittest.main()

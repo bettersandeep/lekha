@@ -13,7 +13,7 @@
 <main>
 <header>
 <h1><span class="logo" aria-hidden="true"></span>lekha</h1>
-<p class="lead">Type SQL and get an answer, with no install. The engine runs in two places: in your browser for "Run", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB in my home, which serves each "Ask the Pi". Each answer shows how long the engine took. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never&nbsp;guesses.</p>
+<p class="lead">Type SQL and get an answer, with no install. The engine runs in two places: in your browser, and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB in my home. Each answer shows how long the engine took. lekha gives the same answer as SQLite, and when it cannot answer, it says so and never&nbsp;guesses.</p>
 <p class="made">AI coding agents wrote the code, in a <a href="https://github.com/bettersandeep/lekha/blob/main/docs/factory.png">software factory</a> named yantra.</p>
 <p id="score"></p>
 <p class="links"><a href="https://github.com/bettersandeep/lekha">Source on GitHub</a> <a href="https://github.com/bettersandeep/lekha/blob/main/AGENTS.md">Rules for the agents</a></p>
@@ -23,8 +23,8 @@
 <h2 id="try">Try it</h2>
 <label for="sql">SQL script: one statement, or more with a ; between them</label>
 <textarea id="sql" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off">CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10</textarea>
-<p class="buttons"><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> <button id="pi" type="button">Ask the Pi</button></p>
-<p class="hint">"Ask the Pi" runs it on a Raspberry Pi.</p>
+<p class="buttons"><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" aria-keyshortcuts="Control+Enter Meta+Enter">Run in your browser</button> <button id="pi" type="button">Run on the Raspberry Pi</button></p>
+<p class="hint">Both compare with real SQLite.</p>
 <h3 id="result-title">Result</h3>
 <div id="result" role="status" aria-labelledby="result-title"></div>
 <section class="compare" id="compare" aria-labelledby="compare-title" hidden>

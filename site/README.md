@@ -4,7 +4,7 @@ The demo site of lekha.
 It has three parts: the playground page, the score map and the history of the score.
 That is their order in `index.html`, after the header: the section "Try it", the score map, and "How the score grew".
 The order in the file is the order for a screen reader and for the keyboard.
-The lead of the header says that a person can type SQL and get an answer with no install, and names the two places where the engine runs: in the browser for "Run", and on a Raspberry Pi 5 with 8 GB in my home, which serves each "Ask the Pi".
+The lead of the header says that a person can type SQL and get an answer with no install, and names the two places where the engine runs: in the browser, and on a Raspberry Pi 5 with 8 GB in my home.
 It says that each answer shows how long the engine took, and that the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
 A line after the lead says that AI coding agents wrote the code, and links to the picture of the factory named yantra.
 Then the score line. It leads with SQLite's whole test suite: the records that pass, of all records, and the percent with 2 decimals, in 618 of its 622 files, from `fullsuite.json`.
@@ -22,7 +22,7 @@ The lead has `text-wrap: wrap`: each line takes the words that fit. With `pretty
 - At a width of 1100 pixels or more, the page has two columns: "Try it" on the left, the score map and the history on the right.
 - Below 1100 pixels the page is one column in the order of the file.
 - At each width the score map is in a box that is 360 pixels high at most, with its border, and the box scrolls. The keyboard can reach the box. The map keeps its text alternative and its caption.
-- Below 600 pixels the gaps are smaller, and the lead, the line on the factory and the score line have smaller text, so at 390 by 844 pixels the first screen holds the lead, the box of the SQL, "Run" and "Ask the Pi". This is an estimate from the sizes of the text. A person checks the page in a browser at 1280 and at 390 pixels.
+- Below 600 pixels the gaps are smaller, and the lead, the line on the factory and the score line have smaller text, so at 390 by 844 pixels the first screen holds the lead, the box of the SQL, "Run in your browser" and "Run on the Raspberry Pi". This is an estimate from the sizes of the text. A person checks the page in a browser at 1280 and at 390 pixels.
 - The two links of the header have a gap of 16 pixels between them, and of 8 pixels when they wrap, the gap of the other paragraphs of the header.
 
 The workflow `.github/workflows/pages.yml` builds the site and publishes it with GitHub Pages on each push to `main`.
@@ -182,20 +182,20 @@ The title of a day is a link only when `post` starts with `https://github.com/qo
 
 ## The playground page
 
-The page runs a SQL script in the real engine, in the browser, with "Run".
+The page runs a SQL script in the real engine, in the browser, with "Run in your browser".
 The engine is `lekha.wasm`.
-"Ask the Pi" runs the same script on the server of `server/`, on a Raspberry Pi 5 with 8 GB in my home.
+"Run on the Raspberry Pi" runs the same script on the server of `server/`, on a Raspberry Pi 5 with 8 GB in my home.
 The page uses no other server, no script of a different site, no font from the network and no tracking.
 
 A script is one statement, or more statements with a `;` between them. One `;` after the last statement is allowed.
 The box has room for 6 lines.
 Each run makes a new database, runs the whole script on it, and shows the rows of the last statement.
 Nothing is kept after a run: a table lives for one run, so a script that reads a table makes that table first.
-"Run", "Ask the Pi", Ctrl + Enter and a link with `?q=` take the whole text of the box as one script.
+"Run in your browser", "Run on the Raspberry Pi", Ctrl + Enter and a link with `?q=` take the whole text of the box as one script.
 The script stops at the first statement that is an error. When the script has more than one statement, the error text starts with the number of that statement, from 1: `statement 2: no such column: b`.
 A text with no statement, and an empty statement between two `;`, are errors.
 
-One run has three limits. `wasm/` and the server of `server/` take them from one place, the constant `lekha::PUBLIC_LIMITS` of the engine, so "Run" and "Ask the Pi" give the same answer for the same script. The test `database_of_a_run_has_the_limits_of_the_engine` of `wasm/src/lib.rs` checks the database of a run.
+One run has three limits. `wasm/` and the server of `server/` take them from one place, the constant `lekha::PUBLIC_LIMITS` of the engine, so "Run in your browser" and "Run on the Raspberry Pi" give the same answer for the same script. The test `database_of_a_run_has_the_limits_of_the_engine` of `wasm/src/lib.rs` checks the database of a run.
 
 - 100,000 row combinations for all `SELECT`s of the script together. A `SELECT` with `FROM` reads one row combination for each combination of one row of each of its tables: 3 tables of 10 rows each are 1,000. A `SELECT` that takes the count above the limit is an error before it reads a row.
 - 1,000 rows for the result of a `SELECT`. A result with more rows is an error, also for a `SELECT` that is not the last statement.
@@ -205,18 +205,18 @@ The `SELECT` of an `INSERT ... SELECT` counts for the three limits, as each othe
 
 A result starts with a line that says how many rows it has: "1 row", "2 rows", also "0 rows". A result with no row has no table.
 An error is a box with a thick left border in the colour of an error, so it does not look like a result.
-One line below the buttons says that "Ask the Pi" runs the script on a Raspberry Pi. It has 40 characters at most, so it fits one line at 390 pixels. It has a gap of 8 pixels to the buttons.
-"Ask the Pi" is next to "Run", with the same style: the same fill, border, size and weight. A rule of their paragraph sets a gap of 12 pixels between them.
+One line below the buttons says that both runs compare with real SQLite. It has 40 characters at most, so it fits one line at 390 pixels. It has a gap of 8 pixels to the buttons.
+"Run on the Raspberry Pi" is next to "Run in your browser", with the same style: the same fill, border, size and weight. A rule of their paragraph sets a gap of 12 pixels between them.
 
 Below each answer, one line says who answered, the time of the engine, and the time of the whole run or request, in one form for both:
 
-- After "Ask the Pi": "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182.4 ms." The time of the engine is the header `Server-Timing: engine;dur=<ms>` of the Pi, which `server/README.md` describes, with its 3 decimals. The server sends `Access-Control-Expose-Headers: Server-Timing`, so the page can read it. Without the header, the line has only the time of the whole request.
-- After "Run": "Answered by your browser. The engine took 0.1 ms. The whole run took 0.4 ms." The time of the engine is the call of `run` of `lekha.wasm` alone: from the start of the script to the end of its last statement, as on the Pi. It does not count the copy of the script, the new database, the JSON of the answer or the warm-up. The whole run also counts the load of the engine and the warm-up on the first run.
+- After "Run on the Raspberry Pi": "Answered by the Raspberry Pi. The engine took 0.412 ms. The whole request took 182.4 ms." The time of the engine is the header `Server-Timing: engine;dur=<ms>` of the Pi, which `server/README.md` describes, with its 3 decimals. The server sends `Access-Control-Expose-Headers: Server-Timing`, so the page can read it. Without the header, the line has only the time of the whole request.
+- After "Run in your browser": "Answered by your browser. The engine took 0.1 ms. The whole run took 0.4 ms." The time of the engine is the call of `run` of `lekha.wasm` alone: from the start of the script to the end of its last statement, as on the Pi. It does not count the copy of the script, the new database, the JSON of the answer or the warm-up. The whole run also counts the load of the engine and the warm-up on the first run.
 - The warm-up: the first call of a new instance of the module is slow, because the browser prepares its code on the first use. So a new instance runs the script once with no time, and the answer and its time come from a second run. A trap makes a new instance, so the run after a trap is warmed again. A later script that reaches code of the engine that no run before it reached can still count the preparation of that code.
 - A time of the browser has 1 decimal: the clock of the browser moves in steps of 0.1 ms or more. A time that reads `0.0` was under one step, so the line says "under 0.1 ms" for it: "The engine took under 0.1 ms." The Pi measures with the clock of the server, and its time has 3 decimals, also `0.000`.
 - The whole time is never shown lower than the time of the engine of the same answer. When the step of the clock makes it measure lower, the page shows the time of the engine, rounded up to 1 decimal.
 - A space that does not break is between each number and `ms`, so a number never ends a line without its unit.
-Ctrl or Cmd + Enter also runs. The button "Run" says so in its `title`, and in `aria-keyshortcuts` for a screen reader.
+Ctrl or Cmd + Enter also runs. The button "Run in your browser" says so in its `title`, and in `aria-keyshortcuts` for a screen reader.
 
 Each example has a short name above its SQL. A click on the SQL puts it in the box and runs it.
 The list "Examples that work" has 10 examples:

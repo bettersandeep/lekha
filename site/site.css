@@ -166,7 +166,7 @@ button {
 button:hover {
   border-color: var(--link);
 }
-/* "Run" and "Ask the Pi": one style, and a gap of 12px. */
+/* "Run in your browser" and "Run on the Raspberry Pi": one style, and a gap of 12px. */
 .buttons {
   display: flex;
   flex-wrap: wrap;
@@ -347,6 +347,10 @@ details > .scroll {
 /* On a small screen the first screen holds the lead, the box and the two buttons. */
 /* The line on the factory and the score line are smaller there. Each keeps one text size. */
 @media (max-width: 599px) {
+  /* When the two buttons do not fit on one line, each one has the full width, so they are the same width. */
+  .buttons button {
+    flex: 1 1 auto;
+  }
   main {
     gap: 16px;
     padding-top: 16px;

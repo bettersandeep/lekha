@@ -14,6 +14,8 @@ After=network.target
 ExecStart=/usr/local/bin/lekha-server
 Environment=LEKHA_ADDR=127.0.0.1:8080
 #Environment=LEKHA_ALLOW_ORIGIN=
+# The built site, for the full page (server/README.md). The folder must be outside /home.
+#Environment=LEKHA_SITE_DIR=/usr/local/share/lekha-site
 Restart=on-failure
 RestartSec=2
 # Exit code 2 is a bad LEKHA_ADDR. A restart cannot fix it.

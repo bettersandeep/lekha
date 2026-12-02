@@ -42,9 +42,28 @@ The unit is not tested.
 | --- | --- | --- |
 | `LEKHA_ADDR` | `127.0.0.1:8080` | The IP address and the port to listen on. A host name is not accepted. |
 | `LEKHA_ALLOW_ORIGIN` | empty | When set, each response has `Access-Control-Allow-Origin` with this exact value, and each answer of `POST /query` also has `Access-Control-Expose-Headers: Server-Timing`. When empty, no response has a CORS header. |
+| `LEKHA_SITE_DIR` | empty | When set, the folder of the built site (`site/dist`). The server reads its files into memory at the start and serves the same page as the project page. When empty, the server serves its own small page. |
 
 An address that does not parse stops the server with exit code 2.
 An address that the server cannot listen on stops it with exit code 1.
+A `LEKHA_SITE_DIR` with no `index.html` stops the server with exit code 2, and a folder that the server cannot read stops it with exit code 1.
+
+## The site, with LEKHA_SITE_DIR
+
+The server reads each file of the folder and its subfolders once, at the start: `.html`, `.css`, `.js`, `.json`, `.svg` and `.wasm`.
+It does not follow a symbolic link, and it skips each other file.
+`GET /` returns `index.html`, and `GET /<path>` returns the file at that path in the folder.
+The server answers only the paths of the files that it read, so a request cannot reach another file.
+A change to the folder needs a restart of the server.
+These responses have `Cache-Control: no-cache` and this header:
+
+```
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+```
+
+The page compiles two WebAssembly modules, lekha and SQLite, so the policy has `'wasm-unsafe-eval'`.
+On the host `lekha.bettersandeep.com`, the page sends "Run on the Raspberry Pi" to `/query` of the same server.
+`/health` and `/query` do not change.
 
 ## Routes
 

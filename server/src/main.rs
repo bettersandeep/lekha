@@ -5,10 +5,11 @@
 use std::env;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
 use std::process::exit;
 use std::time::Duration;
 
-use lekha_server::{Config, serve};
+use lekha_server::{Config, load_site, serve};
 
 fn main() {
     // A panic message can hold text from a request. Print only the place.
@@ -38,10 +39,29 @@ fn main() {
         "lekha-server: listening on {addr}, engine lekha {}",
         lekha::VERSION
     );
+    // LEKHA_SITE_DIR: the built site (site/dist). The server then serves the same page as the project page.
+    let site = match env::var_os("LEKHA_SITE_DIR") {
+        None => Vec::new(),
+        Some(dir) => match load_site(Path::new(&dir)) {
+            Ok(files) if files.iter().any(|file| file.path == "/") => files,
+            Ok(_) => {
+                eprintln!("lekha-server: LEKHA_SITE_DIR {dir:?} has no index.html");
+                exit(2);
+            }
+            Err(error) => {
+                eprintln!("lekha-server: LEKHA_SITE_DIR {dir:?}: {error}");
+                exit(1);
+            }
+        },
+    };
+    if !site.is_empty() {
+        println!("lekha-server: serves {} files of the site", site.len());
+    }
     let config = Config {
         allow_origin: env::var("LEKHA_ALLOW_ORIGIN").unwrap_or_default(),
         timeout: Duration::from_secs(5),
         log: true,
+        site,
     };
     serve(listener, config);
 }

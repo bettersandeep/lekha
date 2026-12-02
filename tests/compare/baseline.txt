@@ -4,5 +4,5 @@ aggregate 325 0
 order 327 0
 subquery 469 0
 compound 456 0
-write 0 0
+write 2000 0
 schema 426 0

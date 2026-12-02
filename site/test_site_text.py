@@ -88,8 +88,8 @@ class PageOrderTest(unittest.TestCase):
     def test_the_lead_names_both_places_of_the_engine_and_a_line_names_the_factory(self):
         self.assertIn(
             '<p class="lead">Type SQL and get an answer, with no install. '
-            'The engine runs in two places: in your browser for "Run", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB '
-            "in my home, which serves each \"Ask the Pi\". "
+            "The engine runs in two places: in your browser, and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB "
+            "in my home. "
             "Each answer shows how long the engine took. "
             "lekha gives the same answer as SQLite, and when it cannot answer, it says so and never&nbsp;guesses.</p>\n"
             '<p class="made">AI coding agents wrote the code, in a '
@@ -188,13 +188,13 @@ class FirstScreenTest(unittest.TestCase):
     def test_the_hint_under_the_buttons_is_one_paragraph_and_names_the_pi(self):
         buttons = (
             '<p class="buttons"><button id="run" type="button" title="Ctrl or Cmd + Enter also runs" '
-            'aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> '
-            '<button id="pi" type="button">Ask the Pi</button></p>\n'
+            'aria-keyshortcuts="Control+Enter Meta+Enter">Run in your browser</button> '
+            '<button id="pi" type="button">Run on the Raspberry Pi</button></p>\n'
         )
         after = INDEX_HTML[INDEX_HTML.index(buttons) + len(buttons) :]
         self.assertTrue(
             after.startswith(
-                '<p class="hint">"Ask the Pi" runs it on a Raspberry Pi.</p>\n<h3 id="result-title">Result</h3>\n'
+                '<p class="hint">Both compare with real SQLite.</p>\n<h3 id="result-title">Result</h3>\n'
             )
         )
 
@@ -206,7 +206,7 @@ class FirstScreenTest(unittest.TestCase):
         self.assertIn("  padding: 24px 16px 48px;\n", SITE_CSS)
         rule = SITE_CSS[SITE_CSS.index("figcaption,\n.hint,") :]
         self.assertIn("font-size: 0.875rem;", rule[: rule.index("}")])
-        buttons = INDEX_HTML.index('<button id="pi" type="button">Ask the Pi</button></p>\n')
+        buttons = INDEX_HTML.index('<button id="pi" type="button">Run on the Raspberry Pi</button></p>\n')
         hint = between(INDEX_HTML[buttons:], '<p class="hint">', "</p>")[0]
         self.assertLessEqual(len(hint), 40, hint)
 
@@ -224,7 +224,7 @@ class FirstScreenTest(unittest.TestCase):
 
     def test_ask_the_pi_is_next_to_run_with_the_same_style_and_a_set_gap(self):
         self.assertIn(
-            'aria-keyshortcuts="Control+Enter Meta+Enter">Run</button> <button id="pi" type="button">Ask the Pi</button>',
+            'aria-keyshortcuts="Control+Enter Meta+Enter">Run in your browser</button> <button id="pi" type="button">Run on the Raspberry Pi</button>',
             INDEX_HTML,
         )
         # One rule for both: the same fill, border, size and weight.
@@ -499,7 +499,7 @@ class UnderOneStepTest(unittest.TestCase):
             self.assertEqual(self.under_step(note), note)
 
     def test_the_line_below_each_answer_goes_through_under_step(self):
-        # show() writes the note of both "Run" and "Ask the Pi".
+        # show() writes the note of both "Run in your browser" and "Run on the Raspberry Pi".
         self.assertIn("    source.textContent = underStep(note);\n", SITE_JS)
         self.assertEqual(SITE_JS.count("underStep("), 2)
         self.assertEqual(SITE_JS.count("textContent = note"), 0)

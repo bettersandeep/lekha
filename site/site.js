@@ -1,5 +1,5 @@
 // The playground. The engine is lekha.wasm. This page loads no other code.
-// The button "Ask the Pi" sends the SQL to the same engine on a Raspberry Pi.
+// The button "Run on the Raspberry Pi" sends the SQL to the same engine on a Raspberry Pi.
 
 const MAX_SQL = 2000; // Bytes. wasm/src/lib.rs has the same limit.
 // The address of the engine on the Raspberry Pi. It is the server of server/.
@@ -221,7 +221,7 @@ async function run() {
   return true;
 }
 
-// Runs the SQL in the engine on the Raspberry Pi. Only the button "Ask the Pi" calls this.
+// Runs the SQL in the engine on the Raspberry Pi. Only the button "Run on the Raspberry Pi" calls this.
 async function ask() {
   const number = ++newest;
   // The comparison is of a run in the browser, so it does not stay next to an answer of the Pi.
@@ -732,7 +732,7 @@ Promise.all(
 
 // ---- The comparison with real SQLite, in the browser ----
 // sql.js is SQLite 3.45.2 compiled to WebAssembly, in vendor/sql.js/ (pinned, with its sums in its README).
-// After each "Run", the page runs the same script in a new SQLite database, shows its answer, says whether
+// After each "Run in your browser", the page runs the same script in a new SQLite database, shows its answer, says whether
 // it is the same as lekha's, compares the two engine times, and shows how each engine ran the last statement.
 // One decimal for a time or a ratio of the comparison, the step of the clock of the browser.
 const oneDecimal = (x) => (Math.round(x * 10) / 10).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });

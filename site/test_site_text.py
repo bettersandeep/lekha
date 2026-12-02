@@ -591,6 +591,10 @@ class PiRunTest(unittest.TestCase):
         # Python in front of SQLite adds a fixed time, so a short script gets no speed comparison.
         self.assertIn("const PI_MIN_MS = 5;", SITE_JS)
         self.assertIn("Math.max(a, b) < PI_MIN_MS", pi)
+        # No speed comparison when SQLite gives an error.
+        self.assertIn("const timed = a !== null && b !== null && sqliteReply.answer.ok;", pi)
+        # The answer of lekha shows before the page waits for SQLite.
+        self.assertLess(ask.index("show(reply.answer"), ask.index("await sqliteAsked"))
 
 
 if __name__ == "__main__":

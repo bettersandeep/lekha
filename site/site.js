@@ -233,7 +233,6 @@ async function ask() {
   // Both requests go at once. Each engine time comes from its own Server-Timing, so the two do not slow each other's number.
   const sqliteAsked = askPi(PI_SQLITE_URL, sql.value);
   const reply = await askPi(PI_URL, sql.value);
-  const sqliteReply = await sqliteAsked;
   if (number !== newest) return;
   if (reply.answer === undefined) {
     const error = document.createElement("p");
@@ -242,7 +241,10 @@ async function ask() {
     result.replaceChildren(error);
     return;
   }
+  // The answer of lekha shows at once. A slow SQLite only delays the comparison.
   show(reply.answer, timeNote("the Raspberry Pi", reply.engine, "request", reply.ms));
+  const sqliteReply = await sqliteAsked;
+  if (number !== newest) return;
   comparePi(sql.value, reply, sqliteReply);
 }
 
@@ -260,9 +262,11 @@ function comparePi(text, reply, sqliteReply) {
   } else {
     const a = reply.engine === null ? null : Number(reply.engine);
     const b = sqliteReply.engine === null ? null : Number(sqliteReply.engine);
-    if (a === null || b === null || Math.max(a, b) < PI_MIN_MS) {
+    // As in the browser: no speed comparison when SQLite gives an error.
+    const timed = a !== null && b !== null && sqliteReply.answer.ok;
+    if (!timed || Math.max(a, b) < PI_MIN_MS) {
       fillCompare(text, reply.answer, sqliteReply.answer, null);
-      if (a !== null && b !== null) {
+      if (timed) {
         const line = document.createElement("p");
         line.className = "hint";
         line.textContent = `Both engines took under ${PI_MIN_MS} ms. SQLite on the Pi runs behind Python, which adds a small fixed time to each script, so a short script does not compare the two engines. Try a bigger script.`;

@@ -527,9 +527,21 @@ With no aggregate function and no `GROUP BY`, the result has one row for each co
 So are `UNION`, and an `OFFSET` with no `LIMIT`.
 The sections "Aggregate functions with FROM", "GROUP BY and HAVING", "ORDER BY", "LIMIT and OFFSET" and "Subqueries" have the rules of these parts.
 
-The rows of one table come in the order of their inserts, and with more tables the first table of the `FROM` is the outer loop.
-SQLite makes no promise about the order of the rows of a `SELECT` without `ORDER BY`, and the test file does not test this order: each of its queries sorts the result.
-With a `LIMIT`, this order decides which rows the result has. There the engine follows the order of SQLite 3.46.1 in the forms of the section "LIMIT and OFFSET", and it reads a table with an `INTEGER PRIMARY KEY` in the order of the key.
+#### The order of the rows with no ORDER BY
+
+SQL does not promise an order of the rows of a `SELECT` with no `ORDER BY`, and SQLite makes no promise about it either. Its planner reads a table or an index by its own costs, and another version of SQLite can read them in another order. Write an `ORDER BY` when the order counts. The test file does not test this order: each of its queries sorts the result.
+
+The engine follows the order of SQLite 3.46.1 in these forms, also with no `LIMIT`. Each one is measured on 480 generated tables, and `docs/sqlite-measurements.md` has the measurements in the sections `same_order` and `mod scan`:
+- One table with no primary key and no index: the order of the inserts.
+- One table with an `INTEGER PRIMARY KEY` and no index: the order of the key, with and without a `WHERE`. `SELECT * FROM p` gives the rows with the lowest key first.
+- One table with an `INTEGER PRIMARY KEY` and one ascending index that is not unique, on one `INTEGER` or `FLOAT` column, in a `SELECT` with no `ORDER BY`, `GROUP BY`, aggregate function and `DISTINCT`:
+  - With no `WHERE`, or a `WHERE` with no term on the column of the index: the order of the key. When the table has more columns than the key and that column, and the statement reads only those two, the order of the index: `SELECT id, v FROM u` reads the index `uv ON u(v)`.
+  - With a `WHERE` on the key, such as `id > 3`, `id BETWEEN 3 AND 60` or `id IN (2, 7)`: the order of the key.
+  - With a `WHERE` on the column of the index with a constant, such as `v > 23`, `23 < v`, `v = +26`, `v BETWEEN 10 AND 40`, `v IN (48, 7)`, `v IS NULL`, or `v IS NOT NULL AND v < 40`: the order of the index, by the value and then by the key. `SELECT id, v FROM t WHERE v > 23` gives `(4, 26), (54, 32), (2, 48)`. A term such as `v + 0 > 23`, `abs(v) > 23`, `+v > 23` or `v <> 26` uses no index.
+  - `v IS NOT NULL` alone: the order of the index on a table of the key and that column, and the order of the key when the statement reads another column.
+- Two or more tables with no `WHERE`: the first table of the `FROM` is the outer loop, and each table is in its own order.
+
+In each other form the rows come in an order of the engine, and a `LIMIT` that cuts between two rows whose order is not sure is an error: the section "LIMIT and OFFSET". These forms are not followed: a `WHERE` with terms on the key and on the column of the index, where SQLite picks by its costs (`v > 23 AND id > 3` reads the key and `v > 1 AND v < 4 AND id > 3` the index), an `OR`, a subquery or a column of the query around in a term on one of the two columns, an index with `DESC`, a unique index, an index on two columns or more, two indexes, and the groups of a `GROUP BY` with no `LIMIT`, which keep the order of the inserts.
 
 #### Column names
 
@@ -669,7 +681,7 @@ These rules are as in SQLite:
 - Each of the two is an expression that names no column: `LIMIT 1 + 1` and `LIMIT (SELECT 2)` work, and a name is an error.
 - A real number that is exactly an integer is that integer: `LIMIT 2.0`. NULL and each other real number, such as `1.5` and `CAST(-9223372036854775807 - 1 AS REAL)`, are the error `datatype mismatch`, also when the `SELECT` reads no row.
 
-SQL does not promise the order of the rows of a `SELECT` with no `ORDER BY`, and of two rows with equal sort keys. A `LIMIT` cuts in that order, so the engine follows SQLite 3.46.1 there. Each rule is measured on 256 generated tables, and `docs/sqlite-measurements.md` has it in the section `same_order`. These forms work, for tables with no index:
+SQL does not promise the order of the rows of a `SELECT` with no `ORDER BY`, and of two rows with equal sort keys. A `LIMIT` cuts in that order, so the engine follows SQLite 3.46.1 there. Each rule is measured on 256 generated tables, and `docs/sqlite-measurements.md` has it in the section `same_order`. One table with an index follows the section "The order of the rows with no ORDER BY". These forms work, for tables with no index:
 - One table with no primary key: the rows in the order of their inserts.
 - One table with an `INTEGER PRIMARY KEY`: the rows in the order of the key, with and without a `WHERE`. `SELECT * FROM p LIMIT 2` gives the two rows with the lowest keys.
 - Two or more tables with no `WHERE`: the first table of the `FROM` is the outer loop, and each table is in its own order.
@@ -681,7 +693,7 @@ SQL does not promise the order of the rows of a `SELECT` with no `ORDER BY`, and
 The limit of `Database::set_result_row_limit` counts the rows after `LIMIT` and `OFFSET`. In the forms above, a statement with a `LIMIT` holds no more result rows than the rows of the `LIMIT` and `OFFSET`, and a row that takes the result above that limit is the error at once: `ORDER BY b LIMIT 1` on a large table holds one row. Two things are outside this bound: a `SELECT` with groups keeps one entry for each group, and a `DISTINCT` keeps each row that it has seen. In the forms that are errors below, the engine holds each row before the cut, and the limit of row combinations is the bound.
 
 These are errors, and SQLite gives a result for each one:
-- A cut between two rows whose order is not sure: `a LIMIT or an OFFSET between two rows with no sure order is not supported`. The order is not sure for a table with an index, and for two or more tables with a `WHERE`: SQLite picks the index and the order of the loops by the columns and the `WHERE` of the statement, and no one rule gives its order. It is not sure for a `GROUP BY` with an `ORDER BY` that has a `DESC`, the same number of terms, and one term two times, or an `INTEGER PRIMARY KEY` next to other terms of two or more tables. In these forms a cut works only when it removes no row, or when the two rows at the cut differ in a term of the `ORDER BY`, or when the rows there have the same values.
+- A cut between two rows whose order is not sure: `a LIMIT or an OFFSET between two rows with no sure order is not supported`. The order is not sure for a table with an index outside the forms of the section "The order of the rows with no ORDER BY", and for two or more tables with a `WHERE`: SQLite picks the index and the order of the loops by the columns and the `WHERE` of the statement, and no one rule gives its order. It is not sure for a `GROUP BY` with an `ORDER BY` that has a `DESC`, the same number of terms, and one term two times, or an `INTEGER PRIMARY KEY` next to other terms of two or more tables. In these forms a cut works only when it removes no row, or when the two rows at the cut differ in a term of the `ORDER BY`, or when the rows there have the same values.
 - A text value: `LIMIT '2'`. SQLite reads the number in it.
 - An `OFFSET` with no `LIMIT` is an error in SQLite too.
 

@@ -22,6 +22,7 @@ use super::group::Grouping;
 use super::index::{self, Index, NewKeys};
 use super::limit::{Cut, Limit};
 use super::order::{self, Order, Top};
+use super::scan::{self, Read};
 use super::subquery;
 use super::transaction::{Transaction, Undo};
 use super::tree::Tree;
@@ -59,6 +60,11 @@ pub struct Table {
     pub(super) rows: Vec<Vec<Cell>>,
     /// The indexes of the table, in the order of their `CREATE INDEX`.
     pub(super) indexes: Vec<Index>,
+    /// For each index of `indexes`, in the same order: true when no column of it has `DESC`.
+    /// The module `scan` reads an index in the order of SQLite only when this is true. An index
+    /// with no entry here counts as one with `DESC`. `CREATE INDEX`, `DROP INDEX` and their
+    /// undo keep it next to `indexes`: `Transaction::dropped` has the entry of a dropped index.
+    pub(super) ascending: Vec<bool>,
     /// For each index of `indexes`, in the same order: the place in `rows` of the row of each
     /// key of a unique index, and no key for an index that is not unique. The module
     /// `conflict` finds the row that a new row clashes with by one lookup here.
@@ -137,6 +143,30 @@ impl Table {
         for place in 0..self.rows.len() {
             self.place_row(place);
         }
+    }
+
+    /// True when the index at place `at` of `indexes` has no column with `DESC`: `ascending`.
+    pub(super) fn is_ascending(&self, at: usize) -> bool {
+        self.ascending.get(at).copied().unwrap_or(false)
+    }
+
+    /// Removes the entry of `ascending` of the index at place `at`, which a `DROP INDEX`
+    /// removes from `indexes`, and gives it. An index with no entry gives false.
+    pub(super) fn take_ascending(&mut self, at: usize) -> bool {
+        if at < self.ascending.len() {
+            self.ascending.remove(at)
+        } else {
+            false
+        }
+    }
+
+    /// Puts the entry of `ascending` of an index back at place `at`: the undo of a `DROP
+    /// INDEX`. A place after the last entry gets the entries of `DESC` before it.
+    pub(super) fn put_ascending(&mut self, at: usize, ascending: bool) {
+        if self.ascending.len() < at {
+            self.ascending.resize(at, false);
+        }
+        self.ascending.insert(at, ascending);
     }
 }
 
@@ -888,6 +918,7 @@ pub(super) fn create(
         keys: HashMap::new(),
         rows: Vec::new(),
         indexes: Vec::new(),
+        ascending: Vec::new(),
         places: Vec::new(),
     });
     transaction.record(Undo::CreateTable);
@@ -1287,12 +1318,11 @@ pub(super) struct Plan<'a> {
     distinct: bool,
     /// The number of result columns.
     width: usize,
-    /// The rows of each table of `picked` in the order of its `INTEGER PRIMARY KEY`, of
-    /// `key_order`. The first run with a `LIMIT` makes it, and each other run of a subquery
-    /// reads it: the tables do not change while the statement runs.
-    keyed: OnceCell<Vec<Option<Vec<usize>>>>,
-    /// True for the `SELECT` of an `INSERT`: `run` reads a table with an `INTEGER PRIMARY
-    /// KEY` in the order of the key also with no `LIMIT`, and sets `known`.
+    /// The order in which `run` reads each table of `picked`: `Plan::reads`. The first run
+    /// makes it, and each other run of a subquery reads it: the tables do not change while
+    /// the statement runs.
+    keyed: OnceCell<Reads>,
+    /// True for the `SELECT` of an `INSERT`: `run` sets `known`.
     for_insert: std::cell::Cell<bool>,
     /// After a run with `for_insert`: true when the rows came in the order of SQLite.
     known: std::cell::Cell<bool>,
@@ -1422,18 +1452,56 @@ impl<'a> Plan<'a> {
         Ok((rows, self.known.get()))
     }
 
-    /// The rows of each table of `picked` in the order of its `INTEGER PRIMARY KEY`, as
-    /// `key_order` gives them. A correlated subquery runs its plan once for each row of the
-    /// query around it, and the sort is made in the first run only.
+    /// The orders of `reads`, for the tests.
+    #[cfg(test)]
     fn key_orders(&self, picked: &[&Table]) -> Result<&[Option<Vec<usize>>], Error> {
-        if let Some(orders) = self.keyed.get() {
-            return Ok(orders);
+        Ok(&self.reads(picked)?.orders)
+    }
+
+    /// The order in which `run` reads each table of `picked`. A table with an `INTEGER
+    /// PRIMARY KEY` comes in the order of the key, as SQLite reads it, with no `LIMIT` too.
+    /// One table with an index comes in the order of `scan::read`, for a `SELECT` with no
+    /// `ORDER BY`, `GROUP BY`, aggregate function and `DISTINCT`. The groups of a `SELECT`
+    /// with no `LIMIT`, outside an `INSERT`, keep the order of the inserts, as before ticket
+    /// #209: SQLite gives them in the order of its terms, and `Groups::rows` does not sort
+    /// them there. A correlated subquery runs its plan once for each row of the query around
+    /// it, and the sort is made in the first run only. Measurements:
+    /// `docs/sqlite-measurements.md`, sections `same_order` and `mod scan`.
+    fn reads(&self, picked: &[&Table]) -> Result<&Reads, Error> {
+        if let Some(reads) = self.keyed.get() {
+            return Ok(reads);
         }
+        if self.grouping.is_some() && self.limit.is_none() && !self.for_insert.get() {
+            let orders = picked.iter().map(|_| None).collect();
+            let rule = false;
+            return Ok(self.keyed.get_or_init(|| Reads { orders, rule }));
+        }
+        let plain = self.grouping.is_none() && !self.distinct && self.order.terms.is_empty();
+        let tree = &self.parser.tree;
+        let read = match picked {
+            [table] if plain && !table.indexes.is_empty() => {
+                scan::read(tree, table, self.filter, &self.items)
+            }
+            _ => None,
+        };
+        let mut rule = read.is_some();
         let mut orders = Vec::with_capacity(picked.len());
         for table in picked {
-            orders.push(key_order(table)?);
+            let order = match read {
+                Some(Read::Index(column)) => match index_order(table, column) {
+                    Some(order) => order,
+                    // A text value in the column of the index: the order of the key, and
+                    // no rule.
+                    None => {
+                        rule = false;
+                        key_order(table)?
+                    }
+                },
+                _ => key_order(table)?,
+            };
+            orders.push(order);
         }
-        Ok(self.keyed.get_or_init(|| orders))
+        Ok(self.keyed.get_or_init(|| Reads { orders, rule }))
     }
 
     /// The one row of a `SELECT` without `FROM`, when its `HAVING` and its `LIMIT` keep it.
@@ -1528,17 +1596,16 @@ impl<'a> Plan<'a> {
         if cut.is_some_and(Cut::no_row) {
             return Ok(Vec::new());
         }
-        // With a `LIMIT`, and for an `INSERT`, the engine reads a table with an `INTEGER
-        // PRIMARY KEY` in the order of the key, as SQLite does: `keyed` has the rows of each
-        // such table in that order.
-        let keyed: &[Option<Vec<usize>>] = match cut {
-            Some(_) => self.key_orders(picked)?,
-            None if for_insert => self.key_orders(picked)?,
-            None => &[],
-        };
-        // `known`: the engine and SQLite read the row combinations in the same order.
-        // `inserted` is the rule of before ticket #205, for a `SELECT` with no `LIMIT`.
-        let known = same_order(picked, self.filter.is_some(), cut.is_some());
+        // The engine reads a table with an `INTEGER PRIMARY KEY` in the order of the key, and
+        // one table with an index in the order of `scan::read`, as SQLite does: `keyed` has
+        // the rows of each table in that order. Section `mod scan`.
+        let reads = self.reads(picked)?;
+        let keyed = &reads.orders[..];
+        // `known`: the engine and SQLite read the row combinations in the same order. With no
+        // `LIMIT` a table with a key counts only with the rule of `scan`, so the groups keep the
+        // rules of before ticket #209. `inserted` is the rule of before ticket #205, for a
+        // `SELECT` with no `LIMIT`.
+        let known = same_order(picked, self.filter.is_some(), cut.is_some()) || reads.rule;
         let inserted = insert_order(picked);
         let by = self.grouping.as_ref().is_some_and(Grouping::by);
         // The order of the groups of SQLite, for a `LIMIT` on them. `keys` are the columns of
@@ -1740,7 +1807,9 @@ impl<'a> Plan<'a> {
                     _ if sorted => order::sure_everywhere(&result, terms, self.width),
                     Some(_) => false,
                     // A `DISTINCT` keeps the first one of two equal rows, in the order of the
-                    // scan: section `same_order`, part "DISTINCT with no ORDER BY".
+                    // scan: section `same_order`, part "DISTINCT with no ORDER BY". A table
+                    // with an index stays not known, the rule of ticket #250: section
+                    // `mod scan`.
                     None => same_order(picked, self.filter.is_some(), true),
                 };
             self.known.set(known);
@@ -1821,8 +1890,10 @@ fn fix(compute: &mut Compute, tree: &Tree<'_>, picked: &[&Table], fixed: &[compu
 
 /// True when the engine and SQLite 3.46.1 read the row combinations of these tables in the
 /// same order. SQL does not promise it: it is measured. No table has an index. One table
-/// comes in the order of its inserts, or of its `INTEGER PRIMARY KEY`: the engine reads it
-/// so only with `key_order`. Two tables or more come with the first one as the outer loop,
+/// comes in the order of its inserts, or of its `INTEGER PRIMARY KEY`: the engine reads it so
+/// (`key_order`), and a table with a key counts here only with `key_order` true. Since ticket
+/// #209 the groups of a `SELECT` with no `LIMIT` still get false for it, as before. The module
+/// `scan` has one table with an index. Two tables or more come with the first one as the outer loop,
 /// when no `WHERE` is there (`filtered`): with one, SQLite picks the order of the loops.
 /// Measurements: `docs/sqlite-measurements.md`, section `same_order`.
 fn same_order(picked: &[&Table], filtered: bool, key_order: bool) -> bool {
@@ -1832,13 +1903,29 @@ fn same_order(picked: &[&Table], filtered: bool, key_order: bool) -> bool {
 }
 
 /// The rows of a table with an `INTEGER PRIMARY KEY` in the order of the key, as indexes of
-/// `Table::rows`, and `None` for a table with no such key. SQLite 3.46.1 reads such a table
-/// in that order. `Plan::key_orders` calls it one time for a plan.
+/// `Table::rows`, and `None` for a table with no such key, or with its rows in that order
+/// already: they need no sort. SQLite 3.46.1 reads such a table in that order.
+/// `Plan::reads` calls it one time for a plan.
 /// Measurements: `docs/sqlite-measurements.md`, section `same_order`.
 pub(super) fn key_order(table: &Table) -> Result<Option<Vec<usize>>, Error> {
     let Some(column) = table.primary_key else {
         return Ok(None);
     };
+    let key = |row: &Vec<Cell>| match row.get(column) {
+        Some(Cell::Int(key)) => Some(*key),
+        _ => None,
+    };
+    // `None` is before each key, and a row with no integer key gives the error below.
+    let mut before = None;
+    let sorted = table.rows.iter().all(|row| {
+        let next = key(row);
+        let ascending = next.is_some() && before < next;
+        before = next;
+        ascending
+    });
+    if sorted {
+        return Ok(None);
+    }
     let mut keys = Vec::with_capacity(table.rows.len());
     for (index, row) in table.rows.iter().enumerate() {
         match row.get(column) {
@@ -1848,6 +1935,58 @@ pub(super) fn key_order(table: &Table) -> Result<Option<Vec<usize>>, Error> {
     }
     keys.sort_unstable();
     Ok(Some(keys.into_iter().map(|(_, index)| index).collect()))
+}
+
+/// The rows of a table with an `INTEGER PRIMARY KEY` in the order of its index on `column`,
+/// as `key_order` gives them: by the value of the column, NULL first and then the numbers as
+/// `<` orders them, and then by the key. That is the order of an ascending index of SQLite
+/// 3.46.1. `Some(None)` is rows in that order already. `None` is a table with a text value in
+/// the column, or a key that is no integer: no rule.
+/// Measurements: `docs/sqlite-measurements.md`, section `mod scan`.
+fn index_order(table: &Table, column: usize) -> Option<Option<Vec<usize>>> {
+    let key_column = table.primary_key?;
+    let mut entries = Vec::with_capacity(table.rows.len());
+    for (place, row) in table.rows.iter().enumerate() {
+        let value = match row.get(column)? {
+            Cell::Null => None,
+            Cell::Int(integer) => Some(Num::Int(*integer)),
+            Cell::Real(real) => Some(Num::Real(*real)),
+            Cell::Text(_) => return None,
+        };
+        let Some(Cell::Int(key)) = row.get(key_column) else {
+            return None;
+        };
+        entries.push((value, *key, place));
+    }
+    let compare = |left: &(Option<Num>, i64, usize), right: &(Option<Num>, i64, usize)| {
+        let values = match (left.0, right.0) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(left), Some(right)) => super::value::order(left, right),
+        };
+        values.then(left.1.cmp(&right.1))
+    };
+    if entries
+        .windows(2)
+        .all(|pair| compare(&pair[0], &pair[1]).is_lt())
+    {
+        return Some(None);
+    }
+    entries.sort_unstable_by(compare);
+    Some(Some(
+        entries.into_iter().map(|(_, _, place)| place).collect(),
+    ))
+}
+
+/// How `Plan::run` reads the tables of its `FROM`: `Plan::reads`.
+struct Reads {
+    /// For each table, the places of its rows in the order of the read, or `None` for the
+    /// order of `Table::rows`.
+    orders: Vec<Option<Vec<usize>>>,
+    /// True when one table with an index comes in the order of `scan::read`: the rows come
+    /// in the order of SQLite.
+    rule: bool,
 }
 
 /// The rows of one run of a `SELECT` with `FROM`, while `Plan::run` makes them.

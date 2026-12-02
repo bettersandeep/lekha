@@ -4220,7 +4220,8 @@ On `CREATE TABLE q(id INTEGER PRIMARY KEY, v INTEGER)` with the inserts `(5, 1)`
 
 Here: with a `LIMIT`, `Plan::run` reads such a table in the order of `key_order`. With no
 `LIMIT` it reads it in the order of the inserts, as before the ticket, and the rule of the
-section `first` for a subquery with no `LIMIT` did not change.
+section `first` for a subquery with no `LIMIT` did not change. Since ticket #209 it reads it
+in the order of the key with no `LIMIT` too: the section `mod scan`.
 
 The second review of the pull request found that a correlated subquery runs its plan once for
 each row of the query around it, and that `Plan::run` sorted each table with a key again in
@@ -4448,7 +4449,9 @@ table if not: the planner of SQLite picks it. One table shows both: on `CREATE T
 WHERE b > 1 LIMIT 1` gives `(1, 2)`, `SELECT b FROM xx ORDER BY a LIMIT 1` gives `2`, and
 `SELECT a, count(*) FROM xx GROUP BY a LIMIT 1` gives `(1, 2)`.
 The engine does not copy the planner, so a table with an index stays the error of the
-section `mod limit` in each form, also in the forms that follow one order above.
+section `mod limit` in each form, also in the forms that follow one order above. Ticket #209
+follows one table with an `INTEGER PRIMARY KEY` and one index on one column in the forms of
+the section `mod scan`.
 
 ### The rows that an offset removes
 
@@ -4489,6 +4492,270 @@ only. The tests `result_row_limit_holds_before_the_cut_of_a_limit` and
 `top_holds_the_first_rows_of_the_sort_and_no_other_row` hold it. Outside this bound: one
 entry for each group, the set of a `DISTINCT`, and each row before the cut in the forms
 where the order is not sure, where the limit of row combinations is the bound.
+
+## mod scan
+
+In `src/select/scan.rs`, with `Plan::reads`, `key_order` and `index_order` in
+`src/select/tables.rs`, `Table::ascending` and `Transaction::dropped`. Ticket #209. Measured
+on SQLite 3.46.1 with `yt sqlite`, on 2 Dec 2026. No document of SQLite promises an order of
+the rows with no `ORDER BY`: each rule below is from the measurements and is true for SQLite
+3.46.1 only. Section 2 of https://www.sqlite.org/optoverview.html names the operators of a
+term that an index can use: `=`, `IS`, `>`, `>=`, `<`, `<=`, `IN`, `IS NULL`, `BETWEEN`,
+`LIKE` and `GLOB`, with a column on one side. `<>` is not in that list.
+
+The question: in which order does a `SELECT` with no `ORDER BY` give the rows of one table
+with an `INTEGER PRIMARY KEY`, with and without one index on one column?
+
+### The generated tables
+
+Each file made 480 rounds in one database, with a trigger `AFTER INSERT ON seed` as in the
+section `Grouping::directions`, and `INSERT INTO seed` of the numbers 1 to 480. A round
+empties the tables and fills them from the seed `s`, with `x` from 1 to `s % 13` (0 to 12
+rows), in the order of `x`:
+
+- `id = (x * 37 + s * 13) % 23 - 5`: distinct keys, not in the order of the inserts.
+- `v = CASE WHEN (x + s) % 8 = 0 THEN NULL ELSE (x * x + s) % 5 END`: NULL and few values.
+- `w = (x * 3 + s * x) % 5`, in the wider tables.
+
+The tables: `t0(id INTEGER PRIMARY KEY, v INTEGER)` with no index,
+`t1(id INTEGER PRIMARY KEY, v INTEGER)` with `CREATE INDEX t1v ON t1(v)`,
+`u1(id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)` with `CREATE INDEX u1v ON u1(v)`,
+`t3(id INTEGER PRIMARY KEY, v REAL)` with an index on `v` and `v = ((x * x + s) % 9) / 2.0`,
+and `t4`, as `t1` with `CREATE INDEX t4v ON t4(v DESC)`.
+
+Each form adds one row to `r(s, form, got, idx, key)`. `got` is the rows of the statement as one
+text, `group_concat(id || ':' || ifnull(v, 'N') || ...)` of `(<statement> LIMIT 1 + s % 5
+OFFSET s / 5 % 4)` in a subquery. `idx` is the same with `ORDER BY v, id`, the order of the
+index, and `key` with `ORDER BY id`. A form whose name starts with `n` has no `LIMIT`: `got` is
+`group_concat` on the statement itself, which reads the same columns. The constants are
+`c = s / 3 % 5` for `v` and `d = s / 7 % 15 - 4` for `id`. The last line counts, for each form,
+the rounds where `got` is `idx`, where it is `key`, where it is both (the two orders give the
+same rows), where it is neither, and where it has no row. The three files ran again at
+`05:30:14`, `05:30:15` and `05:30:16`, after the text of this section, and gave the same counts.
+
+File `.yt/o1.sql`, first line `2026-12-02 05:04:56` (`sqlite_version()` and `strftime`):
+
+| Table | Statement | `idx` | `key` | both | neither | no row |
+|---|---|---|---|---|---|---|
+| `t0` | `SELECT * FROM t0` | 145 | 480 | 145 | 0 | 92 |
+| `t0` | `... WHERE id > d` | 240 | 480 | 240 | 0 | 153 |
+| `t0` | `... WHERE v > c` | 385 | 480 | 385 | 0 | 280 |
+| `t0` | `... WHERE v = c` | 480 | 480 | 480 | 0 | 356 |
+| `t0` | `SELECT * FROM t0`, no `LIMIT` | 107 | 480 | 107 | 0 | 36 |
+| `t0` | `... WHERE id > d`, no `LIMIT` | 200 | 480 | 200 | 0 | 53 |
+| `t0` | `... WHERE v > c`, no `LIMIT` | 371 | 480 | 371 | 0 | 209 |
+| `t1` | `SELECT * FROM t1` | 145 | 480 | 145 | 0 | 92 |
+| `t1` | `... WHERE id > d` | 240 | 480 | 240 | 0 | 153 |
+| `t1` | `... WHERE id < d` | 372 | 480 | 372 | 0 | 267 |
+| `t1` | `... WHERE id BETWEEN d AND d + 8` | 335 | 480 | 335 | 0 | 207 |
+| `t1` | `... WHERE v > c` | 480 | 385 | 385 | 0 | 280 |
+| `t1` | `... WHERE v >= c` | 480 | 315 | 315 | 0 | 209 |
+| `t1` | `... WHERE v < c` | 480 | 388 | 388 | 0 | 289 |
+| `t1` | `... WHERE v <= c` | 480 | 330 | 330 | 0 | 212 |
+| `t1` | `... WHERE v = c` | 480 | 480 | 480 | 0 | 356 |
+| `t1` | `... WHERE v BETWEEN c AND c + 1` | 480 | 416 | 416 | 0 | 264 |
+| `t1` | `... WHERE v IS NULL` | 480 | 480 | 480 | 0 | 391 |
+| `t1` | `... WHERE v IS NOT NULL` | 480 | 167 | 167 | 0 | 103 |
+| `t1` | `... WHERE v IS NOT NULL AND v < c` | 480 | 388 | 388 | 0 | 289 |
+| `t1` | `... WHERE v = +c` | 480 | 480 | 480 | 0 | 356 |
+| `t1` | `... WHERE c < v` | 480 | 385 | 385 | 0 | 280 |
+| `t1` | `... WHERE v > c AND id > d` | 418 | 480 | 418 | 0 | 329 |
+| `t1` | `... WHERE v + 0 > c` | 385 | 480 | 385 | 0 | 280 |
+| `t1` | `... WHERE v > c AND v < c + 3` | 480 | 436 | 436 | 0 | 317 |
+| `t1` | `... WHERE v IN (c, c + 2)` | 480 | 445 | 445 | 0 | 311 |
+| `t1` | `... WHERE v > c OR v IS NULL` | 300 | 332 | 286 | 134 | 228 |
+| `t1` | `SELECT v FROM t1` (the text of `v` only) | 153 | 480 | 153 | 0 | 92 |
+| `t1` | `SELECT id FROM t1` (the text of `id` only) | 145 | 480 | 145 | 0 | 92 |
+| `t1` | `SELECT * FROM t1`, no `LIMIT` | 107 | 480 | 107 | 0 | 36 |
+| `t1` | `... WHERE id > d`, no `LIMIT` | 200 | 480 | 200 | 0 | 53 |
+| `t1` | `... WHERE v > c`, no `LIMIT` | 480 | 371 | 371 | 0 | 209 |
+| `t1` | `... WHERE v < c`, no `LIMIT` | 480 | 375 | 375 | 0 | 208 |
+| `t1` | `... WHERE v = c`, no `LIMIT` | 480 | 480 | 480 | 0 | 260 |
+| `t1` | `... WHERE v IS NOT NULL AND v < c`, no `LIMIT` | 480 | 375 | 375 | 0 | 208 |
+| `t1` | `... WHERE v > c AND id > d`, no `LIMIT` | 407 | 480 | 407 | 0 | 247 |
+| `t1` | `... WHERE v + 0 > c`, no `LIMIT` | 371 | 480 | 371 | 0 | 209 |
+
+File `.yt/o2.sql`, first line `2026-12-02 05:07:36`. `t4` has `idx` as `ORDER BY v DESC, id`:
+
+| Table | Statement | `idx` | `key` | both | neither | no row |
+|---|---|---|---|---|---|---|
+| `u1` | `SELECT * FROM u1` | 145 | 480 | 145 | 0 | 92 |
+| `u1` | `SELECT id, v FROM u1` | 480 | 145 | 145 | 0 | 92 |
+| `u1` | `SELECT v FROM u1` | 480 | 153 | 153 | 0 | 92 |
+| `u1` | `SELECT * FROM u1 WHERE v > c` | 480 | 385 | 385 | 0 | 280 |
+| `u1` | `... WHERE v = c` | 480 | 480 | 480 | 0 | 356 |
+| `u1` | `SELECT * FROM u1 WHERE v IS NOT NULL` | 167 | 480 | 167 | 0 | 103 |
+| `u1` | `SELECT * FROM u1 WHERE w > c` | 367 | 480 | 367 | 0 | 287 |
+| `u1` | `SELECT id, v FROM u1 WHERE w > c` | 367 | 480 | 367 | 0 | 287 |
+| `u1` | `SELECT * FROM u1 WHERE v > c AND w > s / 11 % 4` | 480 | 466 | 466 | 0 | 392 |
+| `u1` | `SELECT id, w FROM u1 WHERE v < c` | 480 | 388 | 388 | 0 | 289 |
+| `u1` | `SELECT * FROM u1 WHERE id > d` | 240 | 480 | 240 | 0 | 153 |
+| `u1` | `SELECT id, v FROM u1 WHERE v + 0 > c` | 480 | 385 | 385 | 0 | 280 |
+| `u1` | `SELECT * FROM u1`, no `LIMIT` | 107 | 480 | 107 | 0 | 36 |
+| `u1` | `SELECT * FROM u1 WHERE v > c`, no `LIMIT` | 480 | 371 | 371 | 0 | 209 |
+| `t1` | `... WHERE v >= c AND id < d` | 440 | 480 | 440 | 0 | 366 |
+| `t1` | `... WHERE v > c AND v < c + 3 AND id > d` | 480 | 457 | 457 | 0 | 372 |
+| `t1` | `... WHERE v IS NOT NULL AND id > d` | 278 | 480 | 278 | 0 | 169 |
+| `t1` | `... WHERE v IN (c, c + 2) AND id > d` | 480 | 462 | 462 | 0 | 357 |
+| `t1` | `... WHERE v = c AND id > d` | 480 | 480 | 480 | 0 | 396 |
+| `t1` | `... WHERE v <> c` | 239 | 480 | 239 | 0 | 133 |
+| `t1` | `... WHERE abs(v) > c` | 385 | 480 | 385 | 0 | 280 |
+| `t1` | `... WHERE +v > c` | 385 | 480 | 385 | 0 | 280 |
+| `t1` | `... WHERE v > c AND v + 0 < 4` | 480 | 436 | 436 | 0 | 353 |
+| `t1` | `... WHERE id > d AND v + 0 > c` | 418 | 480 | 418 | 0 | 329 |
+| `t1` | `... WHERE v = c OR v = c + 2` | 480 | 445 | 445 | 0 | 311 |
+| `t3` | `SELECT * FROM t3 WHERE v > c` (`REAL`) | 480 | 335 | 335 | 0 | 265 |
+| `t3` | `SELECT * FROM t3`, no `LIMIT` | 91 | 480 | 91 | 0 | 36 |
+| `t4` | `SELECT * FROM t4 WHERE v > c` (`DESC`) | 480 | 388 | 388 | 0 | 280 |
+| `t4` | `SELECT * FROM t4` (`DESC`) | 159 | 480 | 159 | 0 | 92 |
+
+File `.yt/o3.sql`, first line `2026-12-02 05:27:25`, ran after the code of this section to
+check four forms that the code follows and that the two files above did not have on these
+tables. Each one gave the order of the rule:
+
+| Table | Statement | `idx` | `key` | both | neither | no row |
+|---|---|---|---|---|---|---|
+| `t1` | `... WHERE id IN (d, d + 3, d + 7, d - 2, d + 12)` | 399 | 480 | 399 | 0 | 339 |
+| `t1` | `... WHERE id >= d - 2 AND id <= d + 10` | 254 | 480 | 254 | 0 | 152 |
+| `u1` | `SELECT * FROM u1 WHERE id IN (...)`, the same list | 399 | 480 | 399 | 0 | 339 |
+| `u1` | `SELECT * FROM u1 WHERE v BETWEEN c AND c + 1` | 480 | 416 | 416 | 0 | 264 |
+| `u1` | `SELECT * FROM u1 WHERE v IN (c, c + 2)` | 480 | 445 | 445 | 0 | 311 |
+| `u1` | `SELECT * FROM u1 WHERE v IS NULL` | 480 | 480 | 480 | 0 | 391 |
+| `u1` | `SELECT * FROM u1 WHERE v = c AND id > d` | 480 | 480 | 480 | 0 | 396 |
+| `u1` | `SELECT id, v FROM u1`, no `LIMIT` | 480 | 107 | 107 | 0 | 36 |
+
+### The rule
+
+A table with no index comes in the order of the key: the section `same_order`, and each `t0`
+line above, also with no `LIMIT`. With one index on one column `v`, each term of the `WHERE`
+(an operand of its `AND`s) is one of these:
+
+- A term on the key: `id` with `=`, `<`, `<=`, `>`, `>=`, `BETWEEN` or `IN` and a constant.
+- A term on `v` with one value: `=`, `IS NULL`, `IN` with one element.
+- A term on `v` with a range: `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` with more elements.
+- `v IS NOT NULL`.
+- A term that uses no index: no `id` and no `v`, or an `id` or a `v` inside an expression
+  (`v + 0 > c`, `abs(v) > c`, `+v > c`), or `<>`.
+- Each other term: an `OR`, a `NOT`, a subquery, or `id` or `v` next to a value that is not
+  constant. The measurements show `OR` with no one order.
+
+The order, for a `SELECT` with no `ORDER BY`, `GROUP BY`, aggregate function and `DISTINCT`:
+
+| Terms of the `WHERE` | Order | Measured forms |
+|---|---|---|
+| No `WHERE`, or only terms that use no index, on a table of `id` and `v` | key | `t1 A`, `S`, `T`, `v + 0`, `<>`, `abs`, `+v` |
+| The same on a wider table, and the statement reads another column | key | `u1 *`, `w > c` |
+| The same on a wider table, and the statement reads only `id` and `v` | index | `u1 id,v`, `v`, `v + 0` |
+| Terms on the key, and no term on `v` | key | `id >`, `<`, `BETWEEN`, `IN`, `>= AND <=` |
+| Terms on the key, and terms on `v` with one value | key (each row has the same `v`) | `v = c AND id > d` |
+| Terms on the key and a range or `IS NOT NULL` on `v` | no one rule: SQLite picks by its costs | key for `v > c AND id > d`, index for `v > c AND v < c + 3 AND id > d` and `v IN (...) AND id > d` |
+| A term on `v` with one value or a range, and no term on the key | index | `t1`, `u1` and `t3` lines |
+| Only `v IS NOT NULL`, on a table of `id` and `v` | index | `IS NOT NULL` on `t1` |
+| Only `v IS NOT NULL`, and the statement reads another column | key | `u1 *` |
+| An `OR` on `v` | no one rule | `v > c OR v IS NULL` |
+| An index with `DESC` | `v DESC`, then the key, for `v > c` | `t4` |
+
+The order of the index is `v` with NULL first and then the numbers, and then `id`. An `INTEGER`
+and a `REAL` column (`t3`) give it. With `DESC` (`t4`) it is `v DESC` and then `id`.
+
+`EXPLAIN QUERY PLAN` names what SQLite reads. File `.yt/cases.sql`, first line
+`2026-12-02 05:18:42`, on `t(id INTEGER PRIMARY KEY, v INTEGER)` with `CREATE INDEX tv ON
+t(v)`, `u(id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)` with `CREATE INDEX uv ON u(v)`, and
+`e(id INTEGER PRIMARY KEY, v INTEGER)` with `CREATE INDEX ev ON e(v DESC)`:
+
+- `SELECT id, v FROM t`: `SCAN t`.
+- `... WHERE id > 3`: `SEARCH t USING INTEGER PRIMARY KEY (rowid>?)`.
+- `... WHERE v > 23`: `SEARCH t USING COVERING INDEX tv (v>?)`, and with `v = +26`
+  `SEARCH t USING COVERING INDEX tv (v=?)`.
+- `... WHERE v IS NOT NULL AND v < 40`: `SEARCH t USING COVERING INDEX tv (v>? AND v<?)`.
+- `... WHERE v + 0 > 23`: `SCAN t`.
+- `... WHERE v > 23 AND id > 3`: `SEARCH t USING INTEGER PRIMARY KEY (rowid>?)`.
+- `SELECT * FROM u`: `SCAN u`, and `SELECT id, v FROM u`: `SCAN u USING COVERING INDEX uv`.
+- `SELECT * FROM u WHERE v > 20`: `SEARCH u USING INDEX uv (v>?)`.
+- `SELECT * FROM u WHERE v IS NOT NULL` and `SELECT id, v FROM u WHERE w > 2`: `SCAN u`.
+- `SELECT id, v FROM u WHERE v + 0 > 10`: `SCAN u USING COVERING INDEX uv`.
+- `SELECT id, v FROM e WHERE v > 10`: `SEARCH e USING COVERING INDEX ev (v>?)`.
+
+File `.yt/cases2.sql` (`05:20:11`): `SELECT id, v FROM u WHERE v IS NOT NULL` is
+`SEARCH u USING COVERING INDEX uv (v>?)`, and on `e` with `CREATE UNIQUE INDEX eu ON e(v)`,
+`SELECT id, v FROM e WHERE v > 10` is `SEARCH e USING COVERING INDEX eu (v>?)`.
+
+The rows, on `t` and `u` with the inserts `(86, 15)`, `(2, 48)`, `(56, 7)`, `(4, 26)`,
+`(54, 32)`, `(9, NULL)` (and `w` from 1 to 6 in `u`), file `.yt/cases.sql`:
+
+- `SELECT id, v FROM t` gives `(2, 48)`, `(4, 26)`, `(9, NULL)`, `(54, 32)`, `(56, 7)`, `(86, 15)`,
+  and so does the table `q` with the same rows and no index.
+- `SELECT id, v FROM t WHERE v > 23 LIMIT 3` gives `(4, 26)`, `(54, 32)`, `(2, 48)`, and so does
+  the statement with no `LIMIT`. `... WHERE v > 10 LIMIT 2 OFFSET 1` gives `(4, 26)`, `(54, 32)`.
+- `... WHERE v IS NOT NULL AND v < 40` gives `(56, 7)`, `(86, 15)`, `(4, 26)`, `(54, 32)`,
+  `... WHERE v BETWEEN 10 AND 40` gives `(86, 15)`, `(4, 26)`, `(54, 32)`, and `... WHERE v IN
+  (48, 7)` gives `(56, 7)`, `(2, 48)`.
+- `... WHERE v + 0 > 23 LIMIT 2` gives `(2, 48)`, `(4, 26)`, and `... WHERE v <> 26 LIMIT 2`
+  gives `(2, 48)`, `(54, 32)`.
+- `SELECT * FROM u LIMIT 3` gives `(2, 48, 2)`, `(4, 26, 4)`, `(9, NULL, 6)`, and `SELECT id, v
+  FROM u` gives `(9, NULL)`, `(56, 7)`, `(86, 15)`, `(4, 26)`, `(54, 32)`, `(2, 48)`.
+- `SELECT * FROM u WHERE v IS NOT NULL LIMIT 2` gives `(2, 48, 2)`, `(4, 26, 4)`, and with
+  `SELECT id, v` it gives `(56, 7)`, `(86, 15)` (`.yt/cases2.sql`).
+- On `e` with the five rows with no NULL: `SELECT id, v FROM e WHERE v > 10 LIMIT 2` gives
+  `(2, 48)`, `(54, 32)` with the index `DESC`, `(2, 48)`, `(4, 26)` after `DROP INDEX ev`, and
+  `(86, 15)`, `(4, 26)` with `CREATE INDEX ev ON e(v)`. With the unique index it gives
+  `(86, 15)`, `(4, 26)` (`.yt/cases2.sql`).
+- On `r(id INTEGER PRIMARY KEY, v FLOAT)` with `CREATE INDEX rv ON r(v)` and the inserts
+  `(5, 2.5)`, `(1, 0.5)`, `(3, NULL)`, `(2, 2)`, `(4, 1.5)` (`.yt/real.sql`, `05:40:09`):
+  `... WHERE v BETWEEN 1 AND 2.5` is `SEARCH r USING COVERING INDEX rv (v>? AND v<?)` and gives
+  `(4, 1.5)`, `(2, 2.0)`, `(5, 2.5)`. `... WHERE v IN (2.5, 0.5)` gives `(1, 0.5)`, `(5, 2.5)`,
+  and `... WHERE v >= 1.5 LIMIT 2 OFFSET 1` gives `(2, 2.0)`, `(5, 2.5)`.
+- `INSERT INTO d SELECT v FROM t WHERE v > 23` and then `INSERT INTO d SELECT v FROM t`, on
+  `d(v INTEGER)`, give `SELECT v FROM d` as `26, 32, 48, 48, 26, NULL, 32, 7, 15`
+  (`.yt/changed.sql`, `05:22:58`).
+- `SELECT (SELECT id FROM t LIMIT 1), (SELECT id FROM t WHERE v > 23 LIMIT 1), (SELECT v FROM
+  t WHERE v < 30 LIMIT 1 OFFSET 1)` gives `(2, 4, 15)`, and the same three with no `LIMIT`
+  on `q` give the same first rows (`.yt/sub.sql`, `05:23:54`).
+
+### The probe of the ticket
+
+The probe of the pull request of ticket #205 (`limit-probe.py`) was not in this run. File
+`.yt/probe.sql` (`05:11:51`) makes 400 cases of its kind: for `s` from 1 to 400, the table
+`t(id INTEGER PRIMARY KEY, v INTEGER)` with the index `tv` on `v` for an even `s`, the rows
+`id = (x * 37 + s * 13) % 101 - 20` and `v = CASE WHEN (x + s) % 9 = 0 THEN NULL ELSE (x * x * 7
++ s * 3) % 50 END` for `x` from 1 to `3 + s % 10`, and `SELECT id, v FROM t [WHERE ...] LIMIT
+1 + s % 4 OFFSET s / 16 % 3`, with the `WHERE` of `s / 2 % 8`: none, `id > k`, `v > c`, `v < c`,
+`v BETWEEN c AND c + 25`, `id < k AND v > c`, `v IS NOT NULL` or `v + 0 > c`, with
+`c = s * 7 % 50` and `k = s * 11 % 100 - 20`. It gives the `id`s of each result. The test
+`probe_gives_the_rows_of_sqlite_in_its_order_or_an_error` has them and runs the same 400 cases
+on the engine.
+
+### Here
+
+`scan::read` gives the order of the table above, and `None` for each other form: a
+`SELECT` with `ORDER BY`, `GROUP BY`, an aggregate function or `DISTINCT`, an index that is
+unique, has `DESC`, has more than one column, or is on a column that is not `INTEGER` or
+`FLOAT`, more than one index, and the rows of the table above with no one rule. A `GROUP BY`
+or an `ORDER BY` can make SQLite read the index for its own order, and no measurement of this
+ticket has them. The `DESC` order is measured for `v > c` only, so it has no rule here. With
+`None` the engine reads the order of the key, and a cut between two rows whose order is not
+sure stays the error of the section `mod limit`.
+
+`Plan::reads` makes the order of each table one time for a plan: `key_order` for the key and
+`index_order` for the index. Each one first checks whether the rows are in that order
+already, and then makes no sort and no list. A text value in the column of the index gives no
+rule. The groups of a `SELECT` with no `LIMIT` and outside an `INSERT` keep the order of the
+inserts, as before: `Groups::rows` gives them in the order of their first row there, and the
+tests of the groups hold that order.
+
+The `SELECT` of an `INSERT` keeps the rule of ticket #250 (section `insert_order_known`): it
+reads a table with an `INTEGER PRIMARY KEY` in the order of the key, also with no `LIMIT`, and
+a table with an index stays an order that is not known for `INSERT OR ...`. The rows of a
+plain `INSERT ... SELECT` come in the order of the read above.
+
+A scalar subquery with no `LIMIT` and two rows or more stays the error of the section
+`first`. SQLite gives its first row, in the order above.
+
+`Table::ascending` keeps, for each index, whether it has no `DESC`. A `DROP INDEX` removes
+the entry with the index, and in an open transaction `Transaction::dropped` keeps it for the
+undo, which puts it back with the index. `BEGIN` and `COMMIT` only empty that list: they do
+no work for a table. The test `index_with_desc_has_no_rule_and_its_drop_clears_it_also_after_a_rollback`
+holds it.
 
 ## Grouping::directions
 

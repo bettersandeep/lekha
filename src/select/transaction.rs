@@ -23,6 +23,11 @@ pub struct Transaction {
     /// The undo log of the open transaction: one entry for each change since its `BEGIN`, in
     /// the order of the changes. `None` when no transaction is open.
     log: Option<Vec<Undo>>,
+    /// The entry of `Table::ascending` of each index that a `DROP INDEX` of the open
+    /// transaction removed, in the order of the `DROP INDEX`s. `ROLLBACK` applies the log in
+    /// reverse order, so the undo of a `DROP INDEX` takes the last one. A missing entry is
+    /// false: the order of such an index is not followed.
+    dropped: Vec<bool>,
 }
 
 /// What undoes one change of the stored data.
@@ -91,6 +96,14 @@ impl Transaction {
             log.push(undo);
         }
     }
+
+    /// Keeps the entry of `Table::ascending` of an index that a `DROP INDEX` removed, after
+    /// its `Undo::DropIndex`: `dropped`. With no open transaction it is dropped.
+    pub(super) fn dropped_index(&mut self, ascending: bool) {
+        if self.is_open() {
+            self.dropped.push(ascending);
+        }
+    }
 }
 
 /// True when the statement with this first word, in upper case, is one of this module.
@@ -131,6 +144,7 @@ pub(super) fn run(
             ));
         }
         transaction.log = Some(Vec::new());
+        transaction.dropped.clear();
         return Ok(());
     }
     if !transaction.is_open() {
@@ -139,6 +153,7 @@ pub(super) fn run(
     };
     if commit {
         transaction.log = None;
+        transaction.dropped.clear();
         return Ok(());
     }
     roll_back(tables, transaction)
@@ -157,8 +172,9 @@ pub(super) fn roll_back(
     };
     fits(tables, log)?;
     let log = transaction.log.take().unwrap_or_default();
+    let mut dropped = std::mem::take(&mut transaction.dropped);
     for undo in log.into_iter().rev() {
-        apply(tables, undo);
+        apply(tables, undo, &mut dropped);
     }
     Ok(())
 }
@@ -295,8 +311,8 @@ fn name(undo: &Undo) -> String {
 }
 
 /// Undoes one change. The tables are those just after the change. `fits` checked each place
-/// that it reads.
-fn apply(tables: &mut Vec<Table>, undo: Undo) {
+/// that it reads. `dropped` is `Transaction::dropped`.
+fn apply(tables: &mut Vec<Table>, undo: Undo, dropped: &mut Vec<bool>) {
     match undo {
         Undo::Insert { table, rows } => {
             // Each row of the table has its own primary key value and its own key in each
@@ -322,11 +338,13 @@ fn apply(tables: &mut Vec<Table>, undo: Undo) {
         Undo::CreateIndex { table } => {
             let table = &mut tables[table];
             table.indexes.pop();
+            table.ascending.truncate(table.indexes.len());
             table.replace_places();
         }
         Undo::DropIndex { table, at, index } => {
             let table = &mut tables[table];
             table.indexes.insert(at, index);
+            table.put_ascending(at, dropped.pop().unwrap_or(false));
             table.replace_places();
         }
     }

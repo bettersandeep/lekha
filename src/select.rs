@@ -24,6 +24,7 @@ mod limit;
 mod order;
 mod remove;
 mod rules;
+mod scan;
 mod subquery;
 mod tables;
 mod target;

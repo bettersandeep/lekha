@@ -59,8 +59,10 @@ pub(super) fn drop(
         match index::find(tables, name) {
             Some((table, at)) => {
                 let index = tables[table].indexes.remove(at);
+                let ascending = tables[table].take_ascending(at);
                 tables[table].replace_places();
                 transaction.record(Undo::DropIndex { table, at, index });
+                transaction.dropped_index(ascending);
             }
             None if if_exists => {}
             None => return Err(Error(format!("no such index: {name}"))),

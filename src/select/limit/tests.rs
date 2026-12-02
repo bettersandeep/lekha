@@ -488,6 +488,8 @@ fn real_number_at_the_end_of_the_integers_is_a_datatype_mismatch() {
 
 /// The tables of ticket #205: the measurements of the section `same_order`. `q` is not in
 /// the order of its key, and `g` has NULL, a real number and equal values in `a` and `b`.
+/// Ticket #209: `SELECT id FROM q` with no `LIMIT` gives the order of the key, as SQLite 3.46.1
+/// does (section `mod scan`, file `.yt/changed.sql`). It gave the order of the inserts before.
 const TABLES_205: [(&str, &str); 14] = [
     ("CREATE TABLE t(a INTEGER, b INTEGER)", ""),
     (
@@ -512,7 +514,7 @@ const TABLES_205: [(&str, &str); 14] = [
     ("INSERT INTO xx VALUES (3, 1), (1, 2), (2, 3), (1, 4)", ""),
     ("CREATE TABLE m(id INTEGER PRIMARY KEY, b INTEGER)", ""),
     ("INSERT INTO m VALUES (3, 3), (1, 1), (2, 2)", ""),
-    ("SELECT id FROM q", "5 | 2 | 9 | -3 | 7 | 0"),
+    ("SELECT id FROM q", "-3 | 0 | 2 | 5 | 7 | 9"),
 ];
 
 /// Checks each statement against its result, on the tables of `TABLES_205`.

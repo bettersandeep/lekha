@@ -995,7 +995,7 @@ async function compare(text, lekha, number) {
   h2.textContent = "lekha";
   const p2 = document.createElement("p");
   p2.textContent = /\bFROM\b/i.test(last)
-    ? "reads the rows of each table of the statement one by one, and keeps the rows that the WHERE keeps. It uses a key or an index only for a SELECT on one table with = or IN on the key or on the first column of an index. Joins, UPDATE and DELETE still read every row."
+    ? "reads the rows of each table of the statement one by one, and keeps the rows that the WHERE keeps. It uses a key or an index only for a SELECT on one table with = or IN and numbers, on the INTEGER PRIMARY KEY or on the first column of an index of an INTEGER or FLOAT column. In each other case, also in joins, UPDATE and DELETE, it reads every row."
     : "computes the values, with no table.";
   lekhaBox.append(h2, p2);
   plans.push(lekhaBox, sqliteBox);

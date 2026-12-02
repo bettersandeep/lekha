@@ -66,7 +66,7 @@ The exact rules of each form are in the [Reference](#reference) below.
 | 200 lookups by primary key | 6.5 ms | 3.8 ms | 1.7× slower |
 | join of 5 tables of 10 rows (100,000 row combinations) | 5.0 ms | 0.7 ms | **7.2× slower** |
 
-Before #266 (built in #279), the 200 lookups by key were 23× slower, because lekha read the whole table for each lookup. Now a `SELECT` on one table finds the rows of `<column> = <constant>` and `<column> IN (...)` by the `INTEGER PRIMARY KEY` or an index, so 200 lookups by key on 20,000 rows read 200 rows, not 4,000,000 (counted by the work counter). Most of the 6.5 ms is the build of the table. The largest gap is now the join: lekha reads each of the 100,000 row combinations. The page shows SQLite's plan ("finds the rows of t by its key") next to what lekha does.
+Before #266 (built in #279), the 200 lookups by key were 23× slower, because lekha read the whole table for each lookup. Now a `SELECT` on one table finds the rows of `<column> = <number>` and `<column> IN (...)` by the `INTEGER PRIMARY KEY` or an index of an `INTEGER` or `FLOAT` column (section "Size and speed"), so 200 lookups by key on 20,000 rows read 200 rows, not 4,000,000 (counted by the work counter). Most of the 6.5 ms is the build of the table. The largest gap is now the join: lekha reads each of the 100,000 row combinations. The page shows SQLite's plan ("finds the rows of t by its key") next to what lekha does.
 
 ## The factory
 

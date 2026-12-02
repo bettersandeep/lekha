@@ -1,36 +1,92 @@
 # lekha
 
-A small SQL database that gives the same answers as SQLite.
-AI coding agents wrote all of its code, SQLite's public test suite scores it, and Qodo reviews each change before it merges.
-"Lekha" is Sanskrit for a written record.
+**A SQL database written entirely by AI coding agents, and checked against real SQLite at every step.**
 
-**Try it in your browser: https://bettersandeep.github.io/lekha/**
+Can you trust code that no person wrote?
+A database is a good place to find out: every query has one right answer, and SQLite is the referee.
+lekha gives the same answer as SQLite, and when it cannot answer, it says so. It never guesses.
+
+<p>
+<a href="https://bettersandeep.github.io/lekha/"><b>▶ Try it in your browser</b></a>
+&nbsp;·&nbsp;
+<a href="https://lekha.bettersandeep.com/"><b>▶ Run it on a Raspberry Pi</b></a>
+&nbsp;·&nbsp;
+<a href="#the-factory">How the agents built it</a>
+</p>
+
+<a href="https://bettersandeep.github.io/lekha/"><img src="docs/images/page.png" width="520" alt="The page: a key lookup gives the same answer as SQLite; lekha took 1.5 ms and SQLite 0.7 ms; SQLite found the row by its key, lekha read every row"></a>
+
+> [!NOTE]
+> lekha keeps all data in memory. Each run starts with an empty database, and nothing is saved.
+> Files on disk are not built yet.
+
+## At a glance
 
 | | |
 |---|---|
-| Score on the test files in the repo | **290,637 of 307,849** records of 47 SQLite test files give the same answer as SQLite. `cargo test` prints it |
-| Score on SQLite's whole test suite | **5,799,875 of 5,899,831** records of 618 of the 622 files of SQLite's sqllogictest suite, 98.31%. 414 files pass in full. [docs/completeness.md](docs/completeness.md) has the numbers for each part and what is missing |
-| Test files that the agents never saw | **40,048 of 40,048** records of four files, with 0 wrong values, on `main` at `9a79383`. The check of `.claude/skills/unseen-check/` runs two of the files. A person runs the other two by hand with the same harness |
-| Generated SQL compared with real SQLite | **2,736 of 16,000** statements agree with SQLite 3.46.1, with 0 wrong values and 0 crashes. 3,115 are an error in lekha, and 10,149 come after such an error in their case and are not run. [docs/compare.md](docs/compare.md) has the groups |
-| When the engine cannot answer | An error. Never a guessed value |
-| Code | Rust, with no dependencies |
+| 🧪 **SQLite's own test suite** | **5,799,930 of 5,899,831** records give SQLite's answer (**98.31%**) |
+| 🎲 **Random SQL, run on lekha and on SQLite** | **4,736 of 16,000** statements give the same result, including all 2,000 write statements. **0 wrong answers.** lekha refuses the rest with a clear error |
+| 🙈 **Test files that no agent ever saw** | **20,024 of 20,024** records, 0 wrong values |
+| 🍓 **Where it runs** | in your browser (WebAssembly), and on a Raspberry Pi 5 in the owner's home |
+| ⚡ **Speed** | slower than SQLite today: 1.5 to 23 times on the same scripts (see below) |
+| 🦀 **Code** | Rust, no dependencies, MIT licence |
 
-## Contents
+## What works, and what does not yet
 
-- [Try it](#try-it)
-- [What it can do](#what-it-can-do)
-- [How the score grew](#how-the-score-grew)
-- [The factory](#the-factory)
-- [The hackathon posts](#the-hackathon-posts)
-- [Where things are](#where-things-are)
-- [Reference: the exact rules of the engine](#reference)
+| Works | Not built yet (a clear error, never a guess) |
+|---|---|
+| ✅ `CREATE TABLE`, `INTEGER PRIMARY KEY`, `DEFAULT`, `CREATE INDEX`, `DROP` | ❌ `JOIN ... ON` (`LEFT`, `RIGHT`, `FULL`) |
+| ✅ `SELECT` with `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `DISTINCT` | ❌ most work with text, `LIKE`, date and time functions |
+| ✅ subqueries, `IN`, `EXISTS`, `CASE`, `CAST`, `COALESCE`, `NULLIF` | ❌ views, triggers, `ALTER TABLE`, `PRAGMA`, window functions |
+| ✅ `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `INSERT OR IGNORE / REPLACE / FAIL / ABORT / ROLLBACK` | ❌ savepoints, `RETURNING`, upserts |
+| ✅ transactions: `BEGIN`, `COMMIT`, `ROLLBACK` | ❌ files on disk, more than one connection |
+| ✅ a work limit, so no script from a stranger can hold the server | ❌ an index to find rows for a `WHERE` (in progress, #266) |
+
+The exact rules of each form are in the [Reference](#reference) below.
+
+## How it compares with SQLite
+
+**Answers:** the same, wherever lekha answers. Check it yourself: the page runs each script in lekha and in real SQLite (3.45.2, in WebAssembly), side by side, and marks each difference.
+
+**Speed:** the goal is SQLite's speed, and lekha is not there yet. Measured on the same machine, the same scripts, 20,000 rows, lekha against SQLite 3.46.1 (2 Dec):
+
+| Script | lekha | SQLite | lekha is |
+|---|---|---|---|
+| build 20,000 rows | 6.2 ms | 3.6 ms | 1.7× slower |
+| `GROUP BY` | 8.9 ms | 5.9 ms | 1.5× slower |
+| `ORDER BY ... LIMIT` | 8.1 ms | 4.6 ms | 1.8× slower |
+| full scan with `WHERE` | 9.4 ms | 4.1 ms | 2.3× slower |
+| 200 lookups by primary key | 94 ms | 4 ms | **23× slower** |
+
+The 23× gap has one cause: lekha does not use a key or an index to find rows for a `WHERE` yet, so it reads the whole table for each lookup. The page shows this for each query: SQLite's plan ("finds the rows of t by its key") next to what lekha did ("reads every row").
+
+## The factory
+
+AI agents wrote every line. A factory named **yantra** decides when their work is done, not the agents:
+
+```mermaid
+flowchart LR
+    T[📝 Ticket<br/>criteria and scope] --> A[🤖 Coding agent<br/>in a fresh clone]
+    A --> Q1[🔎 Qodo review<br/>before the commit]
+    Q1 -->|findings| A
+    Q1 --> C[✅ Checks the agent cannot change<br/>SQLite's suite, random SQL vs SQLite,<br/>tests, scope, guard]
+    C --> P[📬 Pull request]
+    P --> Q2[🔎 Qodo review<br/>of the pull request]
+    Q2 -->|findings| A
+    Q2 --> H[🧑 A person decides<br/>and merges]
+```
+
+- The agent never says "done". The runner decides, with checks that the agent's work cannot change.
+- A pull request that lowers a score, or changes a test that its ticket does not name, fails.
+- Each Qodo finding is fixed, ticketed or decided in public on the pull request.
+- More: [`AGENTS.md`](AGENTS.md) (the rules), [`yantra/README.md`](yantra/README.md) (the runner), [`docs/runs.md`](docs/runs.md) (every run).
 
 ## Try it
 
-In the browser: https://bettersandeep.github.io/lekha/.
-The button "Run" uses the engine in your browser.
-The button "Ask the Pi" sends the same script to the same engine on a Raspberry Pi 5 with 8 GB in the project owner's home, which also serves https://lekha.bettersandeep.com/.
-Each answer shows how long the engine took, and how long the whole run or request took.
+In the browser: https://bettersandeep.github.io/lekha/ · On the Raspberry Pi: https://lekha.bettersandeep.com/
+
+<details>
+<summary>From a terminal, or from the source</summary>
 
 From a terminal, with no install:
 
@@ -38,123 +94,28 @@ From a terminal, with no install:
 curl --data-binary 'CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1),(2),(3); SELECT a FROM t WHERE a > 1' https://lekha.bettersandeep.com/query
 ```
 
-From the source, with Rust 1.96.1:
+From the source, with Rust 1.96.1 (prints the score of each test file):
 
 ```
 git clone https://github.com/bettersandeep/lekha && cd lekha
 cargo test --locked -- --nocapture
 ```
 
-The test prints the score of each test file, for example `slt: random/expr/slt_good_0.test 10012/10012`, and the line `slt total:`.
-It takes about 2 minutes.
-
-From the source, with Docker and no Rust on the machine:
+With Docker and no Rust on the machine:
 
 ```
 docker build -t yantra-rust:1.96.1 -f yantra/rust.Dockerfile yantra
 docker run --rm --network none -v "$PWD":/src:ro yantra-rust:1.96.1 sh -c 'cp -r /src /tmp/w && cd /tmp/w && cargo test --locked --offline -- --nocapture'
 ```
 
-The command line reads one statement from each line:
+As a library: `lekha = { git = "https://github.com/bettersandeep/lekha" }` in `Cargo.toml`, then `lekha::Database::new().execute_script("...")`.
 
-```
-printf 'CREATE TABLE t(a INTEGER)\nINSERT INTO t VALUES(1),(2),(3)\nSELECT a FROM t WHERE a > 1\n' | cargo run --release --locked -- run
-```
-
-It prints `ok 0`, `ok 0`, `ok 2`, `int 2`, `int 3` and `end`.
-The section [The command line](#the-command-line) has the whole form.
-
-As a library, with the line `lekha = { git = "https://github.com/bettersandeep/lekha" }` below `[dependencies]` in `Cargo.toml`:
-
-```rust
-fn main() -> Result<(), lekha::Error> {
-    let mut db = lekha::Database::new();
-    let rows = db.execute_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1),(2); SELECT a FROM t WHERE a > 1")?;
-    println!("{rows:?}");
-    Ok(())
-}
-```
-
-## What it can do
-
-| Area | Built | Not built yet |
-|---|---|---|
-| Statements | `CREATE TABLE` with `INTEGER`, `FLOAT`, `TEXT` and `VARCHAR(<n>)` columns, an `INTEGER PRIMARY KEY` and `DEFAULT`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `INSERT ... VALUES`, `INSERT ... SELECT`, `INSERT ... DEFAULT VALUES`, `INSERT` with a column list, `INSERT OR ROLLBACK`, `OR ABORT`, `OR FAIL`, `OR IGNORE` and `OR REPLACE`, `REPLACE`, `UPDATE` with `OR <rule>`, an alias, row values, `FROM`, `WHERE`, `ORDER BY` and `LIMIT`, `DELETE` with an alias, `WHERE`, `ORDER BY` and `LIMIT`, `DROP TABLE`, `DROP INDEX`, `SELECT`, a script of statements with `;` between them, and transactions in memory with `BEGIN`, `COMMIT`, `END` and `ROLLBACK` | `NOT NULL`, `UNIQUE` and `CHECK` in a column, `RETURNING`, upserts, views, triggers, savepoints, storage on disk |
-| `SELECT` | `FROM` with one or more tables, `CROSS JOIN`, aliases, `*`, `WHERE`, `DISTINCT`, aggregate functions over the rows of a table and of each group, `GROUP BY` with a number, an alias or an expression in each term, `HAVING` with and without `GROUP BY`, `ORDER BY` with a number, an alias or an expression in each term and with `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST`, `LIMIT` and `OFFSET`, subqueries in an expression | `JOIN ... ON`, `COLLATE`, a column outside an aggregate function when the `SELECT` has no single `MIN` or `MAX`, a `LIMIT` that cuts between two rows with no sure order, `UNION`, a subquery in `FROM` |
-| Expressions | Arithmetic, comparisons, `AND`, `OR`, `NOT`, `IS NULL`, `BETWEEN`, `IN` with a list or a subquery, a subquery as an operand, `EXISTS`, `CASE`, `CAST`, `COALESCE`, `NULLIF`, `abs`, `changes()`, real literals such as `1.5` | Text in an expression, `LIKE`, bit operators, real literals of another form such as `1e5` |
-| Values | Integers, real numbers, NULL, and text that a table stores and a `SELECT` gives back | Text as an operand, and blobs |
-
-Each thing that is not built gives an error.
-The [Reference](#reference) has the exact rules.
-
-## How the score grew
-
-Each step is one ticket that an agent built and a person merged.
-The chart shows the first test file.
-The second test file came with the ticket for tables, and 10,012 of its 10,012 records pass.
-
-```mermaid
-xychart-beta
-    title "Queries right after each ticket (of 10,012)"
-    x-axis ["start", "arithmetic", "NULL", "aggregates", "CAST", "comparisons", "CASE", "limits", "real numbers", "BETWEEN, IN", "tables"]
-    y-axis "queries right" 0 --> 10012
-    line [0, 4577, 5021, 7981, 8995, 8995, 9644, 9644, 9986, 10000, 10012]
-```
-
-| Ticket | Pull request | Score after |
-|---|---|---|
-| [#2](https://github.com/bettersandeep/lekha/issues/2) integer arithmetic | [#4](https://github.com/bettersandeep/lekha/pull/4) | 4,577 |
-| [#10](https://github.com/bettersandeep/lekha/issues/10) NULL, COALESCE, NULLIF | [#12](https://github.com/bettersandeep/lekha/pull/12) | 5,021 |
-| [#11](https://github.com/bettersandeep/lekha/issues/11) COUNT, MIN, MAX, SUM | [#14](https://github.com/bettersandeep/lekha/pull/14) | 7,981 |
-| [#18](https://github.com/bettersandeep/lekha/issues/18) CAST to INTEGER | [#19](https://github.com/bettersandeep/lekha/pull/19) | 8,995 |
-| [#20](https://github.com/bettersandeep/lekha/issues/20) comparisons, AND, OR, NOT | [#23](https://github.com/bettersandeep/lekha/pull/23) | 8,995 |
-| [#24](https://github.com/bettersandeep/lekha/issues/24) CASE | [#30](https://github.com/bettersandeep/lekha/pull/30) | 9,644 |
-| [#13](https://github.com/bettersandeep/lekha/issues/13) SQLite's limits | [#33](https://github.com/bettersandeep/lekha/pull/33) | 9,644 |
-| [#45](https://github.com/bettersandeep/lekha/issues/45) real numbers, CAST to REAL, AVG | [#56](https://github.com/bettersandeep/lekha/pull/56) | 9,986 |
-| [#69](https://github.com/bettersandeep/lekha/issues/69) BETWEEN and IN | [#75](https://github.com/bettersandeep/lekha/pull/75) | 10,000 |
-| [#74](https://github.com/bettersandeep/lekha/issues/74) tables: CREATE TABLE, INSERT, SELECT with FROM | [#78](https://github.com/bettersandeep/lekha/pull/78) | 10,012 |
-
-The live page shows the same history for each merged pull request.
-
-## The factory
-
-This repo is an entry in the Qodo Software Factory Hackathon.
-It holds two things: the database, and the factory around it, which has the name yantra.
-The factory is the working process that takes a ticket to a reviewed pull request, and to a person who decides.
-
-![The factory: from a ticket to main, and after](docs/factory.png)
-
-Blue is a gate, yellow is a step that a person does by hand, red is a stop.
-The source of the picture is `docs/factory.mmd`.
-
-How one piece of work moves:
-
-1. A ticket has acceptance criteria and a `Scope:` line, the files that the agent may touch.
-2. A person puts the label `agent-go` on a ticket.
-3. The runner starts one coding agent in a new clone. The agent can edit that clone and run one command.
-4. Before each commit, Qodo reviews the work that is not committed.
-5. The runner, not the agent, checks the scope, the guard, the build, the tests and the score.
-6. The runner opens the pull request, waits for CI and for the Qodo review, and gives the findings back to the agent 2 times at most.
-7. Then it stops with the label `ready-for-human` or `needs-human`.
-8. A person merges.
-
-- `AGENTS.md`: the rules for the agents and the quality gate. Each rule names the check behind it.
-- `yantra/`: the runner. `yantra/README.md` has the flow, the labels and the limits of the agent.
-  Its section "Before the first ticket" lists what a new person needs to run the factory: the tools, the accounts, the images and the settings.
-- [`docs/runs.md`](docs/runs.md): each run of the runner, with its end state, the reason of each stop, and the pull request.
-- `ci/guard.sh`: a pull request cannot change the engine and the things that measure it in one change.
-- `.claude/skills/unseen-check/`: the check on SQLite test files that the agents never see.
-- `.pr_agent.toml`: the setup of the Qodo review.
-- Branch [`evidence`](https://github.com/bettersandeep/lekha/tree/evidence): the saved reviews, logs and screenshots that the hackathon posts link to.
-
-The first commit is a seed that did not come through a pull request: an empty crate, CI and the licence.
-Each change after the seed arrives as a pull request with a Qodo review.
-The branch `main` is protected: a change needs a pull request and the checks `test` and `guard`.
+</details>
 
 ## The hackathon posts
 
-This repo is the entry for the 20 daily challenges.
-Each post has the evidence of its day.
+<details>
+<summary>All 20 days, with the evidence of each</summary>
 
 | Day | Post |
 |---|---|
@@ -179,20 +140,26 @@ Each post has the evidence of its day.
 | 19 | [What is your factory learning?](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/21#discussioncomment-19984866) |
 | 20 | [Monitor your factory’s output](https://github.com/qodo-hackathon/software-factory-hackathon/discussions/22#discussioncomment-19975353) |
 
+</details>
+
 ## Where things are
+
+<details>
+<summary>The folders of this repo</summary>
 
 | Path | What it holds |
 |---|---|
-| `src/` | The engine: the lexer, expressions, tables and scripts. `src/main.rs` is the command line `lekha` |
-| `tests/slt/`, `tests/slt.rs` | SQLite's test files, the harness and the baseline of the score |
-| `server/` | `lekha-server`, the HTTP server that runs on the Raspberry Pi |
+| `src/` | The engine. `src/main.rs` is the command line `lekha` |
+| `tests/slt/` | SQLite's test files, the harness and the scores |
+| `server/` | `lekha-server`, the HTTP server on the Raspberry Pi |
 | `site/` | The live page, and the engine built for the browser |
-| `yantra/` | The runner of the factory, and the brief that each agent gets |
-| `ci/guard.sh` | The check that a change cannot edit the engine and its measure together |
-| `AGENTS.md` | The rules for the agents and the quality gate |
-| `docs/` | The diagram of the factory. `sqlite-measurements.md`: the queries that the rules of the engine are measured with. `completeness.md`: the score on SQLite's whole test suite, by part. `compare.md`: the comparison of generated SQL with real SQLite. `runs.md`: each run of the runner |
+| `yantra/` | The runner of the factory |
+| `ci/` | The guard and the comparison with SQLite |
+| `docs/` | Measurements, completeness, the comparison, every run |
 
-lekha is under the MIT licence, in `LICENSE`.
+</details>
+
+---
 
 ## Reference
 

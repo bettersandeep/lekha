@@ -18,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import compare  # noqa: E402
 import gen  # noqa: E402
+import gen_main  # noqa: E402
 
 FAKE = os.path.join(HERE, "fake_lekha.py")
 # The command that makes the lines of the baseline from a report. docs/compare.md has the same command.
@@ -284,6 +285,78 @@ class GeneratorTest(unittest.TestCase):
             with self.subTest(group=group):
                 self.assertEqual(len(answers), 1000)
                 self.assertGreaterEqual(len(ran), 800)
+
+
+# A write to t1 of the group write.
+WRITE_TO_T1 = re.compile(r"^(?:INSERT(?: OR [A-Z]+)? INTO|REPLACE INTO|UPDATE(?: OR [A-Z]+)?|DELETE FROM) t1\b")
+# A column of a CREATE TABLE of the group write: the sections "CREATE TABLE" and "DEFAULT" of README.md.
+WRITE_COLUMN = r"(?:id INTEGER PRIMARY KEY|[a-c] INTEGER(?: DEFAULT (?:-?[0-9]+|NULL))?)"
+
+
+def write_cases():
+    """The cases of the group write in the gate set."""
+    for seed in compare.SEEDS:
+        for number in range(compare.SEED_STATEMENTS // gen.CASE_SIZES["write"]):
+            yield [sql for sql, _ in gen.case("write", seed, number)]
+
+
+class OtherGroupsTest(unittest.TestCase):
+    def test_the_other_groups_make_the_cases_of_main(self):
+        # gen_main.py is gen.py of main before #254. Seeds 1 to 8 are the gate set and the long run of docs/compare.md.
+        self.assertEqual(gen.GROUPS, gen_main.GROUPS)
+        self.assertEqual(gen.CASE_SIZES, gen_main.CASE_SIZES)
+        for group in gen.GROUPS:
+            if group == "write":
+                continue
+            with self.subTest(group=group):
+                for seed in range(1, 9):
+                    for number in range(compare.SEED_STATEMENTS // gen.CASE_SIZES[group]):
+                        self.assertEqual(gen.case(group, seed, number), gen_main.case(group, seed, number), (seed, number))
+
+
+class WriteTest(unittest.TestCase):
+    def test_the_write_tables_have_only_what_lekha_supports(self):
+        for case in write_cases():
+            self.assertRegex(case[0], rf"^CREATE TABLE t1 \({WRITE_COLUMN}(?:, {WRITE_COLUMN})*\)$")
+            key = case[0].startswith("CREATE TABLE t1 (id INTEGER PRIMARY KEY, ")
+            unique = ["id"]
+            for sql in case[1:]:
+                if sql.startswith("CREATE TABLE"):
+                    self.assertEqual(sql, "CREATE TABLE t2 (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+                elif sql.startswith("CREATE"):
+                    self.assertRegex(sql, r"^CREATE UNIQUE INDEX u1 ON t1 \((?:b|c|b, c)\)$")
+                    unique += re.findall(r"[bc]", sql.split("(")[1])
+                # An UPDATE sets no key and no column of the unique index. Each operand of an operator has parentheses,
+                # so `SET <column> = ` and `, <column> = ` are only the assignments.
+                if sql.startswith("UPDATE"):
+                    targets = re.findall(r"(?:SET |, )([a-z]+) = ", sql)
+                    self.assertTrue(targets, sql)
+                    self.assertFalse(set(targets) & set(unique), sql)
+                # No text, no real, no upsert and no RETURNING.
+                self.assertIsNone(re.search(r"'|[0-9]\.[0-9]|ON CONFLICT|RETURNING|CHECK", sql), sql)
+                # lekha needs the INTEGER PRIMARY KEY in the column list of an INSERT, and has no new key for NULL.
+                insert = re.match(r"^(?:INSERT(?: OR [A-Z]+)?|REPLACE) INTO t1 (.*)$", sql)
+                if key and insert:
+                    self.assertRegex(insert[1], r"^(?:VALUES|\((?:[a-c], )*id[,)])", sql)
+
+    def test_a_select_of_the_whole_table_follows_each_write(self):
+        for case in write_cases():
+            self.assertEqual(len(case), 10)
+            for index, sql in enumerate(case):
+                if WRITE_TO_T1.match(sql) or (sql == "ROLLBACK" and index < len(case) - 1):
+                    self.assertEqual(case[index + 1], "SELECT * FROM t1", case)
+
+    def test_the_write_cases_have_each_statement(self):
+        text = "\n".join(sql for case in write_cases() for sql in case)
+        wanted = [r"^UPDATE t1 SET ", r"^UPDATE OR (?:ROLLBACK|ABORT|IGNORE|REPLACE) t1 SET ", r"^UPDATE t1 SET .* FROM t2 WHERE ",
+                  r"^DELETE FROM t1$", r"^DELETE FROM t1 WHERE ", r"^REPLACE INTO t1 ", r"^INSERT INTO t1 DEFAULT VALUES$",
+                  r"^INSERT INTO t1 .* SELECT .* FROM t2.* ORDER BY t2\.id$", r"^BEGIN$", r"^COMMIT$", r"^ROLLBACK$",
+                  r"^CREATE UNIQUE INDEX ", r"^CREATE TABLE t1 \(id INTEGER PRIMARY KEY, ", r" INTEGER DEFAULT "]
+        wanted += [rf"^INSERT OR {word} INTO t1 " for word in gen.CONFLICTS]
+        for pattern in wanted:
+            self.assertRegex(text, re.compile(pattern, re.MULTILINE))
+        # An UPDATE sets no unique column and has no OR FAIL: the order of its rows would decide the result.
+        self.assertNotRegex(text, re.compile(r"^UPDATE OR FAIL", re.MULTILINE))
 
 
 if __name__ == "__main__":

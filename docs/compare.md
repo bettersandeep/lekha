@@ -73,7 +73,7 @@ Each group has its own grammar in `ci/compare/gen.py`.
 - `order`: `ORDER BY` with terms, numbers, `ASC`, `DESC`, `NULLS FIRST`, `NULLS LAST`, `COLLATE`, `LIMIT` and `OFFSET`.
 - `subquery`: `IN (SELECT ...)`, `EXISTS`, scalar and correlated subqueries, a subquery in `FROM`, `WITH` and `WITH RECURSIVE`.
 - `compound`: `UNION`, `UNION ALL`, `EXCEPT`, `INTERSECT` and `VALUES`.
-- `write`: `CREATE TABLE` with constraints and defaults, each `INSERT` form, `INSERT OR <conflict>`, `UPSERT`, `UPDATE`, `UPDATE ... FROM`, `DELETE` and `RETURNING`, then `SELECT * FROM` each table.
+- `write`: `CREATE TABLE` with the column types and constraints that lekha supports (`INTEGER`, `INTEGER PRIMARY KEY`, `DEFAULT`, unique indexes), then `INSERT` in each form (`VALUES`, `DEFAULT VALUES`, `SELECT`), `INSERT OR <conflict>`, `REPLACE`, `UPDATE`, `UPDATE OR <conflict>` and `UPDATE ... FROM`, `DELETE`, `BEGIN`, `COMMIT` and `ROLLBACK`, with `SELECT * FROM` a table after the writes. Since #254 it makes no upsert (`ON CONFLICT`) and no `RETURNING`: lekha does not support them, so a case with them would compare nothing.
 - `schema`: `CREATE INDEX`, `CREATE VIEW`, `CREATE TRIGGER`, `DROP` and `ALTER TABLE`, then queries on the result.
 
 A case is the statements of one new database: first the statements that make and fill the tables, then the queries.

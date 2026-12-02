@@ -445,99 +445,165 @@ def compound_case(rng):
     return statements
 
 
-# The types of the columns of t1 in the group write.
-WRITE_TYPES = {"a": "INTEGER", "b": "TEXT", "c": "REAL", "d": ""}
+# The group write makes tables with what lekha supports, from the sections "CREATE TABLE", "DEFAULT" and
+# "CREATE INDEX" of README.md: INTEGER columns, one INTEGER PRIMARY KEY, DEFAULT and a unique index.
+# Its values are small integers and NULL, so no value is a text and no arithmetic overflows.
+WRITE_LITERALS = ["0", "1", "2", "3", "5", "7", "-1", "-2", "NULL"]
+WRITE_DEFAULTS = ["", "", " DEFAULT 0", " DEFAULT 7", " DEFAULT -1", " DEFAULT NULL"]
+WRITE_BINARY = ["+", "-", "*", "/", "%", "=", "<>", "<", "<=", ">", ">=", "AND", "OR"]
+WRITE_UPDATE_CONFLICTS = ["", "", "OR ROLLBACK ", "OR ABORT ", "OR IGNORE ", "OR REPLACE "]
+WRITE_T2 = ["t2.id", "t2.a", "t2.b"]
+WRITE_SELECT = "SELECT * FROM t1"
 
 
-def write_value(rng, column):
-    """A value for a column of t1 in the group write. The key id takes few values, so it has conflicts."""
-    if column == "id":
-        return str(rng.randint(1, 5))
-    return table_value(rng, WRITE_TYPES[column])
+def write_expr(rng, columns, depth):
+    """An expression of the group write, with the operators and functions of the section "Expressions" of README.md.
+    Each operand that is not a name or a literal has parentheses. The right operand of * is a literal, so a
+    value grows slowly over the writes of a case and never overflows."""
+    if depth <= 0 or rng.random() < 0.3:
+        if columns and rng.random() < 0.6:
+            return rng.choice(columns)
+        return rng.choice(WRITE_LITERALS)
+    depth -= 1
+
+    def part():
+        return f"({write_expr(rng, columns, depth)})"
+
+    roll = rng.random()
+    if roll < 0.4:
+        operator = rng.choice(WRITE_BINARY)
+        left = part()
+        right = rng.choice(WRITE_LITERALS) if operator == "*" else part()
+        return f"{left} {operator} {right}"
+    if roll < 0.5:
+        return rng.choice(["-", "NOT "]) + part()
+    if roll < 0.6:
+        return part() + rng.choice([" IS NULL", " IS NOT NULL"])
+    if roll < 0.7:
+        test, low, high = part(), part(), part()
+        return f"{test} {rng.choice(['', 'NOT '])}BETWEEN {low} AND {high}"
+    if roll < 0.8:
+        test = part()
+        items = ", ".join(rng.choice(WRITE_LITERALS) for _ in range(rng.randint(1, 3)))
+        return f"{test} {rng.choice(['', 'NOT '])}IN ({items})"
+    if roll < 0.9:
+        condition, result = part(), part()
+        otherwise = f" ELSE {part()}" if rng.random() < 0.6 else ""
+        return f"CASE WHEN {condition} THEN {result}{otherwise} END"
+    name = rng.choice(["abs", "coalesce", "nullif"])
+    count = {"abs": 1, "coalesce": rng.randint(2, 3), "nullif": 2}[name]
+    return f"{name}({', '.join(write_expr(rng, columns, depth) for _ in range(count))})"
+
+
+def write_statement(rng, columns, updated, first):
+    """One write to t1 of the group write. The first write of a case is an INSERT, so later writes find rows.
+    columns are the columns of t1, and updated the ones that an UPDATE can set."""
+    key = "id" in columns
+    names = columns + ["t1." + c for c in columns]
+    qualified = ["t1." + c for c in columns]
+
+    def head():
+        if rng.random() < 0.15:
+            return "REPLACE INTO t1"
+        return "INSERT " + rng.choice(["", "", "OR " + rng.choice(CONFLICTS) + " "]) + "INTO t1"
+
+    def column_list():
+        # lekha needs the INTEGER PRIMARY KEY in the list (section "INSERT" of README.md), so it is always there.
+        picked = rng.sample([c for c in columns if c != "id"], rng.randint(1, 3))
+        if key:
+            picked.insert(rng.randint(0, len(picked)), "id")
+        return picked
+
+    def value(column):
+        # The key takes few values, so an INSERT has conflicts.
+        if column == "id":
+            return str(rng.randint(1, 8))
+        return rng.choice(WRITE_LITERALS)
+
+    roll = rng.random() * (0.5 if first else 1.0)
+    if roll < 0.25:
+        picked = column_list()
+        rows = ["(" + ", ".join(value(c) for c in picked) + ")" for _ in range(rng.randint(1, 3))]
+        return f"{head()} ({', '.join(picked)}) VALUES {', '.join(rows)}"
+    if roll < 0.32:
+        return f"{head()} VALUES ({', '.join(value(c) for c in columns)})"
+    if roll < 0.37:
+        if key:
+            return f"{head()} (id) VALUES ({value('id')})"
+        return "INSERT INTO t1 DEFAULT VALUES"
+    if roll < 0.5:
+        picked = column_list()
+        items = []
+        for column in picked:
+            if column == "id":
+                items.append(rng.choice(["t2.id", "t2.id + 2", "t2.id + 4"]))
+            else:
+                items.append(rng.choice(["t2.a", "t2.b", "t2.a + t2.b", rng.choice(WRITE_LITERALS)]))
+        sql = f"{head()} ({', '.join(picked)}) SELECT {', '.join(items)} FROM t2"
+        if rng.random() < 0.5:
+            sql += f" WHERE {write_expr(rng, WRITE_T2, 1)}"
+        # The order of the rows decides which row clashes with which, so it must be the one right order: t2.id is unique.
+        return sql + " ORDER BY t2.id"
+    if roll < 0.72:
+        # SQLite checks a unique column after each row of an UPDATE, and OR FAIL keeps the rows before the
+        # failed one. Both depend on the order of the rows, so an UPDATE sets no unique column and has no OR FAIL.
+        targets = rng.sample(updated, rng.randint(1, min(2, len(updated))))
+        assignments = ", ".join(f"{c} = {write_expr(rng, names, 2)}" for c in targets)
+        sql = f"UPDATE {rng.choice(WRITE_UPDATE_CONFLICTS)}t1 SET {assignments}"
+        if rng.random() < 0.7:
+            sql += f" WHERE {write_expr(rng, names, 2)}"
+        return sql
+    if roll < 0.82:
+        # t2.id is unique, so each row of t1 matches one row of t2 at most and the update has one right result.
+        # The parentheses keep an OR of the extra condition inside the AND.
+        target = rng.choice(updated)
+        source = rng.choice(["t2.a", "t2.b", f"t2.a + t1.{target}", f"coalesce(t2.b, t1.{target})"])
+        sql = f"UPDATE t1 SET {target} = {source} FROM t2 WHERE t1.{rng.choice(columns)} = t2.id"
+        if rng.random() < 0.4:
+            sql += f" AND ({write_expr(rng, qualified + WRITE_T2, 1)})"
+        return sql
+    sql = "DELETE FROM t1"
+    if rng.random() < 0.8:
+        sql += f" WHERE {write_expr(rng, names, 2)}"
+    return sql
 
 
 def write_case(rng):
-    # t1 has constraints and defaults. t2 is plain, for INSERT ... SELECT and UPDATE ... FROM.
-    columns = ["a", "b", "c", "d"]
-    unique = []
+    # t1 has the key, the defaults and the unique index. t2 is plain, for INSERT ... SELECT and UPDATE ... FROM.
+    columns = ["a", "b", "c"]
+    definitions = [f"{column} INTEGER{rng.choice(WRITE_DEFAULTS)}" for column in columns]
     if rng.random() < 0.6:
-        unique.append("id")
-    b_unique = rng.choice(["", " UNIQUE"])
-    if b_unique:
-        unique.append("b")
-    definitions = [
-        "a INTEGER" + rng.choice(["", " NOT NULL"]) + rng.choice(["", " DEFAULT 0"]),
-        "b TEXT" + b_unique + rng.choice(["", " DEFAULT 'x'"]),
-        "c REAL" + rng.choice(["", " CHECK (c >= 0)"]) + rng.choice(["", " DEFAULT 1.5"]),
-        "d" + rng.choice(["", " DEFAULT NULL", " DEFAULT 7"]),
-    ]
-    if "id" in unique:
         definitions.insert(0, "id INTEGER PRIMARY KEY")
         columns.insert(0, "id")
+    statements = [(f"CREATE TABLE t1 ({', '.join(definitions)})", False)]
+    # The column a is in no unique index, so an UPDATE has a column to set.
+    unique = []
+    if rng.random() < 0.5:
+        unique = rng.choice([["b"], ["c"], ["b", "c"]])
+        statements.append((f"CREATE UNIQUE INDEX u1 ON t1 ({', '.join(unique)})", False))
     t2_rows = []
     for number in range(1, rng.randint(1, 6) + 1):
-        t2_rows.append(f"({number}, {table_value(rng, 'INTEGER')}, {table_value(rng, 'TEXT')})")
-    statements = [
-        (f"CREATE TABLE t1 ({', '.join(definitions)})", False),
-        ("CREATE TABLE t2 (id INTEGER, a INTEGER, b TEXT)", False),
-        (f"INSERT INTO t2 VALUES {', '.join(t2_rows)}", False),
-    ]
-    qualified = ["t1." + c for c in columns]
-    # SQLite checks a UNIQUE column after each row of an UPDATE, and OR FAIL keeps the rows before the
-    # failed one. Both depend on the order of the rows, so an UPDATE sets no unique column and has no OR FAIL.
-    updated = [c for c in columns if c not in unique]
-    while len(statements) < CASE_SIZE - 2:
-        picked = rng.sample(columns, rng.randint(1, len(columns)))
-        roll = rng.random()
-        if roll < 0.45:
-            if roll < 0.15:
-                sql = "INSERT " + rng.choice(["", "OR " + rng.choice(CONFLICTS) + " "]) + "INTO t1"
-            elif roll < 0.2:
-                sql = "REPLACE INTO t1"
-            else:
-                # UPSERT. The target of DO UPDATE is a unique column, and the insert gives it a value.
-                key = ""
-                if unique and rng.random() < 0.7:
-                    key = rng.choice(unique)
-                    if key not in picked:
-                        picked.insert(0, key)
-                sql = "INSERT INTO t1"
-            rows = []
-            for _ in range(rng.randint(1, 3)):
-                rows.append("(" + ", ".join(write_value(rng, c) for c in picked) + ")")
-            sql += f" ({', '.join(picked)}) VALUES {', '.join(rows)}"
-            if 0.2 <= roll:
-                if key:
-                    sql += f" ON CONFLICT ({key}) DO UPDATE SET a = excluded.a" + rng.choice(["", " + 1", ", c = excluded.c"])
-                else:
-                    sql += " ON CONFLICT DO NOTHING"
-        elif roll < 0.5:
-            sql = f"INSERT INTO t1 VALUES ({', '.join(write_value(rng, c) for c in columns)})"
-        elif roll < 0.55:
-            sql = "INSERT INTO t1 DEFAULT VALUES"
-        elif roll < 0.62:
-            sql = "INSERT INTO t1 (a, b) SELECT a, b FROM t2"
-            if rng.random() < 0.5:
-                sql += f" WHERE {expr(rng, ['a', 'b', 'id'], 1)}"
-            # The order of the rows gives their rowids, so it must be the one right order: t2.id is unique.
-            sql += " ORDER BY id"
-        elif roll < 0.77:
-            conflict = rng.choice(["", "", "OR ROLLBACK ", "OR ABORT ", "OR IGNORE ", "OR REPLACE "])
-            sql = f"UPDATE {conflict}t1 SET {rng.choice(updated)} = {expr(rng, qualified, 1)}"
-            if rng.random() < 0.6:
-                sql += f" WHERE {expr(rng, qualified, 1)}"
-        elif roll < 0.85:
-            # t2.id is unique, so each row of t1 matches one row of t2 at most and the update has one right result.
-            sql = f"UPDATE t1 SET {rng.choice(updated)} = t2.{rng.choice(['a', 'b'])} FROM t2 WHERE t1.a = t2.id"
-        else:
-            sql = "DELETE FROM t1"
-            if rng.random() < 0.8:
-                sql += f" WHERE {expr(rng, qualified, 1)}"
-        if rng.random() < 0.3:
-            sql += " RETURNING " + rng.choice(["*", ", ".join(picked)])
-        statements.append((sql, False))
-    statements.append(("SELECT * FROM t1", False))
-    statements.append(("SELECT * FROM t2", False))
+        t2_rows.append(f"({number}, {rng.choice(WRITE_LITERALS)}, {rng.choice(WRITE_LITERALS)})")
+    statements.append(("CREATE TABLE t2 (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)", False))
+    statements.append((f"INSERT INTO t2 VALUES {', '.join(t2_rows)}", False))
+    updated = [c for c in columns if c != "id" and c not in unique]
+    # Each write is followed by a SELECT of the whole table t1, and so is each ROLLBACK that has room for it.
+    # BEGIN, COMMIT and ROLLBACK come in their order. An INSERT OR ROLLBACK can end a transaction, and then a
+    # COMMIT is an error on both sides.
+    in_transaction = False
+    first = True
+    while len(statements) < CASE_SIZE:
+        room = CASE_SIZE - len(statements)
+        if room == 1 or (not first and rng.random() < 0.25):
+            word = rng.choice(["COMMIT", "ROLLBACK"]) if in_transaction else "BEGIN"
+            in_transaction = not in_transaction
+            statements.append((word, False))
+            if word == "ROLLBACK" and room > 1:
+                statements.append((WRITE_SELECT, False))
+            continue
+        statements.append((write_statement(rng, columns, updated, first), False))
+        statements.append((WRITE_SELECT, False))
+        first = False
     return statements
 
 

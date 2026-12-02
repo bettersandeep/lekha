@@ -26,6 +26,7 @@ use super::subquery;
 use super::transaction::{Transaction, Undo};
 use super::tree::Tree;
 use super::value::{Cell, Num, text_in_expression};
+use super::work::{Work, row_keys, unique_indexes, units};
 use super::{Compute, Expr, Id, Limits, MAX_COLUMNS, Parser, Start, is_keyword};
 use crate::lexer::{Token, string_text};
 use crate::{Error, Value};
@@ -615,25 +616,30 @@ impl<'a> Parser<'a> {
     /// The rows of the lists of a `VALUES`, one value for each entry.
     /// A value has no column in it, so it is computed with no row. The error is the first
     /// value of the statement that the engine did not compute: `Deferred::computed` has it.
-    /// `changes` is the count of `changes()` of before the statement.
+    /// `changes` is the count of `changes()` of before the statement, and `work` the work
+    /// limit, which counts the operators of the values.
     pub(super) fn computed(
         &self,
         lists: &[Vec<Entry<'a>>],
         changes: Changes,
+        work: &Work,
     ) -> Result<Vec<Vec<Cell>>, Error> {
         lists
             .iter()
-            .map(|list| self.computed_list(list, changes))
+            .map(|list| self.computed_list(list, changes, work))
             .collect()
     }
 
     /// The values of one list of a `VALUES`, as `computed` gives them. A statement with a
-    /// conflict rule computes its rows one at a time, as SQLite does.
+    /// conflict rule computes its rows one at a time, as SQLite does. A list after the work
+    /// limit is the error of that limit.
     pub(super) fn computed_list(
         &self,
         list: &[Entry<'a>],
         changes: Changes,
+        work: &Work,
     ) -> Result<Vec<Cell>, Error> {
+        work.check()?;
         let mut row = Vec::with_capacity(list.len());
         for entry in list {
             row.push(match entry {
@@ -641,6 +647,7 @@ impl<'a> Parser<'a> {
                 Entry::Expr(id) => {
                     let mut compute = Compute::new(&self.tree);
                     compute.changes = changes;
+                    compute.work = Some(work);
                     let value = compute.value(*id);
                     if let Some(error) = compute.deferred.first() {
                         return Err(error);
@@ -732,13 +739,17 @@ pub(super) fn store(ty: Type, primary: bool, value: Cell) -> Result<Cell, Error>
 /// gives their number. When one row is an error, the table gets no row: the rule `ABORT` of
 /// the module `conflict`. The primary key is checked before `NewKeys::check`, with one lookup
 /// in `Table::keys`. A constraint error sets the count of `changes()` to 0, as in SQLite.
+/// The work of the rows is charged before the first check: for each row one unit, its
+/// lookups and its keys, and in an open transaction the undo entry (`add_units`).
 /// Measurements: `docs/sqlite-measurements.md`, sections `add_rows` and `mod changes`.
 pub(super) fn add_rows(
     table: &mut Table,
     at: usize,
     rows: Vec<Vec<Cell>>,
+    work: &Work,
     transaction: &mut Transaction,
 ) -> Result<usize, Failed> {
+    work.charge(add_units(table, rows.len(), transaction))?;
     let mut stored_rows = Vec::with_capacity(rows.len());
     // The primary key values and the index keys of the rows of this statement.
     let mut keys = HashSet::new();
@@ -775,6 +786,20 @@ pub(super) fn add_rows(
     Ok(count)
 }
 
+/// The units of the work limit of `add_rows` for `rows` new rows of `table`: for each row one
+/// unit, the lookup of its primary key value and of its key in each unique index, and its keys
+/// (`row_keys`). In an open transaction, the `Undo::Insert` of the rows: its undo removes each
+/// row with its keys.
+fn add_units(table: &Table, rows: usize, transaction: &Transaction) -> u64 {
+    if rows == 0 {
+        return 0;
+    }
+    let lookups = u64::from(table.primary_key.is_some()) + units(unique_indexes(table));
+    let each = 1 + lookups + row_keys(table);
+    let undo = transaction.entry_units(units(rows).saturating_mul(1 + row_keys(table)));
+    units(rows).saturating_mul(each).saturating_add(undo)
+}
+
 /// The values that the columns of `table` store for `row`, which has one value for each
 /// column in their order: `store` for each one.
 pub(super) fn stored(table: &Table, row: Vec<Cell>) -> Result<Vec<Cell>, Error> {
@@ -796,9 +821,11 @@ pub(super) fn stored(table: &Table, row: Vec<Cell>) -> Result<Vec<Cell>, Error> 
 /// Each other form of https://www.sqlite.org/lang_createtable.html is an error here, also
 /// where SQLite makes a table. A table name that exists, a column name two times and a
 /// table name that starts with `sqlite_` are errors, as in SQLite.
+/// In an open transaction its undo entry is two units of the work limit.
 /// Measurements: `docs/sqlite-measurements.md`, section `create`.
 pub(super) fn create(
     tables: &mut Vec<Table>,
+    work: &Work,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -837,7 +864,7 @@ pub(super) fn create(
                 }
                 primary = true;
             } else if parser.keyword("DEFAULT") {
-                default = parser.column_default()?;
+                default = parser.column_default(work)?;
             } else {
                 break;
             }
@@ -879,6 +906,7 @@ pub(super) fn create(
     if index::find(tables, name).is_some() {
         return Err(Error(format!("there is already an index named {name}")));
     }
+    work.charge(transaction.entry_units(0))?;
     tables.push(Table {
         name: name.to_string(),
         columns,
@@ -1166,6 +1194,7 @@ pub(super) fn insert(
         });
     }
     let plain = targets.is_none() && !default_values;
+    // The `SELECT` of the `INSERT` counts its work in `limits`, as a statement does.
     let rows = match values {
         Values::Lists(lists) => Pending::Lists(lists),
         Values::Defaults => Pending::Cells(vec![Vec::new()]),
@@ -1188,10 +1217,11 @@ pub(super) fn insert(
             Pending::Cells(rows)
         }
     };
+    let work = &limits.work;
     match rule {
         None | Some(Rule::Abort) => {
             let rows = match rows {
-                Pending::Lists(lists) => parser.computed(&lists, changes)?,
+                Pending::Lists(lists) => parser.computed(&lists, changes, work)?,
                 Pending::Cells(rows) => rows,
             };
             let rows = if plain {
@@ -1200,7 +1230,7 @@ pub(super) fn insert(
                 let full = rows.iter().map(|row| filled(&fills, row));
                 full.collect::<Result<Vec<_>, _>>()?
             };
-            add_rows(&mut tables[at], at, rows, transaction)
+            add_rows(&mut tables[at], at, rows, work, transaction)
         }
         Some(rule) => {
             let (lists, mut rows) = match rows {
@@ -1210,12 +1240,12 @@ pub(super) fn insert(
             let mut lists = lists.iter();
             let mut next = || {
                 let row = match lists.next() {
-                    Some(list) => parser.computed_list(list, changes),
+                    Some(list) => parser.computed_list(list, changes, work),
                     None => Ok(rows.next()?),
                 };
                 Some(row.and_then(|row| filled(&fills, &row)))
             };
-            conflict::insert_rows(tables, at, rule, transaction, &mut next)
+            conflict::insert_rows(tables, at, rule, work, transaction, &mut next)
         }
     }
 }
@@ -1530,11 +1560,15 @@ impl<'a> Plan<'a> {
         }
         // With a `LIMIT`, and for an `INSERT`, the engine reads a table with an `INTEGER
         // PRIMARY KEY` in the order of the key, as SQLite does: `keyed` has the rows of each
-        // such table in that order.
-        let keyed: &[Option<Vec<usize>>] = match cut {
-            Some(_) => self.key_orders(picked)?,
-            None if for_insert => self.key_orders(picked)?,
-            None => &[],
+        // such table in that order. The run that makes that order charges one unit of the work
+        // limit for each row that it sorts.
+        let keyed: &[Option<Vec<usize>>] = if cut.is_some() || for_insert {
+            if self.keyed.get().is_none() {
+                compute.charge(key_order_units(picked))?;
+            }
+            self.key_orders(picked)?
+        } else {
+            &[]
         };
         // `known`: the engine and SQLite read the row combinations in the same order.
         // `inserted` is the rule of before ticket #205, for a `SELECT` with no `LIMIT`.
@@ -1662,6 +1696,9 @@ impl<'a> Plan<'a> {
         // The index of the current row of each table. The last table changes fastest.
         let mut at = vec![0; picked.len()];
         while more && !rows.full() {
+            // The row combinations are charged before the loop, and the operators of a row as
+            // it computes them: a row after the work limit is its error.
+            compute.check()?;
             compute.row.clear();
             for (number, (table, index)) in picked.iter().zip(&at).enumerate() {
                 let index = match keyed.get(number) {
@@ -1725,6 +1762,10 @@ impl<'a> Plan<'a> {
         let mut result = match rows.top {
             Some(top) => top.into_rows(),
             None => {
+                // One unit of the work limit for each row of the sort.
+                if !terms.is_empty() {
+                    compute.charge(units(rows.result.len()))?;
+                }
                 order::sort(&mut rows.result, terms)?;
                 rows.result
             }
@@ -1831,6 +1872,16 @@ fn same_order(picked: &[&Table], filtered: bool, key_order: bool) -> bool {
     picked.iter().all(read) && (picked.len() == 1 || !filtered)
 }
 
+/// The units of the work limit of the orders of `key_order` for the tables `picked`: one for
+/// each row of a table with an `INTEGER PRIMARY KEY`.
+fn key_order_units(picked: &[&Table]) -> u64 {
+    picked
+        .iter()
+        .filter(|table| table.primary_key.is_some())
+        .map(|table| units(table.rows.len()))
+        .fold(0, u64::saturating_add)
+}
+
 /// The rows of a table with an `INTEGER PRIMARY KEY` in the order of the key, as indexes of
 /// `Table::rows`, and `None` for a table with no such key. SQLite 3.46.1 reads such a table
 /// in that order. `Plan::key_orders` calls it one time for a plan.
@@ -1905,6 +1956,8 @@ impl Rows<'_> {
             && self.result.len() > before
             && let Some(row) = self.result.pop()
         {
+            // One unit of the work limit for each row of the sort.
+            compute.charge(1)?;
             top.push(row)?;
         }
         if self.checked {
@@ -1960,6 +2013,8 @@ pub(super) fn emit(
         if row.iter().any(|cell| matches!(cell, Cell::Text(_))) {
             return Err(text_in_expression());
         }
+        // One unit of the work limit for each row that the `DISTINCT` looks up.
+        compute.charge(1)?;
         if !seen.insert(row.iter().map(key).collect()) {
             return Ok(());
         }

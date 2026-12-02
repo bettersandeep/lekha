@@ -18,6 +18,7 @@ use super::changes::Failed;
 use super::tables::{Key, Table, key, stored, unique_failed};
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
+use super::work::{Work, replaced, row_keys, unique_indexes, units};
 use crate::Error;
 
 /// The conflict rule of a statement. A statement with no `OR` has `Abort`.
@@ -145,6 +146,9 @@ pub(super) struct Draft<'t> {
     primary: bool,
     /// The rows that the statement added or changed: the count of `changes()`.
     count: usize,
+    /// The work limit of the database: `REPLACE` counts the lookups of each row that it
+    /// removes there (`resolve`).
+    work: &'t Work,
 }
 
 impl<'t> Draft<'t> {
@@ -152,7 +156,12 @@ impl<'t> Draft<'t> {
     /// statement can change: each column for an `INSERT`, and the assigned ones for an
     /// `UPDATE`. A constraint with no such column cannot fail, so it is not checked.
     /// The draft reads no row and no key of the table here.
-    pub(super) fn new(table: &'t Table, rule: Rule, touched: &dyn Fn(usize) -> bool) -> Self {
+    pub(super) fn new(
+        table: &'t Table,
+        rule: Rule,
+        work: &'t Work,
+        touched: &dyn Fn(usize) -> bool,
+    ) -> Self {
         let mut uniques = Vec::new();
         let primary = table.primary_key.filter(|column| touched(*column));
         if let Some(column) = primary {
@@ -179,11 +188,19 @@ impl<'t> Draft<'t> {
             uniques,
             primary: primary.is_some(),
             count: 0,
+            work,
         }
     }
 
     pub(super) fn table(&self) -> &'t Table {
         self.table
+    }
+
+    /// The units of the work limit of one row of the statement in the draft: one for the row,
+    /// and for each constraint that it checks the lookup of its key, the lookup of the key that
+    /// it replaces and the key that it writes.
+    pub(super) fn row_units(&self) -> u64 {
+        1 + units(self.uniques.len()).saturating_mul(3)
     }
 
     /// The row at `place` now, or `None` for a row that the statement removed.
@@ -243,6 +260,9 @@ impl<'t> Draft<'t> {
     /// Follows the rule for the clashes `found` of a row: true when the row goes in, and false
     /// when `IGNORE` skips it. `REPLACE` removes each row that it clashes with, except the row
     /// at `keep`. Each other rule gives the error of the first constraint that it breaks.
+    /// A row that `REPLACE` removes is one unit of the work limit for each constraint, the
+    /// lookups of its keys, counted before the lookups: the charge of the next row of the
+    /// statement, or `end`, then gives the error of the limit.
     fn resolve(&mut self, found: &[(usize, Place)], keep: Option<Place>) -> Result<bool, Error> {
         let Some((first, _)) = found.first() else {
             return Ok(true);
@@ -251,9 +271,11 @@ impl<'t> Draft<'t> {
             Rule::Ignore => Ok(false),
             Rule::Replace => {
                 for (_, place) in found {
-                    if Some(*place) == keep {
+                    // A row that clashes through two constraints goes one time.
+                    if Some(*place) == keep || self.row(*place).is_none() {
                         continue;
                     }
+                    self.work.add(units(self.uniques.len()));
                     self.unkey(*place);
                     match *place {
                         Place::Old(at) => {
@@ -380,6 +402,52 @@ pub(super) struct Done {
 }
 
 impl Done {
+    /// The units of the work limit of `apply` on `table`, with its undo entries in an open
+    /// transaction, so that the statement can charge them before it changes the table. Each
+    /// row that changes, comes or goes is one unit, with its keys out and in (`row_keys`), and so
+    /// is each row that moves. A removed row with no `INTEGER PRIMARY KEY` moves each row
+    /// after it (`shift`), and with one it can move one of the last rows (`fill`). The undo of
+    /// the removed rows is the undo of a `DELETE`, which makes the places of each row again.
+    /// It is a bound: no path of `apply` and of its undo does more.
+    fn units(&self, table: &Table, transaction: &Transaction) -> u64 {
+        let keys = row_keys(table);
+        let changed = units(self.changed.len());
+        let removed = units(self.removed.len());
+        let added = units(self.added.len());
+        let rows = table.rows.len();
+        // The rows that move: after the first removed row with no primary key, and one of the
+        // last rows for each removed row with one.
+        let moved = match self.removed.first() {
+            None => 0,
+            Some(_) if table.primary_key.is_some() => removed,
+            Some(first) => units(rows.saturating_sub(*first)),
+        };
+        let each = 1 + keys.saturating_mul(2);
+        let apply = changed
+            .saturating_add(moved)
+            .saturating_add(added)
+            .saturating_mul(each)
+            .saturating_add(removed.saturating_mul(1 + keys));
+        let mut undo = 0u64;
+        if changed > 0 || moved > 0 {
+            let update = changed.saturating_add(moved).saturating_mul(each);
+            undo = undo.saturating_add(transaction.entry_units(update));
+        }
+        if removed > 0 {
+            let unique = unique_indexes(table);
+            let delete = removed
+                .saturating_mul(1 + units(unique))
+                .saturating_add(units(rows))
+                .saturating_add(replaced(table, rows, unique));
+            undo = undo.saturating_add(transaction.entry_units(delete));
+        }
+        if added > 0 {
+            let insert = added.saturating_mul(1 + keys);
+            undo = undo.saturating_add(transaction.entry_units(insert));
+        }
+        apply.saturating_add(undo)
+    }
+
     /// Makes the changes in the table at the place `at` and gives the count of `changes()`.
     /// The keys of each changed or removed row leave first, so a new value can take the key
     /// of a row that goes. In an open transaction the entries are in this order: the removed
@@ -616,14 +684,20 @@ pub(super) fn restore(table: &mut Table, changed: Vec<(usize, Vec<Cell>)>) {
 /// `failed` is the constraint error of the row that stopped it. With no error the changes go
 /// in. With `FAIL` the changes of the rows before that row go in, and with each other rule
 /// none. `OR ROLLBACK` then rolls back the open transaction: `Failed::rollback`.
+/// The work of the changes is charged before they are made (`Done::units`), so a statement
+/// that passes the work limit changes nothing, also with `FAIL`.
 pub(super) fn end(
     tables: &mut [Table],
     at: usize,
+    work: &Work,
     transaction: &mut Transaction,
     done: Done,
     failed: Option<Error>,
 ) -> Result<usize, Failed> {
     let rule = done.rule;
+    if failed.is_none() || rule == Rule::Fail {
+        work.charge(done.units(&tables[at], transaction))?;
+    }
     match failed {
         None => Ok(done.apply(&mut tables[at], at, transaction)),
         Some(error) if rule == Rule::Fail => {
@@ -638,25 +712,28 @@ pub(super) fn end(
 /// their order, as SQLite does. `next` gives each row with one value for each column. An
 /// error of a value, also of a value that `store` does not store, is the error of the
 /// statement with no change: SQLite stops a statement at such an error with each rule.
+/// Each row is charged to the work limit before the draft checks it: `Draft::row_units`.
 /// Measurements: `docs/sqlite-measurements.md`, section `mod conflict`.
 pub(super) fn insert_rows(
     tables: &mut [Table],
     at: usize,
     rule: Rule,
+    work: &Work,
     transaction: &mut Transaction,
     next: &mut dyn FnMut() -> Option<Result<Vec<Cell>, Error>>,
 ) -> Result<usize, Failed> {
-    let mut draft = Draft::new(&tables[at], rule, &|_| true);
+    let mut draft = Draft::new(&tables[at], rule, work, &|_| true);
     let mut failed = None;
     while let Some(row) = next() {
         let row = stored(draft.table(), row?)?;
+        work.charge(draft.row_units())?;
         if let Err(error) = draft.insert(row) {
             failed = Some(error);
             break;
         }
     }
     let done = draft.finish();
-    end(tables, at, transaction, done, failed)
+    end(tables, at, work, transaction, done, failed)
 }
 
 #[cfg(test)]

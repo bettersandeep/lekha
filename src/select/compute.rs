@@ -14,6 +14,7 @@ use super::changes::Changes;
 use super::subquery::Subquery;
 use super::tree::{After, Expr, Function, Id, Start, Tree};
 use super::value::{Cell, Deferred, Num, apply, compare, equal, overflow};
+use super::work::Work;
 use crate::Error;
 use crate::lexer::Token;
 
@@ -43,6 +44,9 @@ pub(super) struct Compute<'t, 'a> {
     /// The limits of the database. `None` in a statement that is not a `SELECT`: it counts
     /// no row combination and no result row, and a subquery is an error there.
     pub(super) limits: Option<&'t mut Limits>,
+    /// The work limit of the database in a statement that is not a `SELECT`. A `SELECT` counts
+    /// its work in `limits`. With neither, the work is not counted: only a test does that.
+    pub(super) work: Option<&'t Work>,
     /// True for the run of a statement, and false for the run of a subquery: the limit of
     /// result rows counts only the rows of the result of a statement.
     pub(super) result_limit: bool,
@@ -67,6 +71,7 @@ impl<'t, 'a> Compute<'t, 'a> {
             fixed: Vec::new(),
             aggregates: None,
             limits: None,
+            work: None,
             result_limit: false,
             subqueries: &[],
             outer: &[],
@@ -78,6 +83,40 @@ impl<'t, 'a> Compute<'t, 'a> {
     pub(super) fn count(&mut self, combinations: Option<u64>) -> Result<(), Error> {
         match &mut self.limits {
             Some(limits) => limits.count(combinations),
+            None => Ok(()),
+        }
+    }
+
+    /// The work limit of the database, when the statement counts its work.
+    fn meter(&self) -> Option<&Work> {
+        match &self.limits {
+            Some(limits) => Some(&limits.work),
+            None => self.work,
+        }
+    }
+
+    /// Counts `units` units of work, and goes on: the next `check` or `charge` of the
+    /// statement, or its end, gives the error of the limit. The module `work` has the rule.
+    pub(super) fn tick(&self, units: u64) {
+        if let Some(work) = self.meter() {
+            work.add(units);
+        }
+    }
+
+    /// Counts `units` units of work, and gives the error of the work limit when the statement
+    /// passed it.
+    pub(super) fn charge(&self, units: u64) -> Result<(), Error> {
+        match self.meter() {
+            Some(work) => work.charge(units),
+            None => Ok(()),
+        }
+    }
+
+    /// The error of the work limit when the statement passed it: a loop over the rows calls it
+    /// for each row, so a statement stops at the first row after the limit.
+    pub(super) fn check(&self) -> Result<(), Error> {
+        match self.meter() {
+            Some(work) => work.check(),
             None => Ok(()),
         }
     }
@@ -298,6 +337,7 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// The left operands of a chain of operators are computed in a loop, from the first one.
     /// An `AND` that is the literal 0 for SQLite's parser is 0, and no operand of it is
     /// computed: `zero` has the rule.
+    /// Each operator that is computed is one unit of the work limit: `Compute::tick`.
     pub(super) fn value(&mut self, id: Id) -> Option<Num> {
         // Each error of this expression is after this mark.
         let start = self.deferred.mark();
@@ -309,6 +349,8 @@ impl<'t, 'a> Compute<'t, 'a> {
         // True under an `AND` of the chain that is not the literal 0: so no `AND` right under
         // it is, and `zero` does not walk the chain again.
         let mut checked = false;
+        // The operators of the chain: one unit each.
+        let mut operators = 0;
         let mut value = loop {
             match expr {
                 Expr::After { left, rest } => {
@@ -320,6 +362,7 @@ impl<'t, 'a> Compute<'t, 'a> {
                     } else {
                         checked = false;
                     }
+                    operators += 1;
                     self.chain.push((at, rest));
                     at = *left;
                     expr = tree.get(*left);
@@ -327,6 +370,7 @@ impl<'t, 'a> Compute<'t, 'a> {
                 Expr::Start(first) => break self.start(at, first),
             }
         };
+        self.tick(operators);
         while self.chain.len() > base {
             let Some((at, rest)) = self.chain.pop() else {
                 break;
@@ -341,6 +385,8 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// As in SQLite, `AND`, `OR` and `BETWEEN` compute their right part only when the decision
     /// depends on it (`after_error` for a left part with an error), and `NOT x` decides the
     /// opposite of `x` with the opposite `null`. The chain of left operands is taken in a loop.
+    /// Each `AND`, `OR`, `NOT` and `BETWEEN` that it takes is a unit of the work limit, as an
+    /// operator of `value` is.
     /// Measurements: `docs/sqlite-measurements.md`, sections `Parser::case` and `where_terms`.
     fn decide(&mut self, id: Id, null: bool) -> Option<bool> {
         let tree = self.tree;
@@ -356,9 +402,16 @@ impl<'t, 'a> Compute<'t, 'a> {
                 Expr::After { left, rest } => match rest {
                     After::And(_) if !checked && zero(tree, at) => break Some(false),
                     // `x OR 1` is true and `x AND (0 OR 0)` false with no `x`: `always`.
-                    After::Or(right) if always(tree, *right) == Some(true) => break Some(true),
-                    After::And(right) if always(tree, *right) == Some(false) => break Some(false),
+                    After::Or(right) if always(tree, *right) == Some(true) => {
+                        self.tick(1);
+                        break Some(true);
+                    }
+                    After::And(right) if always(tree, *right) == Some(false) => {
+                        self.tick(1);
+                        break Some(false);
+                    }
                     After::And(_) | After::Or(_) | After::Not => {
+                        self.tick(1);
                         checked = matches!(rest, After::And(_));
                         chain.push((rest, null));
                         if let After::Not = rest {
@@ -372,6 +425,7 @@ impl<'t, 'a> Compute<'t, 'a> {
                     _ => break self.decided(at, null),
                 },
                 Expr::Start(Start::Not(operand)) => {
+                    self.tick(1);
                     break self.decide(*operand, !null).map(|decision| !decision);
                 }
                 Expr::Start(_) => break self.decided(at, null),
@@ -419,12 +473,15 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// An error of `low` does not stop it, as for `AND` in `after_error`.
     /// Measurements: `docs/sqlite-measurements.md`, sections `Parser::case` and `where_terms`.
     fn between(&mut self, x: Id, low: Id, high: Id, null: bool) -> Option<bool> {
+        // One unit of the work limit for each comparison that is computed: the second one only
+        // when the first does not decide.
         let before = self.deferred.mark();
         let x = self.value(x);
         if self.deferred.mark() != before {
             return None;
         }
         let low = self.value(low);
+        self.tick(1);
         let above_low = compare(Token::GreaterEqual, x, low);
         let above_low = self.deferred.computed(above_low);
         let middle = self.deferred.mark();
@@ -432,6 +489,7 @@ impl<'t, 'a> Compute<'t, 'a> {
             return Some(false);
         }
         let high = self.value(high);
+        self.tick(1);
         let below_high = compare(Token::LessEqual, x, high);
         let below_high = self.deferred.computed(below_high);
         let below = below_high.map_or(null, Num::truth);
@@ -443,7 +501,22 @@ impl<'t, 'a> Compute<'t, 'a> {
     }
 
     /// The value of an expression that does not start with an operand. `at` is its place.
+    /// A unary operator, a function call, a `CAST` and a `CASE` are one unit of the work limit
+    /// each, and a literal and a column are none. A subquery is one unit for each run, and none
+    /// for the value of a run before: `Compute::answer` charges it.
     fn start(&mut self, at: Id, start: &Start<'_>) -> Option<Num> {
+        if !matches!(
+            start,
+            Start::Integer(_)
+                | Start::Real(_)
+                | Start::Null
+                | Start::Column { .. }
+                | Start::Outer { .. }
+                | Start::Broken { .. }
+                | Start::Subquery { .. }
+        ) {
+            self.tick(1);
+        }
         match start {
             Start::Integer(integer) => Some(Num::Int(*integer)),
             Start::Real(real) => Some(Num::Real(*real)),
@@ -564,6 +637,8 @@ impl<'t, 'a> Compute<'t, 'a> {
                     let matched = match base {
                         None => self.decide(*when, false),
                         Some(base) => {
+                            // The comparison with the base.
+                            self.tick(1);
                             let when = self.value(*when);
                             (self.deferred.mark() == before).then(|| match (base, when) {
                                 (Some(base), Some(when)) => equal(base, when),
@@ -644,6 +719,8 @@ impl<'t, 'a> Compute<'t, 'a> {
     /// the other one are then removed (`decides`).
     /// Measurements: `docs/sqlite-measurements.md`, section `Parser::between`.
     fn between_value(&mut self, x: Option<Num>, low: Id, high: Id) -> Option<Num> {
+        // The second comparison: the `BETWEEN` of the chain of `value` is the first one.
+        self.tick(1);
         let middle = self.deferred.mark();
         let low = self.value(low);
         let above_low = compare(Token::GreaterEqual, x, low);
@@ -692,6 +769,8 @@ impl<'t, 'a> Compute<'t, 'a> {
         let mut found = false;
         let mut has_null = false;
         for element in list {
+            // Each element that is computed and compared is one unit of the work limit.
+            self.tick(1);
             let before = self.deferred.mark();
             let element = self.value(*element);
             // An element with an error has no value: it is not equal and it is not a NULL.
@@ -1016,6 +1095,37 @@ fn is_fixed(fixed: &[Fixed], term: Id, index: usize) -> bool {
 fn constant_term(tree: &Tree<'_>, term: Id, fixed: &[Fixed], outer: bool) -> bool {
     constant_with(tree, &[term], &|index| is_fixed(fixed, term, index), outer)
         && !changes(tree, term)
+}
+
+/// True when the expression `id` reads nothing of a row: no column, no column of the query
+/// around it, no subquery, no aggregate function and no `changes()`. Each row then gets the
+/// same value of it. Unlike `constant`, an `AND` that is the literal 0 with a column in it is
+/// no such expression: the engine can compute its column.
+pub(super) fn reads_no_row(tree: &Tree<'_>, id: Id) -> bool {
+    let mut todo = vec![id];
+    while let Some(at) = todo.pop() {
+        match tree.get(at) {
+            Expr::Start(
+                Start::Column { .. }
+                | Start::Outer { .. }
+                | Start::Subquery { .. }
+                | Start::CountStar { .. }
+                | Start::Call {
+                    function: Function::Changes,
+                    ..
+                },
+            )
+            | Expr::After {
+                rest: After::InSelect { .. },
+                ..
+            } => return false,
+            Expr::Start(Start::Call { function, .. }) if function.is_aggregate() => {
+                return false;
+            }
+            _ => tree.parts(at, &mut todo),
+        }
+    }
+    true
 }
 
 /// True when the expression `id` calls `changes()`.

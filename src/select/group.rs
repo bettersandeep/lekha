@@ -349,7 +349,9 @@ impl Groups<'_> {
     /// combination of the group is not sure: `Grouping::groups` has `ordered`. They are an
     /// error next to a `MIN` or a `MAX` too: SQLite then takes the value of another row.
     /// With no expression that reads a term, `reads_terms`, the value of no term is shown.
+    /// Each row combination that it groups is one unit of the work limit.
     pub(super) fn add(&mut self, compute: &mut Compute<'_, '_>) -> Result<(), Error> {
+        compute.charge(1)?;
         let mut keys = Vec::with_capacity(self.grouping.terms.len());
         for term in &self.grouping.terms {
             keys.push(match term {
@@ -394,6 +396,7 @@ impl Groups<'_> {
     /// `hidden` is that of `emit`, and `rows` takes the rows: `DISTINCT` is after the groups.
     /// `presence` is for an `EXISTS`: a row then has no value, and the `HAVING` of each group
     /// is computed and no item. Measurements: `docs/sqlite-measurements.md`, section `Plan::run`.
+    /// The sort of the groups is one unit of the work limit for each group.
     pub(super) fn rows(
         mut self,
         compute: &mut Compute<'_, '_>,
@@ -403,6 +406,9 @@ impl Groups<'_> {
         presence: bool,
         order: Option<&GroupOrder>,
     ) -> Result<(), Error> {
+        if order.is_some() {
+            compute.charge(u64::try_from(self.list.len()).unwrap_or(u64::MAX))?;
+        }
         match order {
             Some(GroupOrder::Terms(directions)) => self
                 .list
@@ -425,6 +431,7 @@ impl Groups<'_> {
             if rows.full() {
                 break;
             }
+            compute.check()?;
             compute.aggregates = Some(group.aggregates.values()?);
             // The row of the group: the row of the one `MIN` or `MAX` for the columns of
             // `Bare`, and the first one if not. `unsure` is the error for a row of `Bare`

@@ -7,11 +7,12 @@
 //! `DELETE`.
 //! Measurements: `docs/sqlite-measurements.md`, sections `drop`, `delete` and `kept`.
 
-use super::index;
+use super::index::{self, Index};
 use super::tables::Table;
 use super::target::Target;
 use super::transaction::{Transaction, Undo};
 use super::value::Cell;
+use super::work::{Work, replaced, row_keys, unique_indexes, units};
 use super::{Compute, Failed, Limits, Parser};
 use crate::Error;
 use crate::lexer::Token;
@@ -20,9 +21,12 @@ use crate::lexer::Token;
 /// A table goes with its rows and its indexes, and an index goes with its unique check.
 /// A name that is no table, or no index, is the error of SQLite, and no error with
 /// `IF EXISTS`. `DROP VIEW`, `DROP TRIGGER` and a schema name are errors here.
+/// The work limit counts the undo entry, and for an index the keys that go with it and the
+/// places that it makes again (`replaced`), which its undo makes again too.
 /// Measurements: `docs/sqlite-measurements.md`, section `drop`.
 pub(super) fn drop(
     tables: &mut Vec<Table>,
+    work: &Work,
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<(), Error> {
@@ -49,6 +53,7 @@ pub(super) fn drop(
         match found {
             Some(at) => {
                 // The table moves into the undo log of an open transaction.
+                work.charge(transaction.entry_units(0))?;
                 let table = tables.remove(at);
                 transaction.record(Undo::DropTable { at, table });
             }
@@ -58,6 +63,7 @@ pub(super) fn drop(
     } else {
         match index::find(tables, name) {
             Some((table, at)) => {
+                work.charge(drop_index_units(&tables[table], at, transaction))?;
                 let index = tables[table].indexes.remove(at);
                 tables[table].replace_places();
                 transaction.record(Undo::DropIndex { table, at, index });
@@ -74,6 +80,7 @@ pub(super) fn drop(
 /// keys of the primary key and of each unique index are made again from the rows that stay.
 /// In an open transaction the removed rows move into its undo log, with their places.
 /// `INDEXED BY` and `RETURNING` are errors here.
+/// The work of the removal is charged before it: `delete_units`.
 /// Measurements: `docs/sqlite-measurements.md`, sections `delete` and `mod target`.
 pub(super) fn delete(
     tables: &mut [Table],
@@ -87,6 +94,9 @@ pub(super) fn delete(
     if count == 0 {
         return Ok(0);
     }
+    limits
+        .work
+        .charge(delete_units(&tables[at], count, transaction))?;
     let table = &mut tables[at];
     let mut stays = stays.into_iter();
     let removed: Vec<(usize, Vec<Cell>)> = if transaction.is_open() {
@@ -138,11 +148,43 @@ fn kept<'a>(
     }
     let mut compute = Compute::new(&parser.tree);
     compute.changes = limits.changes;
+    compute.work = Some(&limits.work);
     let mut stays = vec![true; table.rows.len()];
     for place in choice.chosen(&mut compute, &parser.tree, table, false)? {
         stays[place] = false;
     }
     Ok((at, stays))
+}
+
+/// The units of the work limit of `DROP INDEX` of the index at `at` of `table`: the keys of a
+/// unique index, which go with it, the places of the indexes that stay (`replaced`), and in an
+/// open transaction the undo entry, whose undo makes the places of each index again.
+fn drop_index_units(table: &Table, at: usize, transaction: &Transaction) -> u64 {
+    let rows = table.rows.len();
+    let before = unique_indexes(table);
+    let unique = table.indexes.get(at).is_some_and(Index::is_unique);
+    let after = before - usize::from(unique);
+    let keys = if unique { units(rows) } else { 0 };
+    let undo = transaction.entry_units(replaced(table, rows, before));
+    keys.saturating_add(replaced(table, rows, after))
+        .saturating_add(undo)
+}
+
+/// The units of the work limit of a `DELETE` that removes `removed` rows of `table`: one for
+/// each removed row, and for each row that stays one for its move and its keys (`row_keys`),
+/// which the `DELETE` makes again. In an open transaction the `Undo::Delete`: its undo puts
+/// each removed row back with its keys in the unique indexes, moves the rows after them, and
+/// makes the places of each row again (`replaced`).
+fn delete_units(table: &Table, removed: usize, transaction: &Transaction) -> u64 {
+    let rows = table.rows.len();
+    let stay = rows.saturating_sub(removed);
+    let unique = unique_indexes(table);
+    let apply = units(removed).saturating_add(units(stay).saturating_mul(1 + row_keys(table)));
+    let undo = units(removed)
+        .saturating_mul(1 + units(unique))
+        .saturating_add(units(stay))
+        .saturating_add(replaced(table, rows, unique));
+    apply.saturating_add(transaction.entry_units(undo))
 }
 
 #[cfg(test)]

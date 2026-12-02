@@ -190,6 +190,8 @@ fn order_not_known() -> Error {
 /// The rows change in the order of SQLite 3.46.1 (`Visit` in the comments below), or the
 /// statement is an error where that order is an order of an index or of a join and two rows
 /// can clash. With `FROM`, a row that matches two rows with other values is an error.
+/// The work limit counts each row that it reads and each new value (`Draft::row_units`), and
+/// the change with its undo entry before it is made: `conflict::end`.
 /// Measurements: `docs/sqlite-measurements.md`, section `mod update`.
 pub(super) fn update(
     tables: &mut [Table],
@@ -255,8 +257,6 @@ pub(super) fn update(
     let touched = |column: usize| assigned.iter().any(|(c, _)| *c == column);
     let primary = table.primary_key.is_some_and(touched);
     let tree = &parser.tree;
-    let mut compute = Compute::new(tree);
-    compute.changes = limits.changes;
 
     // `Visit` with `FROM`: SQLite joins the tables first, so each `WHERE` and each value is
     // computed before a row changes, and the rows change in the order of the join, which is
@@ -272,7 +272,8 @@ pub(super) fn update(
             return Err(Error(error.to_string()).into());
         }
         // A table with no row makes the product 0, as in `Plan::run`. `None` is a product that
-        // does not fit 64 bits: `Limits::count` has the rule.
+        // does not fit 64 bits: `Limits::count` has the rule. The row combinations are units of
+        // the work limit too, so a row combination of the join is no other unit.
         let joined: Vec<&Table> = std::iter::once(table)
             .chain(picked.iter().copied())
             .collect();
@@ -287,12 +288,19 @@ pub(super) fn update(
             }
             limits.count(combinations)?;
         }
+    }
+    let work = &limits.work;
+    let mut compute = Compute::new(tree);
+    compute.changes = limits.changes;
+    compute.work = Some(work);
+    if !picked.is_empty() {
         let mut updates = Vec::new();
-        for place in rowid_order(table)? {
+        for place in rowid_order(&compute, table)? {
             let mut found: Option<Vec<Cell>> = None;
             let mut at_row = vec![0; picked.len()];
             let mut more = picked.iter().all(|from| !from.rows.is_empty());
             while more {
+                compute.check()?;
                 compute.row.clear();
                 compute.row.extend_from_slice(&table.rows[place]);
                 for (from, index) in picked.iter().zip(&at_row) {
@@ -330,16 +338,17 @@ pub(super) fn update(
         if updates.len() >= 2 && !independent(table, &touched, &updates) {
             return Err(order_not_known().into());
         }
-        let mut draft = Draft::new(table, rule, &touched);
+        let mut draft = Draft::new(table, rule, work, &touched);
         let mut failed = None;
         for (place, row) in updates {
+            compute.charge(draft.row_units())?;
             if let Err(error) = draft.update(Place::Old(place), row) {
                 failed = Some(error);
                 break;
             }
         }
         let done = draft.finish();
-        return conflict::end(tables, at, transaction, done, failed);
+        return conflict::end(tables, at, work, transaction, done, failed);
     }
 
     // `Visit` with no `FROM`. SQLite first makes the list of the rowids of the `WHERE` when the
@@ -355,7 +364,7 @@ pub(super) fn update(
         let chosen = choice.chosen(&mut compute, tree, table, true)?;
         chosen.into_iter().map(|place| (place, Ok(true))).collect()
     } else {
-        let order = rowid_order(table)?;
+        let order = rowid_order(&compute, table)?;
         let decisions = decisions(&mut compute, tree, table, choice.filter, &order)?;
         order.into_iter().zip(decisions).collect()
     };
@@ -364,6 +373,7 @@ pub(super) fn update(
         for (place, decision) in &visits {
             match decision {
                 Ok(true) => {
+                    compute.check()?;
                     compute.row.clear();
                     compute.row.extend_from_slice(&table.rows[*place]);
                     updates.push((*place, assign(&mut compute, tree, table, &assigned)?));
@@ -381,12 +391,14 @@ pub(super) fn update(
         Some(Cell::Int(value)) => Some(*value),
         _ => None,
     };
-    let mut draft = Draft::new(table, rule, &touched);
+    let mut draft = Draft::new(table, rule, work, &touched);
     let mut failed = None;
     for (place, decision) in visits {
         if !decision? {
             continue;
         }
+        // The read of the row, and its new value in the draft.
+        compute.charge(1 + draft.row_units())?;
         let place = if primary {
             match key(place).and_then(|value| draft.keyed(value)) {
                 Some(place) => place,
@@ -407,7 +419,7 @@ pub(super) fn update(
         }
     }
     let done = draft.finish();
-    conflict::end(tables, at, transaction, done, failed)
+    conflict::end(tables, at, work, transaction, done, failed)
 }
 
 /// True when the two rows have the same values with the same types.

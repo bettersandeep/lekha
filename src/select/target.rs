@@ -10,12 +10,13 @@
 
 use std::collections::HashSet;
 
-use super::compute::where_terms;
+use super::compute::{reads_no_row, where_terms};
 use super::limit::{Cut, Limit};
 use super::order::{self, Order};
 use super::tables::{Source, Table, key_order, no_index};
 use super::tree::{Id, Tree};
 use super::value::Cell;
+use super::work::units;
 use super::{Compute, Parser};
 use crate::Error;
 
@@ -84,7 +85,11 @@ impl<'a> Parser<'a> {
 
 /// The places of the rows of `table` in the order of their rowids: the order of the
 /// `INTEGER PRIMARY KEY`, or of the inserts. SQLite reads a table with no index in it.
-pub(super) fn rowid_order(table: &Table) -> Result<Vec<usize>, Error> {
+/// The order of the key is a sort: one unit of the work limit for each row, charged first.
+pub(super) fn rowid_order(compute: &Compute<'_, '_>, table: &Table) -> Result<Vec<usize>, Error> {
+    if table.primary_key.is_some() {
+        compute.charge(units(table.rows.len()))?;
+    }
     Ok(match key_order(table)? {
         Some(order) => order,
         None => (0..table.rows.len()).collect(),
@@ -95,6 +100,8 @@ pub(super) fn rowid_order(table: &Table) -> Result<Vec<usize>, Error> {
 /// It follows the `WHERE` of a `SELECT` on the one table: on a table with no index the terms
 /// with no column are computed one time before the rows, also for a table with no row, and
 /// their error is the error of the statement (`compute::where_terms`).
+/// Each row that the `WHERE` reads is one unit of the work limit, and a row after the limit is
+/// its error. With no `WHERE`, or terms that keep no row, it reads no row.
 /// Measurements: `docs/sqlite-measurements.md`, sections `kept` and `where_terms`.
 pub(super) fn decisions(
     compute: &mut Compute<'_, '_>,
@@ -117,9 +124,20 @@ pub(super) fn decisions(
             Some(true) => each = Some(&terms[*first..]),
             None => {}
         }
+    } else if !order.is_empty() && reads_no_row(tree, filter) {
+        // On a table with an index, a `WHERE` that reads nothing of a row has the same
+        // decision for each row, so one computation is the decision of each one. Only a false
+        // one with no error is taken here, so the decisions and the errors stay the ones of the
+        // computation for each row. Then the statement reads no row and charges none.
+        compute.row.clear();
+        compute.row.extend_from_slice(&table.rows[order[0]]);
+        if let Ok(false) = compute.holds(filter) {
+            return Ok(order.iter().map(|_| Ok(false)).collect());
+        }
     }
     let mut decisions = Vec::with_capacity(order.len());
     for place in order {
+        compute.charge(1)?;
         compute.row.clear();
         compute.row.extend_from_slice(&table.rows[*place]);
         decisions.push(match each {
@@ -156,7 +174,7 @@ impl Choice {
             return Ok(Vec::new());
         }
         let order = if keyed || cut.is_some() {
-            rowid_order(table)?
+            rowid_order(compute, table)?
         } else {
             (0..table.rows.len()).collect()
         };
@@ -172,9 +190,12 @@ impl Choice {
         };
         // A row of the sort: the value of each term, the values of the row and its place. Two
         // rows that are equal in the terms and in each value are the same row for the cut.
+        // One unit of the work limit for each row of the sort, charged before its terms are
+        // computed, so the first row after the limit stops the statement.
         let width = self.order.hidden.len() + table.columns.len();
         let mut rows = Vec::with_capacity(kept.len());
         for (rank, place) in kept.iter().enumerate() {
+            compute.charge(1)?;
             compute.row.clear();
             compute.row.extend_from_slice(&table.rows[*place]);
             let mut row = Vec::with_capacity(width + 1);

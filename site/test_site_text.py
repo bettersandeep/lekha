@@ -394,7 +394,7 @@ class ChartTest(unittest.TestCase):
     def test_each_merge_has_6_pixels_at_least_and_the_box_scrolls(self):
         body = function("chart")
         self.assertIn("const MIN_STEP = 6;", SITE_JS)
-        self.assertIn("const step = Math.max(MIN_STEP, (space - left - right) / merges.length);", body)
+        self.assertIn("const step = Math.max(MIN_STEP, (space - gutter - left - right) / merges.length);", body)
         self.assertIn("const width = Math.ceil(left + right + step * merges.length);", body)
         figure = function("chartFigure")
         self.assertIn('const holder = html("div", undefined, "scroll");', figure)
@@ -417,9 +417,19 @@ class ChartTest(unittest.TestCase):
             self.assertGreaterEqual(step - 2 * half, 2, step)
 
     def test_the_labels_of_the_axis_do_not_touch_the_first_mark(self):
-        # A label ends 10 pixels left of the line. The first mark starts at least 1 pixel right of it.
+        # A label ends 10 pixels left of the line: 6 in its column and 4 in the chart. The first mark starts right of it.
         body = function("chart")
-        self.assertIn('svg("text", { x: left - 10, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed))', body)
+        self.assertIn("const left = 4;", body)
+        self.assertIn('svg("text", { x: gutter - 6, y: y(passed), dy: "0.35em", "text-anchor": "end" }, count(passed))', body)
+
+    def test_the_labels_of_the_axis_stay_in_view_when_the_chart_scrolls(self):
+        # The box opens scrolled to the newest merge. Labels inside the chart then were out of view.
+        body = function("chart")
+        self.assertIn("const gutter = 8 * count(most).length + 10;", body)
+        self.assertIn("return [labels, root];", body)
+        self.assertIn(".chart .labels {\n  position: sticky;\n  left: 0;\n  background: var(--box);\n}", SITE_CSS)
+        self.assertIn(".chart .scroll {\n  display: flex;", SITE_CSS)
+        self.assertIn(".chart svg {\n  display: block;\n  flex: none;\n}", SITE_CSS)
 
 
 class MapCaptionTest(unittest.TestCase):
@@ -501,7 +511,7 @@ class ChartOpensAtTheNewestMergeTest(unittest.TestCase):
         self.assertIn(
             "      if (space !== drawn) {\n"
             "        drawn = space;\n"
-            "        holder.replaceChildren(chart(merges, space));\n"
+            "        holder.replaceChildren(...chart(merges, space));\n"
             "        // The newest merge is on the right, so the box opens at its end.\n"
             "        holder.scrollLeft = holder.scrollWidth;\n"
             "      }\n",

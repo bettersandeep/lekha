@@ -11,8 +11,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::changes::Failed;
+use super::compute::fixed_terms;
 use super::conflict::{self, Draft, Place, Rule, entry};
-use super::tables::{Entry, Slot, Table, from_at, store};
+use super::tables::{Entry, Slot, Table, fix, from_at, store};
 use super::target::{decisions, rowid_order};
 use super::tree::Tree;
 use super::value::Cell;
@@ -257,6 +258,10 @@ pub(super) fn update(
     let touched = |column: usize| assigned.iter().any(|(c, _)| *c == column);
     let primary = table.primary_key.is_some_and(touched);
     let tree = &parser.tree;
+    // The tables of the join of a `FROM`: the table of the statement first, as in the row.
+    let joined: Vec<&Table> = std::iter::once(table)
+        .chain(picked.iter().copied())
+        .collect();
 
     // `Visit` with `FROM`: SQLite joins the tables first, so each `WHERE` and each value is
     // computed before a row changes, and the rows change in the order of the join, which is
@@ -274,9 +279,6 @@ pub(super) fn update(
         // A table with no row makes the product 0, as in `Plan::run`. `None` is a product that
         // does not fit 64 bits: `Limits::count` has the rule. The row combinations are units of
         // the work limit too, so a row combination of the join is no other unit.
-        let joined: Vec<&Table> = std::iter::once(table)
-            .chain(picked.iter().copied())
-            .collect();
         if joined.iter().all(|joined| !joined.rows.is_empty()) {
             let mut combinations = Some(1u64);
             for joined in &joined {
@@ -294,8 +296,34 @@ pub(super) fn update(
     compute.changes = limits.changes;
     compute.work = Some(work);
     if !picked.is_empty() {
+        // As the `WHERE` of a `SELECT` on two tables or more (`Plan::run`): the terms with no
+        // column, or none left with a constant in place of a column (`fixed_terms`), are
+        // computed one time before the rows, after the count of the row combinations above.
+        // Their error is the error of the statement, and when one is false the statement reads
+        // no row. For each row, `Compute::check_fixed` checks the other terms with such a
+        // column. Sections `constant_term` and `propagation` of `docs/sqlite-measurements.md`.
+        let mut others = None;
+        let mut reads = true;
+        let mut checked = Vec::new();
+        if let Some(filter) = choice.filter {
+            let terms = fixed_terms(tree, filter, true);
+            fix(&mut compute, tree, &joined, &terms.fixed);
+            let decision = compute.before_rows(&terms.before);
+            compute.row.clear();
+            match decision? {
+                Some(false) => reads = false,
+                Some(true) if !terms.before.is_empty() => others = Some(terms.each),
+                _ => {}
+            }
+            checked = terms.checked;
+        }
+        let places = if reads {
+            rowid_order(&compute, table)?
+        } else {
+            Vec::new()
+        };
         let mut updates = Vec::new();
-        for place in rowid_order(&compute, table)? {
+        for place in places {
             let mut found: Option<Vec<Cell>> = None;
             let mut at_row = vec![0; picked.len()];
             let mut more = picked.iter().all(|from| !from.rows.is_empty());
@@ -306,9 +334,13 @@ pub(super) fn update(
                 for (from, index) in picked.iter().zip(&at_row) {
                     compute.row.extend_from_slice(&from.rows[*index]);
                 }
-                let keep = match choice.filter {
-                    Some(filter) => compute.holds(filter)?,
-                    None => true,
+                if !checked.is_empty() {
+                    compute.check_fixed(&checked)?;
+                }
+                let keep = match (choice.filter, &others) {
+                    (Some(_), Some(terms)) => compute.holds_terms(terms)?,
+                    (Some(filter), None) => compute.holds(filter)?,
+                    (None, _) => true,
                 };
                 if keep {
                     let row = assign(&mut compute, tree, table, &assigned)?;
@@ -669,6 +701,69 @@ mod tests {
                 "UPDATE n SET b = m.v FROM m JOIN m AS m2",
                 "error: unsupported syntax at Word(\"JOIN\")",
             ),
+        ]);
+    }
+
+    // Finding 1 of the review of ticket #251: an `UPDATE` with `FROM` puts the constant of a
+    // term `column = constant` in place of that column, as a `SELECT` on two tables does.
+    // Sections `propagation` and `constant_term` of `docs/sqlite-measurements.md`.
+    #[test]
+    fn update_with_from_puts_a_constant_in_place_of_a_column() {
+        check(&[
+            ("CREATE TABLE r(a INTEGER, b INTEGER)", ""),
+            ("INSERT INTO r VALUES (1, 10), (2, 20)", ""),
+            ("CREATE TABLE s(c INTEGER)", ""),
+            ("INSERT INTO s VALUES (1), (2)", ""),
+            ("CREATE TABLE t(a INTEGER, b INTEGER)", ""),
+            ("CREATE TABLE u(c INTEGER)", ""),
+            (
+                "UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 7))",
+                "error: integer overflow",
+            ),
+            (
+                "UPDATE r SET a = 1 FROM s WHERE r.b = 7 AND abs(-9223372036854775807 - (r.b = 7))",
+                "error: integer overflow",
+            ),
+            (
+                "UPDATE r SET a = 1 FROM s WHERE abs(-9223372036854775807 - (s.c = 7)) AND s.c = 7",
+                "error: integer overflow",
+            ),
+            // Also with no row.
+            (
+                "UPDATE t SET a = 1 FROM u WHERE u.c = 7 AND abs(-9223372036854775807 - (u.c = 7))",
+                "error: integer overflow",
+            ),
+            (
+                "UPDATE r SET a = 1 FROM u WHERE u.c = 7 AND abs(-9223372036854775807 - (u.c = 7))",
+                "error: integer overflow",
+            ),
+            // A term that keeps a column, with the constant in place.
+            (
+                "UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 7)) \
+                 + r.a",
+                "error: integer overflow",
+            ),
+            (
+                "UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND 1 = 2 AND \
+                 abs(-9223372036854775807 - (s.c = 7))",
+                "",
+            ),
+            (
+                "UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 7)) \
+                 AND 1 = 2",
+                "error: integer overflow",
+            ),
+            (
+                "UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 8))",
+                "",
+            ),
+            ("SELECT * FROM r", "1,10 | 2,20"),
+            // The value of an assignment has no constant in place of a column.
+            (
+                "UPDATE r SET a = s.c + 4 FROM s WHERE s.c = 2 AND r.b = 10 * s.c",
+                "",
+            ),
+            ("SELECT * FROM r", "1,10 | 6,20"),
         ]);
     }
 

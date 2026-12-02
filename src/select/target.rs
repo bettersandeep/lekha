@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::compute::{reads_no_row, where_terms};
+use super::compute::{fixed_terms, where_terms};
 use super::limit::{Cut, Limit};
 use super::order::{self, Order};
 use super::tables::{Source, Table, key_order, no_index};
@@ -97,12 +97,14 @@ pub(super) fn rowid_order(compute: &Compute<'_, '_>, table: &Table) -> Result<Ve
 }
 
 /// For each row of `order`, whether the `WHERE` `filter` keeps it, or its error for that row.
-/// It follows the `WHERE` of a `SELECT` on the one table: on a table with no index the terms
-/// with no column are computed one time before the rows, also for a table with no row, and
-/// their error is the error of the statement (`compute::where_terms`).
+/// It follows the `WHERE` of a `SELECT` on the one table: the terms with no column are computed
+/// one time before the rows, on each plan and also for a table with no row, and their error is
+/// the error of the statement. On a table with no index the order of the terms is known
+/// (`compute::where_terms`), and on each other table `before` decides first.
 /// Each row that the `WHERE` reads is one unit of the work limit, and a row after the limit is
-/// its error. With no `WHERE`, or terms that keep no row, it reads no row.
-/// Measurements: `docs/sqlite-measurements.md`, sections `kept` and `where_terms`.
+/// its error. With no `WHERE`, or terms that keep no row, it reads no row and charges none.
+/// Measurements: `docs/sqlite-measurements.md`, sections `kept`, `where_terms` and
+/// `constant_term`.
 pub(super) fn decisions(
     compute: &mut Compute<'_, '_>,
     tree: &Tree<'_>,
@@ -118,21 +120,19 @@ pub(super) fn decisions(
         .then(|| where_terms(tree, filter, false))
         .flatten();
     let mut each = ordered.as_ref().map(|(terms, _, _)| &terms[..]);
+    // The terms that `Compute::holds_terms` computes for each row, in place of the `WHERE`.
+    let mut others = None;
     if let Some((terms, first, _)) = &ordered {
         match compute.before_rows(&terms[..*first])? {
             Some(false) => return Ok(order.iter().map(|_| Ok(false)).collect()),
             Some(true) => each = Some(&terms[*first..]),
             None => {}
         }
-    } else if !order.is_empty() && reads_no_row(tree, filter) {
-        // On a table with an index, a `WHERE` that reads nothing of a row has the same
-        // decision for each row, so one computation is the decision of each one. Only a false
-        // one with no error is taken here, so the decisions and the errors stay the ones of the
-        // computation for each row. Then the statement reads no row and charges none.
-        compute.row.clear();
-        compute.row.extend_from_slice(&table.rows[order[0]]);
-        if let Ok(false) = compute.holds(filter) {
-            return Ok(order.iter().map(|_| Ok(false)).collect());
+    } else {
+        match before(compute, tree, filter)? {
+            Before::NoRow => return Ok(order.iter().map(|_| Ok(false)).collect()),
+            Before::Terms(terms) => others = Some(terms),
+            Before::Whole => {}
         }
     }
     let mut decisions = Vec::with_capacity(order.len());
@@ -140,12 +140,43 @@ pub(super) fn decisions(
         compute.charge(1)?;
         compute.row.clear();
         compute.row.extend_from_slice(&table.rows[*place]);
-        decisions.push(match each {
-            Some(terms) => compute.keeps(terms),
-            None => compute.holds(filter),
+        decisions.push(match (each, &others) {
+            (Some(terms), _) => compute.keeps(terms),
+            (None, Some(terms)) => compute.holds_terms(terms),
+            (None, None) => compute.holds(filter),
         });
     }
     Ok(decisions)
+}
+
+/// What the terms of a `WHERE` with no column decide before the rows: `before`.
+pub(super) enum Before {
+    /// A term is false: the statement keeps no row, and reads none.
+    NoRow,
+    /// The terms are true, and each row computes these other terms (`Compute::holds_terms`).
+    Terms(Vec<Id>),
+    /// No term has no column, or an error that `Deferred::forget` removes leaves no decision:
+    /// each row computes the whole `WHERE` (`Compute::holds`), as before ticket #251.
+    Whole,
+}
+
+/// The decision of the terms of the `WHERE` `filter` of an `UPDATE` or a `DELETE` with no column
+/// (`compute::fixed_terms`, with no constant in place of a column), computed one time before the
+/// rows, as SQLite does on each plan, also with no row. Their error is the error of the
+/// statement. The row is empty: no such term reads it. Section `constant_term` of
+/// `docs/sqlite-measurements.md`.
+pub(super) fn before(
+    compute: &mut Compute<'_, '_>,
+    tree: &Tree<'_>,
+    filter: Id,
+) -> Result<Before, Error> {
+    let terms = fixed_terms(tree, filter, false);
+    compute.row.clear();
+    Ok(match compute.before_rows(&terms.before)? {
+        Some(false) => Before::NoRow,
+        Some(true) if !terms.before.is_empty() => Before::Terms(terms.each),
+        _ => Before::Whole,
+    })
 }
 
 impl Choice {

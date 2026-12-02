@@ -917,8 +917,8 @@ pub(super) fn where_terms(
     Some((ordered, first, fixed))
 }
 
-/// The terms of a `WHERE` of a `SELECT` that `where_terms` does not order (an index, two tables
-/// or more, a subquery). Sections `propagation` and `constant_term` of
+/// The terms of a `WHERE` that `where_terms` does not order (an index, two tables or more, a
+/// subquery, an `UPDATE` with `FROM`). Sections `propagation` and `constant_term` of
 /// `docs/sqlite-measurements.md`.
 pub(super) struct OtherTerms {
     /// The terms that SQLite computes one time before the rows, in their order: no column, or
@@ -934,25 +934,27 @@ pub(super) struct OtherTerms {
     pub(super) fixed: Vec<Fixed>,
 }
 
-/// The `OtherTerms` of the `WHERE` `filter` of a `SELECT`. With `one` (one table) a column of the
-/// query around a subquery is a constant in `before`. With `one` false (two tables or more)
-/// `before` has the terms only when one of them has a column of `propagation`: the rule of
-/// before ticket #231, which computes no term with no column before the rows there.
-pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id, one: bool) -> OtherTerms {
+/// The `OtherTerms` of the `WHERE` `filter`, on one table or more. A column of the query around a
+/// subquery is a constant in `before`. With `propagate` (a `SELECT`, an `UPDATE` with `FROM`) the
+/// columns of `propagation` are constants too: an `UPDATE` with no `FROM` and a `DELETE` put no
+/// constant in place of a column. Sections `constant_term` and `propagation` of
+/// `docs/sqlite-measurements.md`.
+pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id, propagate: bool) -> OtherTerms {
     let split = split(tree, filter);
-    let fixed = propagation(tree, &split);
+    let fixed = if propagate {
+        propagation(tree, &split)
+    } else {
+        Vec::new()
+    };
     let has_fixed = |term: &Id| {
         fixed
             .iter()
             .any(|one| one.source != *term && uses(tree, *term, one.column))
     };
-    let (mut before, each): (Vec<Id>, Vec<Id>) = split
+    let (before, each): (Vec<Id>, Vec<Id>) = split
         .iter()
         .copied()
-        .partition(|term| constant_term(tree, *term, &fixed, one));
-    if !one && !before.iter().any(has_fixed) {
-        before.clear();
-    }
+        .partition(|term| constant_term(tree, *term, &fixed, true));
     let checked = each
         .iter()
         .copied()
@@ -1095,37 +1097,6 @@ fn is_fixed(fixed: &[Fixed], term: Id, index: usize) -> bool {
 fn constant_term(tree: &Tree<'_>, term: Id, fixed: &[Fixed], outer: bool) -> bool {
     constant_with(tree, &[term], &|index| is_fixed(fixed, term, index), outer)
         && !changes(tree, term)
-}
-
-/// True when the expression `id` reads nothing of a row: no column, no column of the query
-/// around it, no subquery, no aggregate function and no `changes()`. Each row then gets the
-/// same value of it. Unlike `constant`, an `AND` that is the literal 0 with a column in it is
-/// no such expression: the engine can compute its column.
-pub(super) fn reads_no_row(tree: &Tree<'_>, id: Id) -> bool {
-    let mut todo = vec![id];
-    while let Some(at) = todo.pop() {
-        match tree.get(at) {
-            Expr::Start(
-                Start::Column { .. }
-                | Start::Outer { .. }
-                | Start::Subquery { .. }
-                | Start::CountStar { .. }
-                | Start::Call {
-                    function: Function::Changes,
-                    ..
-                },
-            )
-            | Expr::After {
-                rest: After::InSelect { .. },
-                ..
-            } => return false,
-            Expr::Start(Start::Call { function, .. }) if function.is_aggregate() => {
-                return false;
-            }
-            _ => tree.parts(at, &mut todo),
-        }
-    }
-    true
 }
 
 /// True when the expression `id` calls `changes()`.

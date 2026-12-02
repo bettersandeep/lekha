@@ -926,7 +926,10 @@ mod tests {
     #[test]
     fn engine_time_counts_the_script() {
         let (_, short) = query_timed("SELECT 1");
-        let heavy = format!("{}SELECT 1 FROM d, d, d, d, d WHERE 0", table("d", 10));
+        let heavy = format!(
+            "{}SELECT 1 FROM d, d, d, d, d WHERE changes() < 0",
+            table("d", 10)
+        );
         let (body, long) = query_timed(&heavy);
         assert_eq!(body, r#"{"ok":true,"rows":[]}"#);
         assert!(long > short, "{long:?} {short:?}");

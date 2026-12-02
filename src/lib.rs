@@ -1321,6 +1321,66 @@ mod tests {
         );
     }
 
+    // Ticket #251, and a finding of the review of its first run (PR #256): a term of a `WHERE`
+    // with no column is computed one time before the rows, on two tables, in an `UPDATE` with
+    // `FROM`, and in an `UPDATE` and a `DELETE` on a table with an index. When it is false the
+    // statement reads no row. A `SELECT` and an `UPDATE` with `FROM` count their row
+    // combinations before it, as the work limit counts them. Each row that is read is one unit.
+    #[test]
+    fn constant_where_term_is_computed_one_time_on_each_plan() {
+        let with_index = format!("{TEN}; CREATE INDEX da ON d(a)");
+        let indexed = with_index.as_str();
+        for (setup, sql, units) in [
+            // 100 row combinations, and one comparison.
+            (TEN, "SELECT 1 FROM d, d AS e WHERE 1 > 2", 101),
+            (
+                TEN,
+                "SELECT 1 FROM d, d AS e WHERE 1 > 2 AND d.a = e.a",
+                101,
+            ),
+            (TEN, "UPDATE d SET a = 1 FROM d AS e WHERE 1 > 2", 101),
+            (TEN, "UPDATE d SET a = 1 FROM d AS e WHERE 0", 100),
+            // One comparison, and no row read.
+            (indexed, "UPDATE d SET a = 1 WHERE 1 > 2 AND a = 5", 1),
+            (indexed, "DELETE FROM d WHERE 1 > 2 AND a = 5", 1),
+            // A term that is true is computed one time: then each row is read and computes
+            // the other comparison.
+            (indexed, "DELETE FROM d WHERE 2 > 1 AND a > 100", 1 + 10 * 2),
+            (
+                indexed,
+                "UPDATE d SET a = 1 WHERE 2 > 1 AND a > 100",
+                1 + 10 * 2,
+            ),
+            (
+                TEN,
+                "SELECT 1 FROM d, d AS e WHERE 2 > 1 AND d.a > 100",
+                100 + 1 + 100,
+            ),
+            (
+                TEN,
+                "UPDATE d SET a = 1 FROM d AS e WHERE 2 > 1 AND e.a > 100",
+                100 + 1 + 100,
+            ),
+        ] {
+            assert_eq!(units_of(setup, sql), units, "{sql}");
+        }
+        // The error of such a term is the error of the statement, and no row changes.
+        let mut db = Database::new();
+        db.execute_script(indexed).unwrap();
+        for sql in [
+            "SELECT 1 FROM d, d AS e WHERE abs(-9223372036854775807 - 1)",
+            "UPDATE d SET a = 1 WHERE abs(-9223372036854775807 - 1)",
+            "UPDATE d SET a = 1 FROM d AS e WHERE abs(-9223372036854775807 - 1)",
+            "DELETE FROM d WHERE abs(-9223372036854775807 - 1)",
+        ] {
+            assert_eq!(script(&mut db, sql), "error: integer overflow", "{sql}");
+        }
+        assert_eq!(
+            script(&mut db, "SELECT count(*), sum(a) FROM d"),
+            "[[Integer(10), Integer(45)]]"
+        );
+    }
+
     // Finding 4 of the review of ticket #218: a `BETWEEN` that the first comparison decides
     // costs that one comparison.
     #[test]

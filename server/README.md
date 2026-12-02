@@ -128,7 +128,7 @@ The binary holds them with `include_str!`, so there is no build step and the ser
 The page loads nothing from another host.
 The HTML has no inline script, no inline style and no `style` attribute.
 
-- A visitor types a SQL script in the box, which has room for 6 lines. The button "Run" sends it with `POST` to `/query` of the same server. Ctrl + Enter and Cmd + Enter in the box do the same, and a line below the button says so.
+- A visitor types a SQL script in the box, which has room for 6 lines. The button "Run on the Raspberry Pi" sends it with `POST` to `/query` of the same server, the Pi that serves the page. Ctrl + Enter and Cmd + Enter in the box do the same, and a line below the button says so.
 - Each run is one request, so each run starts with a new database. The page says that each run starts with an empty database, so each example makes its own tables.
 - The lead of the header says that a person can type SQL and get an answer with no install, that a Raspberry Pi 5 with 8 GB in the project owner's home serves the page and runs each script, that each answer shows how long the engine took, and that the engine gives the same answer as SQLite or says that it cannot answer, and never guesses. The line after it is the same as on the project page: AI coding agents wrote the code, with a link to the picture of the factory.
 - On load, the box holds the first example that works, and the page runs it: `CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(1, 10), (1, 20), (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10`.

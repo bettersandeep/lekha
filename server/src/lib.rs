@@ -1097,9 +1097,9 @@ mod tests {
              (2, 5); SELECT a, count(*), sum(b) FROM t GROUP BY a ORDER BY a DESC LIMIT 10\
              </textarea>",
             // The hint is one line below the button, as on the project page.
-            "<p><button id=\"run\" type=\"button\">Run</button></p>\n\
-             <p class=\"hint\">Ctrl or Cmd + Enter also runs. \"Run\" sends the script to this \
-             server, which runs the engine.</p>\n<h3 id=\"result-title\">",
+            "<p><button id=\"run\" type=\"button\">Run on the Raspberry Pi</button></p>\n\
+             <p class=\"hint\">Ctrl or Cmd + Enter also runs. The button sends the script to the \
+             Raspberry Pi that serves this page, which runs the engine.</p>\n<h3 id=\"result-title\">",
             // Each run is one request, so the page says that each run starts with a new database.
             "<p class=\"hint\">Each run starts with an empty database, so each example makes its \
              own tables.</p>",
@@ -1505,7 +1505,7 @@ mod tests {
         let small = at("@media (max-width: 599px) {");
         // The paragraph right after the box holds "Run", and the hint is right after it.
         assert!(PAGE_HTML.contains(
-            "</textarea>\n<p><button id=\"run\" type=\"button\">Run</button></p>\n<p class=\"hint\">"
+            "</textarea>\n<p><button id=\"run\" type=\"button\">Run on the Raspberry Pi</button></p>\n<p class=\"hint\">"
         ));
         assert!(at("\n#sql + p + .hint {\n  margin-top: 8px;\n}\n") < small);
         assert!(at("\nheader p {\n  margin-top: 8px;\n") < small);

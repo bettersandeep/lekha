@@ -89,7 +89,7 @@ class PageOrderTest(unittest.TestCase):
         self.assertIn(
             '<p class="lead">Type SQL and get an answer, with no install. '
             'The engine runs in two places: in your browser for "Run", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB '
-            "in the project owner's home, which serves each \"Ask the Pi\". "
+            "in my home, which serves each \"Ask the Pi\". "
             "Each answer shows how long the engine took. "
             "lekha gives the same answer as SQLite, and when it cannot answer, it says so and never&nbsp;guesses.</p>\n"
             '<p class="made">AI coding agents wrote the code, in a '

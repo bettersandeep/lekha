@@ -935,9 +935,10 @@ pub(super) struct OtherTerms {
 }
 
 /// The `OtherTerms` of the `WHERE` `filter`, on one table or more. A column of the query around a
-/// subquery is a constant in `before`. With `propagate` (a `SELECT`) the columns of
-/// `propagation` are constants too: an `UPDATE` and a `DELETE` put no constant in place of a
-/// column. Sections `constant_term` and `propagation` of `docs/sqlite-measurements.md`.
+/// subquery is a constant in `before`. With `propagate` (a `SELECT`, an `UPDATE` with `FROM`) the
+/// columns of `propagation` are constants too: an `UPDATE` with no `FROM` and a `DELETE` put no
+/// constant in place of a column. Sections `constant_term` and `propagation` of
+/// `docs/sqlite-measurements.md`.
 pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id, propagate: bool) -> OtherTerms {
     let split = split(tree, filter);
     let fixed = if propagate {

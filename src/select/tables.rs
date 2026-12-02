@@ -1823,7 +1823,12 @@ pub(super) fn no_index(table: &Table) -> bool {
 /// values and NULL in each other column. A constant with an error, or with a column whose
 /// constant has one, keeps that error there: a term that uses its column has it.
 /// Section `propagation` of `docs/sqlite-measurements.md`.
-fn fix(compute: &mut Compute, tree: &Tree<'_>, picked: &[&Table], fixed: &[compute::Fixed]) {
+pub(super) fn fix(
+    compute: &mut Compute,
+    tree: &Tree<'_>,
+    picked: &[&Table],
+    fixed: &[compute::Fixed],
+) {
     let types: Vec<Type> = picked
         .iter()
         .flat_map(|table| table.types.iter().copied())

@@ -1036,13 +1036,36 @@ in front of each column gives no row, and the same with `P7` first gives "intege
 "integer overflow".
 A `DELETE` does not: `DELETE FROM t WHERE a = 7 AND A7` removes no row (the section `where_terms`).
 
+An `UPDATE` with `FROM` does, as a `SELECT` on two tables. Finding 1 of the review of ticket
+#251, measured on SQLite 3.46.1 with `yt sqlite` on 2 Dec 2026, with `r(a INTEGER, b INTEGER)`
+with `(1, 10)` and `(2, 20)`, `s(c INTEGER)` with `1` and `2`, and `t(a INTEGER, b INTEGER)` and
+`u(c INTEGER)` with no row. `S7` is `abs(-9223372036854775807 - (s.c = 7))`.
+- `UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND S7`, `... WHERE S7 AND s.c = 7`,
+  `... WHERE r.b = 7 AND abs(-9223372036854775807 - (r.b = 7))`,
+  `UPDATE t SET a = 1 FROM s WHERE s.c = 7 AND S7`, `UPDATE t SET a = 1 FROM u WHERE u.c = 7 AND
+  abs(-9223372036854775807 - (u.c = 7))`, the same on `r` with `FROM u`, and
+  `SELECT a FROM t, u WHERE c = 7 AND abs(-9223372036854775807 - (c = 7))` give
+  "integer overflow".
+- `UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND 1 = 2 AND S7` and
+  `... WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 8))` change no row, and
+  `... WHERE s.c = 7 AND S7 AND 1 = 2` gives "integer overflow".
+- A term that keeps a column: `UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND S7 + r.a`,
+  `UPDATE r SET a = 1 FROM s WHERE s.c = 1 AND abs(-9223372036854775807 - (s.c = 1)) + r.a` and
+  `SELECT a FROM r, s WHERE c = 1 AND abs(-9223372036854775807 - (c = 1)) + a` give
+  "integer overflow". `UPDATE r SET a = 1 FROM s WHERE r.a = 7 AND abs(-9223372036854775807 -
+  (r.a = 7) * (r.b = 10))` changes no row, and the same with the terms in the other order gives
+  "integer overflow".
+- An assignment has no constant in place: `UPDATE r SET a = s.c + 4 FROM s WHERE s.c = 2 AND
+  r.b = 10 * s.c` gives `(1, 10)`, `(6, 20)`.
+
 The engine follows this with `propagation`: the terms `column = constant` from the last one, in
 rounds, so a constant with a column that has a constant in its place comes in a later round.
 `fix` computes each constant one time and applies the type of its column with `store`.
 `Compute::decide_term` puts each value in place of its column in each term but the one that
 gives it. On one table with no index, `where_terms` gives the terms with no column left first,
-and `Compute::keeps` computes the others for each row in their order. Each other `SELECT`
-computes the terms with no column left before the rows (`fixed_terms`). For each row,
+and `Compute::keeps` computes the others for each row in their order. Each other `SELECT`, and
+`update` in `src/select/update.rs` for an `UPDATE` with `FROM`, computes the terms with no column
+left before the rows (`fixed_terms`). For each row,
 `Compute::check_fixed` then computes each other term with a constant in place and no subquery,
 and an error that stays is the error of the statement: the engine does not know the order of
 SQLite there. Then each operand of the `WHERE` is computed with no constant in place
@@ -1055,7 +1078,10 @@ Known differences, each one an error here and never a value that SQLite does not
 - A number in place of a `TEXT` column is an error here, as in `store`.
 - On two tables or with an index, the check of each row gives "integer overflow" where SQLite
   computes the term `column = constant` first: SQLite gives no row for
-  `SELECT t.a FROM t, u WHERE t.a = 7 AND P7` with `t.` in front of each column.
+  `SELECT t.a FROM t, u WHERE t.a = 7 AND P7` with `t.` in front of each column. So in an
+  `UPDATE` with `FROM`: `UPDATE r SET a = 1 FROM s WHERE r.a = 7 AND abs(-9223372036854775807 -
+  (r.a = 7) * (r.b = 10))` gives "integer overflow" here, and SQLite changes no row. The engine
+  changed no row for it before finding 1 of the review of ticket #251, which added the check.
 
 ## constant_term
 
@@ -1208,8 +1234,9 @@ The plain `SELECT 1 FROM d, d WHERE d.a < 0` gives "ambiguous column name: d.a",
 The engine follows this for a `SELECT` on one table or more, and for an `UPDATE` and a `DELETE`.
 On one table with no index the order of the terms is known (the section `where_terms`). On each
 other plan, `fixed_terms` gives the terms with no column, or none left after `propagation` in a
-`SELECT`, and `Compute::before_rows` computes them one time before the rows, in their order: an
-error is the error of the statement, and a term that is false keeps no row. When they are true,
+`SELECT` and in an `UPDATE` with `FROM`, and `Compute::before_rows` computes them one time before
+the rows, in their order: an error is the error of the statement, and a term that is false keeps
+no row. When they are true,
 `Compute::holds_terms` computes the other terms for each row, so a term such as `X OR 1` is not
 computed again with each operand. `constant_term` leaves out a term with `changes()`, on each
 plan. Before ticket #231 a table with an index computed these terms only for each row, so a
@@ -1248,10 +1275,10 @@ Known differences, measured here on 2 Dec 2026 with the same statements:
   `UPDATE ri SET a = 1 WHERE b = 10 OR X`, as here.
 - A `HAVING` computes each operand: `SELECT a FROM r GROUP BY a HAVING X OR 1` gives "integer
   overflow" here.
-- An `UPDATE` with `FROM` puts no constant in place of a column here (no `propagation`), and
-  SQLite does: `UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 7))`
-  and the same with `r.b` change no row here, a value where SQLite gives "integer overflow". That
-  term reads a column, so it is not a term of ticket #251, and it was so before it.
+Before finding 1 of the review of ticket #251, an `UPDATE` with `FROM` put no constant in place
+of a column: `UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 7))`
+and the same with `r.b` changed no row, where SQLite gives "integer overflow". Now it follows the
+section `propagation`, as a `SELECT` on two tables does.
 
 ## always
 

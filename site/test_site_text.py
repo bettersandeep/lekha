@@ -568,5 +568,14 @@ class GapTest(unittest.TestCase):
         self.assertIn("text-wrap: wrap;", css_rule(".lead"))
 
 
+class PiRunTest(unittest.TestCase):
+    def test_a_run_on_the_pi_hides_the_comparison_of_a_browser_run(self):
+        start = SITE_JS.index("async function ask(")
+        ask = SITE_JS[start:SITE_JS.index("\n}\n", start)]
+        self.assertIn('document.getElementById("compare").hidden = true;', ask)
+        # It hides the panel before it waits for the Pi, so an old comparison never stays next to a new answer.
+        self.assertLess(ask.index('getElementById("compare").hidden = true'), ask.index("await askPi("))
+
+
 if __name__ == "__main__":
     unittest.main()

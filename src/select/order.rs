@@ -438,5 +438,16 @@ pub(super) fn sure(
     before.iter().rev().take_while(equal).all(same) && after.iter().take_while(equal).all(same)
 }
 
+/// True when the order of the sorted `rows` is sure at each place, as `sure` says for one
+/// place: two rows next to each other differ in a term, or have the same values in the first
+/// `width` values, with the same types.
+pub(super) fn sure_everywhere(rows: &[Vec<Cell>], terms: &[Term], width: usize) -> bool {
+    rows.windows(2).all(|pair| {
+        let same = |(value, other): (&Cell, &Cell)| value.identical(other);
+        compare_rows(&pair[0], &pair[1], terms).is_ne()
+            || pair[0].iter().zip(&pair[1]).take(width).all(same)
+    })
+}
+
 #[cfg(test)]
 mod tests;

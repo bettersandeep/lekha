@@ -254,6 +254,59 @@ mod tests {
         ]);
     }
 
+    // Ticket #239. SQLite finds an error of a name and of the number of values before the
+    // statement runs, and then computes the default one time, also for no row. Of two
+    // `DEFAULT`s the last one counts, also when the first one is an error. The answers of
+    // SQLite 3.46.1: `docs/sqlite-measurements.md`, sections `insert` and `mod defaults`.
+    #[test]
+    fn error_of_a_name_or_of_a_width_comes_before_the_error_of_a_default() {
+        check(&[
+            (
+                "CREATE TABLE t(a INTEGER DEFAULT (abs(-9223372036854775807 - 1)), b INTEGER, \
+                 c INTEGER)",
+                "",
+            ),
+            (
+                "INSERT INTO t(b) SELECT nosuch FROM t",
+                "error: no such column: nosuch",
+            ),
+            (
+                "INSERT INTO t(b) SELECT 1, 2",
+                "error: 2 values for 1 columns",
+            ),
+            (
+                "INSERT INTO t(b) VALUES (1, 2)",
+                "error: 2 values for 1 columns",
+            ),
+            (
+                "INSERT INTO t(b, nosuch) VALUES (1, 2)",
+                "error: table t has no column named nosuch",
+            ),
+            (
+                "INSERT INTO t(b) SELECT 1 FROM nosuch",
+                "error: no such table: nosuch",
+            ),
+            (
+                "INSERT INTO t(b) SELECT 1 FROM t",
+                "error: integer overflow",
+            ),
+            (
+                "CREATE TABLE v3(a INTEGER DEFAULT (abs(-9223372036854775807 - 1)) DEFAULT 5, \
+                 b INTEGER)",
+                "",
+            ),
+            ("INSERT INTO v3(b) VALUES (1)", ""),
+            ("SELECT a FROM v3", "5"),
+            (
+                "CREATE TABLE v4(a INTEGER DEFAULT 5 DEFAULT (abs(-9223372036854775807 - 1)), \
+                 b INTEGER)",
+                "",
+            ),
+            ("INSERT INTO v4(b) VALUES (1)", "error: integer overflow"),
+            ("SELECT a FROM v4", ""),
+        ]);
+    }
+
     #[test]
     fn current_defaults_are_texts_of_the_clock() {
         let mut db = Database::new();

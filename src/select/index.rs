@@ -247,6 +247,7 @@ pub(super) fn create_index(
         index.unique = Some(keys);
     }
     table.indexes.push(index);
+    table.replace_places();
     transaction.record(Undo::CreateIndex { table: at });
     Ok(())
 }

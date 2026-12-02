@@ -59,6 +59,7 @@ pub(super) fn drop(
         match index::find(tables, name) {
             Some((table, at)) => {
                 let index = tables[table].indexes.remove(at);
+                tables[table].replace_places();
                 transaction.record(Undo::DropIndex { table, at, index });
             }
             None if if_exists => {}
@@ -80,7 +81,8 @@ pub(super) fn delete(
     transaction: &mut Transaction,
     tokens: Vec<Token<'_>>,
 ) -> Result<usize, Failed> {
-    let (at, stays) = kept(tables, limits, tokens)?;
+    // A table or a column that is not there is an error of SQLite before the statement runs.
+    let (at, stays) = kept(tables, limits, tokens).map_err(Failed::of_name)?;
     let count = stays.iter().filter(|stays| !**stays).count();
     if count == 0 {
         return Ok(0);
@@ -106,17 +108,8 @@ pub(super) fn delete(
         table.rows.retain(|_| stays.next().unwrap_or(true));
         Vec::new()
     };
-    table.keys = match table.primary_key {
-        Some(column) => table
-            .rows
-            .iter()
-            .filter_map(|row| match row[column] {
-                Cell::Int(key) => Some(key),
-                _ => None,
-            })
-            .collect(),
-        None => Default::default(),
-    };
+    // The rows after a removed row moved, so the places are made again.
+    table.replace_places();
     for index in &mut table.indexes {
         index.refill(&table.rows);
     }

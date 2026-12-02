@@ -10,7 +10,7 @@
 //! `WHERE` for each row combination, with the module `compute`.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::aggregate;
@@ -52,12 +52,92 @@ pub struct Table {
     pub(super) primary_key: Option<usize>,
     /// The `DEFAULT` of each column: the module `defaults`.
     pub(super) defaults: Vec<ColumnDefault>,
-    /// The value of the primary key of each row, so a new row is checked with one lookup.
-    pub(super) keys: HashSet<i64>,
+    /// The value of the primary key of each row, with the place of the row in `rows`, so a
+    /// new row is checked with one lookup.
+    pub(super) keys: HashMap<i64, usize>,
     /// The rows in the order of their inserts.
     pub(super) rows: Vec<Vec<Cell>>,
     /// The indexes of the table, in the order of their `CREATE INDEX`.
     pub(super) indexes: Vec<Index>,
+    /// For each index of `indexes`, in the same order: the place in `rows` of the row of each
+    /// key of a unique index, and no key for an index that is not unique. The module
+    /// `conflict` finds the row that a new row clashes with by one lookup here.
+    pub(super) places: Vec<Places>,
+}
+
+/// The place in `Table::rows` of the row of each key of a unique index.
+pub(super) type Places = HashMap<Vec<Key>, usize>;
+
+impl Table {
+    /// Adds the primary key value and the places of the row at `place` to `keys` and
+    /// `places`. The sets of the unique indexes are not changed here.
+    pub(super) fn place_row(&mut self, place: usize) {
+        let Table {
+            rows,
+            keys,
+            indexes,
+            places,
+            primary_key,
+            ..
+        } = self;
+        let Some(row) = rows.get(place) else {
+            return;
+        };
+        if let Some(column) = primary_key
+            && let Some(Cell::Int(value)) = row.get(*column)
+        {
+            keys.insert(*value, place);
+        }
+        for (index, places) in indexes.iter().zip(places.iter_mut()) {
+            if index.is_unique()
+                && let Some(entry) = conflict::entry(row, index.columns())
+            {
+                places.insert(entry, place);
+            }
+        }
+    }
+
+    /// Removes the primary key value and the places of the row at `place` from `keys` and
+    /// `places`, when they are the ones of that place.
+    pub(super) fn unplace_row(&mut self, place: usize) {
+        let Table {
+            rows,
+            keys,
+            indexes,
+            places,
+            primary_key,
+            ..
+        } = self;
+        let Some(row) = rows.get(place) else {
+            return;
+        };
+        if let Some(column) = primary_key
+            && let Some(Cell::Int(value)) = row.get(*column)
+            && keys.get(value) == Some(&place)
+        {
+            keys.remove(value);
+        }
+        for (index, places) in indexes.iter().zip(places.iter_mut()) {
+            if index.is_unique()
+                && let Some(entry) = conflict::entry(row, index.columns())
+                && places.get(&entry) == Some(&place)
+            {
+                places.remove(&entry);
+            }
+        }
+    }
+
+    /// Makes `keys` and `places` again from the rows: after a change that moved rows to other
+    /// places, a `DELETE` or a change of the list of the indexes. Its work follows the number
+    /// of rows, as the work of such a change does.
+    pub(super) fn replace_places(&mut self) {
+        conflict::count_moved(self.rows.len());
+        self.keys = HashMap::with_capacity(self.keys.len());
+        self.places = self.indexes.iter().map(|_| HashMap::new()).collect();
+        for place in 0..self.rows.len() {
+            self.place_row(place);
+        }
+    }
 }
 
 /// One table of a `FROM`.
@@ -667,7 +747,7 @@ pub(super) fn add_rows(
         let row = stored(table, row)?;
         if let Some(column) = table.primary_key
             && let Cell::Int(key) = row[column]
-            && (table.keys.contains(&key) || !keys.insert(key))
+            && (table.keys.contains_key(&key) || !keys.insert(key))
         {
             let error = unique_failed(table, &[column]);
             return Err(Failed::constraint(error, 0, false));
@@ -687,8 +767,11 @@ pub(super) fn add_rows(
         });
     }
     index_keys.commit(table);
-    table.keys.extend(keys);
+    let first = table.rows.len();
     table.rows.append(&mut stored_rows);
+    for place in first..table.rows.len() {
+        table.place_row(place);
+    }
     Ok(count)
 }
 
@@ -802,9 +885,10 @@ pub(super) fn create(
         types,
         primary_key,
         defaults,
-        keys: HashSet::new(),
+        keys: HashMap::new(),
         rows: Vec::new(),
         indexes: Vec::new(),
+        places: Vec::new(),
     });
     transaction.record(Undo::CreateTable);
     Ok(())
@@ -876,6 +960,63 @@ fn filled(fills: &[Fill], row: &[Cell]) -> Result<Vec<Cell>, Error> {
         .collect()
 }
 
+/// The error for the rows `rows` of a `SELECT` whose order the engine does not know, when the
+/// rows that the `INSERT` with the rule `rule` keeps can depend on that order, and `None` when
+/// they cannot. `rows` are the rows of the table, with the values that the columns store.
+/// With `FAIL` a row that clashes stops the statement and keeps the rows before it, and with
+/// `IGNORE` and `REPLACE` of two new rows that clash the first or the last one stays. A clash
+/// of a new row with a row of the table alone is the same in each order with `IGNORE` and
+/// `REPLACE`, and so is a clash of two new rows with the same value in each column: the row
+/// that stays is the same. `ABORT` and `ROLLBACK` keep all rows or none.
+/// Measurements: `docs/sqlite-measurements.md`, section `insert_order_known`.
+fn order_counts(table: &Table, rule: Option<Rule>, rows: &[Vec<Cell>]) -> Option<Error> {
+    let with_table = match rule {
+        None | Some(Rule::Abort | Rule::Rollback) => return None,
+        Some(Rule::Fail) => true,
+        Some(Rule::Ignore | Rule::Replace) => false,
+    };
+    // The primary key, and then each unique index with its map of the keys of the table.
+    let mut constraints: Vec<(Vec<usize>, Option<&Places>)> = Vec::new();
+    constraints.extend(table.primary_key.map(|column| (vec![column], None)));
+    for (index, places) in table.indexes.iter().zip(&table.places) {
+        if index.is_unique() {
+            constraints.push((index.columns().to_vec(), Some(places)));
+        }
+    }
+    let same = |left: &[Cell], right: &[Cell]| {
+        left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.identical(r))
+    };
+    for (columns, places) in constraints {
+        // The first row of each key.
+        let mut seen: HashMap<Vec<Key>, &[Cell]> = HashMap::new();
+        for row in rows {
+            let Some(entry) = conflict::entry(row, &columns) else {
+                continue;
+            };
+            let in_table = match (places, entry.as_slice()) {
+                (Some(places), _) => places.contains_key(&entry),
+                (None, [Key::Integer(value)]) => table.keys.contains_key(value),
+                (None, _) => false,
+            };
+            let clash = match seen.get(&entry) {
+                None => {
+                    seen.insert(entry, row);
+                    false
+                }
+                Some(first) => with_table || !same(first, row),
+            };
+            if (with_table && in_table) || clash {
+                return Some(Error(
+                    "an INSERT of the rows of a SELECT in an order that is not known, where two \
+                     rows can clash, is not supported"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Runs `(INSERT [OR <rule>] | REPLACE) INTO <name> [AS <alias>] [( <column> {, <column>} )]
 /// (VALUES <lists> | <select> | DEFAULT VALUES)` and gives the number of rows that it added.
 /// A column that the list does not name gets its default. With no rule, and with `ABORT`,
@@ -904,14 +1045,14 @@ pub(super) fn insert(
         .iter()
         .position(|table| table.name.eq_ignore_ascii_case(name));
     let Some(at) = at else {
-        return Err(Error(format!("no such table: {name}")).into());
+        return Err(Failed::of_name(Error(format!("no such table: {name}"))));
     };
     let table = &tables[at];
     if parser.keyword("AS") {
         parser.name()?;
     }
     let targets = if parser.peek() == Some(Token::LeftParen) {
-        let targets = insert_columns(&mut parser, table)?;
+        let targets = insert_columns(&mut parser, table).map_err(Failed::of_name)?;
         // SQLite gives a new number to a primary key that the list does not name.
         if let Some(primary) = table.primary_key
             && !targets.contains(&primary)
@@ -941,7 +1082,14 @@ pub(super) fn insert(
     let values = if parser.keyword("VALUES") {
         let mut lists = Vec::new();
         if targets.is_none() {
-            parser.value_lists(&table.name, width, &mut lists)?;
+            // The error of a list with another number of values is the error of SQLite
+            // before the statement runs. Each other error stops the parser before it.
+            if let Err(error) = parser.value_lists(&table.name, width, &mut lists) {
+                return Err(match error.0.ends_with(" values were supplied") {
+                    true => Failed::before_run(error),
+                    false => Failed::from(error),
+                });
+            }
         } else {
             let mut counts = Vec::new();
             parser.counted_lists(&mut lists, &mut |values| {
@@ -950,10 +1098,10 @@ pub(super) fn insert(
             })?;
             if counts.iter().any(|count| Some(count) != counts.first()) {
                 let error = "all VALUES must have the same number of terms";
-                return Err(Error(error.to_string()).into());
+                return Err(Failed::before_run(Error(error.to_string())));
             }
             if let Some(values) = counts.first().filter(|values| **values != width) {
-                return Err(wrong_width(*values).into());
+                return Err(Failed::before_run(wrong_width(*values)));
             }
         }
         Values::Lists(lists)
@@ -964,7 +1112,7 @@ pub(super) fn insert(
             return Err(parser.unexpected().into());
         }
         if targets.is_some() {
-            return Err(wrong_width(0).into());
+            return Err(Failed::before_run(wrong_width(0)));
         }
         if table.primary_key.is_some() {
             let error = "DEFAULT VALUES on a table with an INTEGER PRIMARY KEY is not supported";
@@ -976,6 +1124,31 @@ pub(super) fn insert(
         Values::Select
     } else {
         return Err(parser.unexpected().into());
+    };
+    // The `SELECT` is read and checked before a default is computed: SQLite finds an error of
+    // its names or of its number of result columns before the statement runs, and computes
+    // a default one time when the statement starts, also for no row.
+    // Measurements: `docs/sqlite-measurements.md`, section `insert`.
+    let plan = match values {
+        Values::Select => {
+            let select = parser.tokens[parser.pos..].to_vec();
+            let mut reader = Parser::new(select);
+            reader.database = Some(&*tables);
+            let sized = std::cell::Cell::new(false);
+            let plan = Plan::prepare(reader, tables, &|values| {
+                if values == width {
+                    return Ok(());
+                }
+                sized.set(true);
+                Err(wrong_width(values))
+            });
+            match plan {
+                Ok(plan) => Some(plan),
+                Err(error) if sized.get() => return Err(Failed::before_run(error)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        _ => None,
     };
     // Each value goes to the column with its name. When the list names a column two times,
     // SQLite takes the first value for it. Each other column gets its default.
@@ -999,15 +1172,19 @@ pub(super) fn insert(
         Values::Select => {
             // The rows of the `SELECT` are read before the table gets a row, so a `SELECT`
             // that reads the table of the `INSERT` reads the rows of before the statement.
-            // A wrong number of result columns is the error before the `SELECT` reads a row.
-            let select = parser.tokens[parser.pos..].to_vec();
-            let rows = super::query(tables, limits, select, &|values| {
-                if values == width {
-                    Ok(())
-                } else {
-                    Err(wrong_width(values))
+            let Some(plan) = plan else {
+                return Err(Error("the INSERT has no SELECT".to_string()).into());
+            };
+            let (rows, known) = plan.rows_for_insert(limits)?;
+            if !known && rows.len() > 1 {
+                let full = rows
+                    .iter()
+                    .map(|row| filled(&fills, row).and_then(|row| stored(table, row)));
+                let full = full.collect::<Result<Vec<_>, _>>()?;
+                if let Some(error) = order_counts(table, rule, &full) {
+                    return Err(error.into());
                 }
-            })?;
+            }
             Pending::Cells(rows)
         }
     };
@@ -1114,6 +1291,11 @@ pub(super) struct Plan<'a> {
     /// `key_order`. The first run with a `LIMIT` makes it, and each other run of a subquery
     /// reads it: the tables do not change while the statement runs.
     keyed: OnceCell<Vec<Option<Vec<usize>>>>,
+    /// True for the `SELECT` of an `INSERT`: `run` reads a table with an `INTEGER PRIMARY
+    /// KEY` in the order of the key also with no `LIMIT`, and sets `known`.
+    for_insert: std::cell::Cell<bool>,
+    /// After a run with `for_insert`: true when the rows came in the order of SQLite.
+    known: std::cell::Cell<bool>,
 }
 
 impl<'a> Plan<'a> {
@@ -1144,6 +1326,8 @@ impl<'a> Plan<'a> {
                 distinct: false,
                 width,
                 keyed: OnceCell::new(),
+                for_insert: std::cell::Cell::new(false),
+                known: std::cell::Cell::new(false),
             });
         };
         let end = parser.tokens.len();
@@ -1217,7 +1401,25 @@ impl<'a> Plan<'a> {
             distinct,
             width,
             keyed: OnceCell::new(),
+            for_insert: std::cell::Cell::new(false),
+            known: std::cell::Cell::new(false),
         })
+    }
+
+    /// The rows of the `SELECT` of an `INSERT`, and true when they come in the order in which
+    /// SQLite 3.46.1 reads them: a `SELECT` without `FROM`, one row, the order of `same_order`
+    /// with each table with an `INTEGER PRIMARY KEY` in the order of the key and no `GROUP BY`,
+    /// or an `ORDER BY` that is sure at each row, also after a `GROUP BY`. The order gives the rowids of the new rows,
+    /// and with `FAIL`, `IGNORE` and `REPLACE` the rows that stay.
+    /// Measurements: `docs/sqlite-measurements.md`, section `insert_order_known`.
+    pub(super) fn rows_for_insert(
+        &self,
+        limits: &mut Limits,
+    ) -> Result<(Vec<Vec<Cell>>, bool), Error> {
+        self.for_insert.set(true);
+        self.known.set(false);
+        let rows = self.run(limits, &[], Need::Result)?;
+        Ok((rows, self.known.get()))
     }
 
     /// The rows of each table of `picked` in the order of its `INTEGER PRIMARY KEY`, as
@@ -1306,8 +1508,11 @@ impl<'a> Plan<'a> {
         compute.result_limit = need == Need::Result && self.limit.is_none();
         compute.subqueries = &self.parser.subqueries;
         compute.outer = outer;
+        let for_insert = self.for_insert.get();
         let Some(picked) = &self.picked else {
             let result = self.without_from(&mut compute, presence)?;
+            // One row at most.
+            self.known.set(true);
             if need == Need::Result {
                 compute.result_limit = true;
                 compute.result_rows(result.len())?;
@@ -1323,10 +1528,12 @@ impl<'a> Plan<'a> {
         if cut.is_some_and(Cut::no_row) {
             return Ok(Vec::new());
         }
-        // With a `LIMIT`, the engine reads a table with an `INTEGER PRIMARY KEY` in the order
-        // of the key, as SQLite does: `keyed` has the rows of each such table in that order.
+        // With a `LIMIT`, and for an `INSERT`, the engine reads a table with an `INTEGER
+        // PRIMARY KEY` in the order of the key, as SQLite does: `keyed` has the rows of each
+        // such table in that order.
         let keyed: &[Option<Vec<usize>>] = match cut {
             Some(_) => self.key_orders(picked)?,
+            None if for_insert => self.key_orders(picked)?,
             None => &[],
         };
         // `known`: the engine and SQLite read the row combinations in the same order.
@@ -1524,6 +1731,19 @@ impl<'a> Plan<'a> {
         };
         if let Some(cut) = cut {
             cut.apply(&mut result, terms, ordered, self.width, presence)?;
+        }
+        if for_insert {
+            // An `ORDER BY` that is sure at each row gives the order of SQLite, also for the
+            // rows of the groups: section `insert_order_known`, part "GROUP BY and ORDER BY".
+            let known = result.len() < 2
+                || match &self.grouping {
+                    _ if sorted => order::sure_everywhere(&result, terms, self.width),
+                    Some(_) => false,
+                    // A `DISTINCT` keeps the first one of two equal rows, in the order of the
+                    // scan: section `same_order`, part "DISTINCT with no ORDER BY".
+                    None => same_order(picked, self.filter.is_some(), true),
+                };
+            self.known.set(known);
         }
         if need == Need::First {
             first(&mut result, terms, self.width)?;

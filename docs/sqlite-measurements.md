@@ -2689,6 +2689,159 @@ One text of an error differs from SQLite for a form of before this ticket:
 must have the same number of terms" there, and "table t has 2 columns but 1 values were
 supplied" here.
 
+A compound `SELECT` and a `WITH` in an `INSERT` (ticket #239). Measured on SQLite 3.46.1 with
+`yt sqlite`, 1 Dec 2026, on `t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)`:
+`INSERT INTO t SELECT 2, 20, 0 UNION ALL SELECT 3, 30, 0` adds two rows and
+`INSERT INTO t WITH c(x) AS (SELECT 5) SELECT x, x, x FROM c` adds `(5, 5, 5)`. The engine runs
+no compound `SELECT` and no `WITH` in a statement of its own either, so both are errors here,
+with the error of the same `SELECT` as a statement: "unsupported syntax at Word("UNION")" and
+"unsupported syntax at Word("WITH")".
+
+## insert_order_known
+
+In `src/select/tables.rs`, `Plan::rows_for_insert` and `order_counts` (ticket #239). The
+sources are https://www.sqlite.org/autoinc.html: a new row with no rowid gets one more than the
+largest rowid of the table, so the order of the rows of the `SELECT` gives the rowids of a table
+with no `INTEGER PRIMARY KEY`, and https://www.sqlite.org/lang_conflict.html: with
+`FAIL`, `IGNORE` and `REPLACE` the rows before a clash decide which rows stay. Measured on
+SQLite 3.46.1 with `yt sqlite`, 1 Dec 2026.
+
+The script of the ticket: `CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)`,
+`CREATE UNIQUE INDEX ubc ON t(b, c)`, `REPLACE INTO t VALUES(-1, 10, NULL)`,
+`INSERT OR ROLLBACK INTO t VALUES(1, NULL, 3)`, `INSERT OR REPLACE INTO t VALUES(4, 3, 2)`,
+`REPLACE INTO t VALUES(0, 3, 3)`:
+- `EXPLAIN QUERY PLAN SELECT a + 10, b, c FROM t` gives `SCAN t`.
+- `INSERT OR FAIL INTO t SELECT a + 10, b, c FROM t` gives "UNIQUE constraint failed: t.b,
+  t.c", `changes()` gives 1, and the table has the rows -1, 0, 1, 4 and `(9, 10, NULL)`: the
+  rows come in the order of the key -1, 0, 1, 4, and the row of 0 clashes with `(3, 3)`.
+- `INSERT INTO t SELECT a + 10, b, c FROM t` gives "UNIQUE constraint failed: t.b, t.c" and
+  `changes()` gives 0.
+- `INSERT OR FAIL INTO t SELECT a + 10, b, a FROM t` adds 4 rows: no row clashes.
+
+The same rows in `s(a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)` with no index, added in the
+order -1, 1, 4, 0, and `t` as above:
+- `INSERT OR FAIL INTO t SELECT a + 10, b, c FROM s` gives the error and adds `(9, 10, NULL)`
+  only; `changes()` gives 1.
+- `INSERT OR IGNORE INTO t SELECT a + 20, b, 5 FROM s` adds 19, 20 and 21, and `changes()`
+  gives 3: the row 24 has `(3, 5)` as the row 20 before it.
+- `INSERT OR REPLACE INTO t SELECT a + 30, 7, 7 FROM s` leaves the row 34 only of the four, and
+  `changes()` gives 4. With `ORDER BY a DESC` the row 29 stays.
+- `INSERT OR FAIL INTO t SELECT a + 40, b, c FROM s WHERE a > 0` adds `(41, NULL, 3)` and gives
+  the error at the row of 4; `changes()` gives 1.
+- On `n(a INTEGER, b INTEGER)`, `INSERT INTO n SELECT a, b FROM s` and then
+  `SELECT a FROM n LIMIT 1` gives -1, and `SELECT a, b FROM n` gives the rows in the order
+  -1, 0, 1, 4.
+
+An index can change the order in which SQLite reads a table: on
+`w(x INTEGER UNIQUE, y INTEGER)`, `EXPLAIN QUERY PLAN SELECT x FROM w` gives `SCAN w USING
+COVERING INDEX sqlite_autoindex_w_1`, and `SELECT * FROM w` gives `SCAN w`. On
+`w1(x INTEGER UNIQUE)`, `SELECT * FROM w1` gives `SCAN w1`. The section `same_order` has more.
+
+### GROUP BY and ORDER BY
+
+Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on `s(a INTEGER PRIMARY KEY,
+g INTEGER)` with the rows `(1, 1), (2, 1), (3, 2), (4, 3)`, and `t(a INTEGER PRIMARY KEY,
+b INTEGER)` with `CREATE UNIQUE INDEX ub ON t(b)`, empty before each statement:
+- `INSERT OR IGNORE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g DESC`: `changes()`
+  gives 2, and `t` has `(1, 2), (3, 1)`. The group 3 comes first and keeps `b = 1`.
+- The same with `ORDER BY g`: `changes()` gives 2, and `t` has `(1, 2), (2, 1)`.
+- `INSERT OR REPLACE` with `ORDER BY g DESC`: `changes()` gives 3, and `t` has `(1, 2), (2, 1)`.
+  The group 2 comes last and stays.
+- With the row `(9, 2)` in `t`, `INSERT OR FAIL` with `ORDER BY g DESC` gives "UNIQUE
+  constraint failed: t.b", `changes()` gives 1, and `t` has `(3, 1), (9, 2)`.
+- `INSERT OR IGNORE ... ORDER BY count(*)`, where the groups 2 and 3 tie: `t` has `(1, 2),
+  (2, 1)`. The order of the tie is not in the documentation.
+
+So the rows of the groups go in in the order of the `ORDER BY`, as
+https://www.sqlite.org/lang_select.html (section "The ORDER BY clause") says of each `SELECT`.
+
+The engine reads the `SELECT` of an `INSERT` with each table with an `INTEGER PRIMARY KEY` in
+the order of the key, and knows the order of its rows where `same_order` knows it with that
+order, also with a `DISTINCT` (part "DISTINCT with no ORDER BY" there), for a `SELECT` without
+`FROM`, for one row, and after an `ORDER BY` where each two rows next to each other differ in a
+term or are the same, also after a `GROUP BY`. A `GROUP BY` or an aggregate with no `ORDER BY`,
+and an `ORDER BY` with a tie of two rows that are not the same, give an order that it does not
+know. With
+an order that it does not know and two rows or more, the `INSERT` is an error where the order
+can change the rows that stay: with `FAIL` when a row clashes with a row of the table or of the
+statement, and with `IGNORE` and `REPLACE` when two rows of the statement clash and differ in a
+value (part "Rows with the same values"). With `ABORT`
+and `ROLLBACK` all rows go in, or none. Into a table with no `INTEGER PRIMARY KEY` the order
+also gives the rowids; an `INSERT` with no rule there takes the rows in the order of the engine,
+as before this ticket, because the tests of the undo log (ticket #215) need
+`INSERT INTO u SELECT a FROM t` from a table with indexes to work.
+
+### Rows with the same values
+
+Review of ticket #239. Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on
+`s(a INTEGER PRIMARY KEY, b INTEGER)` with `CREATE INDEX sb ON s(b)` and the rows
+`(1, 7), (2, 5), (3, 7), (4, 6)`, and `u(a INTEGER PRIMARY KEY, b INTEGER)` with
+`CREATE UNIQUE INDEX ub ON u(b)`, in this order:
+- `INSERT OR IGNORE INTO u SELECT 9, b FROM s WHERE b = 7`: two rows `(9, 7)`. `changes()` gives
+  1 and `u` has `(9, 7)`.
+- `INSERT OR REPLACE INTO u SELECT 8, b FROM s WHERE b = 7`: `changes()` gives 2 and `u` has
+  `(8, 7)`.
+- `INSERT OR IGNORE INTO u SELECT b, b FROM s`: `changes()` gives 2 and `u` has `(5, 5), (6, 6),
+  (8, 7)`.
+- `INSERT OR REPLACE INTO u SELECT b + 10, b FROM s`: `changes()` gives 4 and `u` has
+  `(15, 5), (16, 6), (17, 7)`.
+- `INSERT OR FAIL INTO u SELECT b + 20, b + 20 FROM s` gives "UNIQUE constraint failed: u.a",
+  `changes()` gives 2, and the rows 25 and 27 went in: with `FAIL` the rows before the second
+  `(27, 27)` stay, so the order counts.
+- On `w(a INTEGER, b INTEGER)` with `CREATE UNIQUE INDEX wb ON w(b)`,
+  `INSERT OR IGNORE INTO w SELECT 1, b FROM s` gives 3 and the rows `(1, 7), (1, 5), (1, 6)`,
+  and then `INSERT OR REPLACE INTO w SELECT 2, b FROM s` gives 4 and the rows `(2, 5), (2, 7),
+  (2, 6)` in the order of the rowids.
+
+Two rows with the same value in each column are one row for `IGNORE` and `REPLACE`: the first
+one goes in and the second one is skipped, or replaces it with the same values. So the rows of
+the table are the same in each order, and `order_counts` gives no error for them. With `FAIL`
+it still does. The rowids of a table with no `INTEGER PRIMARY KEY` can differ with the order,
+as for each `INSERT` into it with no rule; such a table with a unique index has an index, so
+the engine never gives its rows in the order of its rowids (`insert_order`).
+
+### A probe of ORDER BY
+
+Review of ticket #239. Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on
+`s(a INTEGER PRIMARY KEY, g INTEGER, h INTEGER)` with `CREATE INDEX sg ON s(g)` and the rows
+`(1, 2, 30), (2, 1, 10), (3, 2, 20), (4, 3, 10), (5, 1, 40), (6, 4, 20), (7, 3, 50),
+(8, 2, 10)`, and `t(a INTEGER PRIMARY KEY, b INTEGER)` with `CREATE UNIQUE INDEX ub ON t(b)`,
+empty before each statement. The statement, then `changes()`, then the rows of `t`:
+- `INSERT OR IGNORE INTO t SELECT g, count(*) FROM s GROUP BY g ORDER BY g DESC`: 3,
+  `(2, 3), (3, 2), (4, 1)`.
+- `INSERT OR REPLACE INTO t SELECT g, sum(h) FROM s GROUP BY g ORDER BY sum(h), g`: 4,
+  `(1, 50), (3, 60), (4, 20)`.
+- With the row `(100, 50)`, `INSERT OR FAIL INTO t SELECT g + 10, max(h) FROM s GROUP BY g
+  ORDER BY max(h)`: "UNIQUE constraint failed: t.b", 3, `(11, 40), (12, 30), (14, 20),
+  (100, 50)`.
+- `INSERT OR IGNORE INTO t SELECT a, h FROM s ORDER BY h, a`: 5, `(1, 30), (2, 10), (3, 20),
+  (5, 40), (7, 50)`.
+- `INSERT OR REPLACE INTO t SELECT a, h FROM s ORDER BY h DESC, a DESC`: 8, the same rows.
+- With the row `(100, 20)`, `INSERT OR FAIL INTO t SELECT a + 50, h FROM s ORDER BY a DESC`:
+  "UNIQUE constraint failed: t.b", 2, `(57, 50), (58, 10), (100, 20)`.
+- `INSERT OR IGNORE INTO t SELECT 1, min(a) FROM s GROUP BY g HAVING count(*) > 1
+  ORDER BY 2 DESC`: 1, `(1, 4)`.
+- `INSERT OR REPLACE INTO t SELECT DISTINCT h, g FROM s ORDER BY h, g`: 8, `(20, 4), (30, 2),
+  (40, 1), (50, 3)`.
+- `INSERT OR IGNORE INTO t SELECT g * 10, count(*) FROM s GROUP BY g ORDER BY count(*) DESC, g`:
+  3, `(10, 2), (20, 3), (40, 1)`.
+- `INSERT OR IGNORE INTO t SELECT a, h FROM s ORDER BY h`, with ties of `h`: 5, `(1, 30),
+  (2, 10), (3, 20), (5, 40), (7, 50)`.
+- `INSERT OR IGNORE INTO t SELECT 1, h FROM s ORDER BY h DESC, a LIMIT 4`: 1, `(1, 50)`.
+- `INSERT OR REPLACE INTO t SELECT g % 2, max(a) FROM s WHERE h > 10 GROUP BY g ORDER BY g`: 4,
+  `(0, 6), (1, 7)`.
+- `INSERT OR REPLACE INTO t SELECT 1, g FROM s GROUP BY g ORDER BY count(*)`, with ties of
+  `count(*)`: 4, `(1, 2)`.
+- `INSERT OR FAIL INTO t SELECT h, a FROM s ORDER BY a % 3, a`: "UNIQUE constraint failed: t.a",
+  1, `(20, 3)`.
+- `INSERT OR FAIL INTO t SELECT -g, count(*) FROM s GROUP BY g ORDER BY -g`: "UNIQUE constraint
+  failed: t.b", 3, `(-4, 1), (-3, 2), (-2, 3)`.
+
+Each one follows the order of its `ORDER BY`. The engine gives these rows for each statement
+whose `ORDER BY` has no tie, and the error of an order that it does not know, with no change,
+for the two with a tie. The probe is a list of statements that cover the parts of the
+`SELECT`, not random statements.
+
 ## store
 
 In `src/select/tables.rs` (ticket #114, part "Typed tables"). The section is also the one
@@ -4508,11 +4661,55 @@ https://www.sqlite.org/lang_corefunc.html#changes. Measured on SQLite 3.46.1 wit
   that it removed: `INSERT OR REPLACE INTO t VALUES (1, 10, 'q'), (9, 9, 'q'), (9, 11, 'r')`
   gives 3.
 
-Here a write statement that is an error sets the count of SQLite only for a constraint error,
-which the engine knows to be an error of SQLite too: 0, or the rows before the row that failed
-with `OR FAIL`. Each other error can be an error of this engine only, where SQLite runs the
-statement, so the count is not known, and `changes()` is the error "changes() after a write
-statement that is an error is not supported" until the next write statement.
+Before ticket #239 a write statement that is an error set the count of SQLite only for a
+constraint error, which the engine knows to be an error of SQLite too: 0, or the rows before
+the row that failed with `OR FAIL`.
+
+Ticket #239. Measured on SQLite 3.46.1 with `yt sqlite`, 1 Dec 2026, on
+`t(a INTEGER PRIMARY KEY, b INTEGER)` with the rows `(1, 1)` and `(2, 2)`. Before each error
+statement, `UPDATE t SET b = 6 WHERE a = 1` sets the count to 1. Then `SELECT changes()` gives:
+- 1 after an error that SQLite finds before the statement runs. Of the syntax:
+  `INSERT INTO t VALUES(` ("incomplete input") and `INSERT INTO t VALUES (1, 2) garbage`
+  ("near "garbage": syntax error"). Of a name: `INSERT INTO nosuch VALUES(1)`,
+  `INSERT INTO t(nosuch) VALUES (1)` ("table t has no column named nosuch"),
+  `INSERT INTO t SELECT nosuch FROM t`, `UPDATE nosuch SET b = 1`, `UPDATE t SET nosuch = 1`,
+  `UPDATE u SET b = 1 WHERE nosuch = 1`, `DELETE FROM nosuch` and
+  `DELETE FROM t WHERE nosuch = 1`. Of the number of values:
+  `INSERT INTO t VALUES (1, 2, 3)`, `INSERT INTO t(a) VALUES (1, 2)`,
+  `INSERT INTO t(a, b) VALUES (5, 5), (6)` ("all VALUES must have the same number of terms"),
+  `INSERT INTO t(a) DEFAULT VALUES` ("0 values for 1 columns") and
+  `UPDATE t SET (a, b) = (1, 2, 3)` ("2 columns assigned 3 values").
+- 0 after a constraint error with no `OR`: `INSERT INTO t VALUES (3, 3), (1, 1)` ("UNIQUE
+  constraint failed: t.a") and `UPDATE t SET a = 2 WHERE a = 1`.
+- 0 after an error of a value while the statement runs, with `E` as
+  `abs(-9223372036854775807 - 1)`: `INSERT INTO t VALUES (3, 3), (4, E)`, and the same with
+  `OR FAIL` and with `OR IGNORE`, after the row `(3, 3)` that the statement had added,
+  `UPDATE t SET b = E` and `DELETE FROM t WHERE E`. Each one gives "integer overflow".
+- `UPDATE u SET rowid = 5` on a table `u(a INTEGER PRIMARY KEY, b INTEGER)` with one row works,
+  and then gives 1.
+
+Review of ticket #239. Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on
+`v(a INTEGER PRIMARY KEY, b INTEGER)` with the rows `(1, 1)` and `(2, 2)`:
+`UPDATE v SET b = 9223372036854775807 + 1` works, `changes()` gives 2, and each `b` is the real
+number 9.223372036854776e+18. `INSERT INTO v VALUES (3, 9223372036854775807 + 1)` works and
+`changes()` gives 1. After `UPDATE v SET b = 5 WHERE a = 1`,
+`DELETE FROM v WHERE a = 9223372036854775807 + 1` works and `changes()` gives 0. The engine gives
+"integer overflow" for each of them, the text that SQLite gives for
+`abs(-9223372036854775807 - 1)`. So "integer overflow" does not tell the engine whether SQLite
+ran the statement, and the count after it is not known here.
+
+The engine follows this where it knows that SQLite gives the same error (`Failed::before_run`,
+`Failed::of_name` and `From<Error> for Failed`): a statement that ends before its last token,
+a table or a column of the write statement that is not there, and a wrong number of values.
+A name that SQLite knows and the engine does not is no such error: the
+hidden column `rowid`, `oid` and `_rowid_`, `true` and `false`, a schema name `main` or `temp`,
+a table `sqlite_*` or `pragma_*`, and `json_each`, `json_tree` and `generate_series`. The error
+of a name in the `SELECT` of an `INSERT` is no such error either, because SQLite also finds an
+alias of a result column in its `WHERE`, which the engine does not. After each other error,
+also a syntax error of a form that the engine does not read and an error of a value, the count
+is not known, and
+`changes()` is the error "changes() after a write statement that is an error is not supported"
+until the next write statement.
 
 ## mod conflict
 
@@ -4557,6 +4754,48 @@ WHERE a = 1` gives the error too.
 The constraints of the engine are the `INTEGER PRIMARY KEY` and the unique indexes: `NOT NULL`,
 `CHECK` and `UNIQUE` in a column are not built (section `create`). The check order is the one of
 the section `NewKeys::check`: the primary key, and then the newest unique index first.
+
+The work of the check (ticket #239). A `Draft` reads no key of the table when it starts. For a
+row it looks up each key of the row in the keys that the statement changed, and then in
+`Table::keys` and `Table::places`, which hold the place of the row of each key of the primary
+key and of each unique index. A `REPLACE` whose new row has the key of a row of the table puts
+the new row at the place of that row, so no row moves. SQLite deletes that row and adds the new
+one with the same rowid, so the table holds the same rows; the engine reads a table with an
+`INTEGER PRIMARY KEY` in the order of the key where the order counts (section `same_order`).
+A `DELETE` and the undo of a `DELETE` move rows, and then the places are made again from the
+rows: that work follows the rows of the table, as the move of the rows does.
+
+### Upserts that remove rows
+
+Review of ticket #239. Before the review, a `REPLACE` that removed another row made the places of
+each row of the table again. Now `Done::apply` does this:
+- In a table with an `INTEGER PRIMARY KEY` (`fill`), a new row of the statement takes the place
+  of a removed row, and a removed row that no new row replaces gets the last row of the table.
+  Only those rows get new places. The place of a row of such a table is not an order that the
+  engine gives as the order of SQLite, as above.
+- In a table with no `INTEGER PRIMARY KEY` (`shift`), the rows keep their order, as the rowids
+  of SQLite do, so the rows after the first removed row move up, and only their places are made
+  again. That work still follows the rows after that row.
+
+Measured on SQLite 3.46.1 with `yt sqlite`, 2 Dec 2026, on `t(a INTEGER PRIMARY KEY, b INTEGER)`
+with `CREATE UNIQUE INDEX tb ON t(b)` and the rows `(1, 1)` to `(6, 6)`, in this order:
+- `REPLACE INTO t VALUES (20, 2)`, `REPLACE INTO t VALUES (3, 4)` and
+  `UPDATE OR REPLACE t SET b = 5 WHERE a = 1` each give `changes()` 1, and
+  `INSERT OR REPLACE INTO t VALUES (2, 6), (21, 20)` gives 2. The rows are then `(1, 5), (2, 6),
+  (3, 4), (20, 2), (21, 20)`.
+- `BEGIN; REPLACE INTO t VALUES (1, 4); REPLACE INTO t VALUES (30, 20)` gives `(1, 4), (2, 6),
+  (20, 2), (30, 20)`, and `ROLLBACK` gives back the rows of before. `SELECT a FROM t WHERE b = 5`
+  gives 1, `INSERT OR IGNORE INTO t VALUES (99, 5)` gives `changes()` 0, and
+  `INSERT OR FAIL INTO t VALUES (1, 77)` gives "UNIQUE constraint failed: t.a".
+- `INSERT OR REPLACE INTO t VALUES (40, 4), (41, 6)` gives 2 and the rows `(1, 5), (20, 2),
+  (21, 20), (40, 4), (41, 6)`.
+
+On `u(x INTEGER, y INTEGER)` with `CREATE UNIQUE INDEX uy ON u(y)` and the rows `(1, 1)` to
+`(4, 4)`: `REPLACE INTO u VALUES (9, 2)` gives 1 and the rows `(1, 1), (3, 3), (4, 4), (9, 2)`.
+`BEGIN; REPLACE INTO u VALUES (8, 1); UPDATE OR REPLACE u SET y = 4 WHERE x = 3` gives `(3, 4),
+(8, 1), (9, 2)`, and `ROLLBACK` gives back the four rows. `INSERT OR IGNORE INTO u VALUES (7, 3)`
+then gives 0, and `UPDATE OR REPLACE u SET y = 9 WHERE x = 1` gives `(1, 9), (3, 3), (4, 4),
+(9, 2)`.
 
 The undo log: a statement changes the table after its last row, or at the row that failed with
 `OR FAIL`. Its entries are the removed rows, then the old values of the changed rows, then the
@@ -4604,6 +4843,40 @@ https://www.sqlite.org/lang_createtable.html, section "The DEFAULT clause". Meas
   at the `INSERT`: the count changes from one statement to the next, and the engine computes
   the default one time at the `CREATE TABLE`.
 - `INSERT INTO r(a) DEFAULT VALUES` gives "0 values for 1 columns". The engine gives this text.
+
+More than one `DEFAULT` for a column (ticket #239). Measured on SQLite 3.46.1 with
+`yt sqlite`, 1 Dec 2026:
+- `CREATE TABLE v(a INTEGER DEFAULT 1 PRIMARY KEY, b INTEGER DEFAULT 2 DEFAULT 3)`, then
+  `INSERT INTO v(a) VALUES (1)` adds `(1, 3)`.
+- `CREATE TABLE v2(a INTEGER DEFAULT 2 DEFAULT (1 + 1) DEFAULT 'x', b INTEGER)`, then
+  `INSERT INTO v2(b) VALUES (1)` adds `'x'` with the type `text` in `a`.
+- `CREATE TABLE v3(a INTEGER DEFAULT (abs(-9223372036854775807 - 1)) DEFAULT 5, b INTEGER)`,
+  then `INSERT INTO v3(b) VALUES (1)` adds 5: the first default is never computed.
+- `CREATE TABLE v4(a INTEGER DEFAULT 5 DEFAULT (abs(-9223372036854775807 - 1)), b INTEGER)`,
+  then `INSERT INTO v4(b) VALUES (1)` gives "integer overflow" and adds no row.
+- `CREATE TABLE v5(a INTEGER DEFAULT x DEFAULT 1)` works there. Here `DEFAULT x` is an error.
+- `CREATE TABLE v6(a INTEGER PRIMARY KEY PRIMARY KEY)` gives "table "v6" has more than one
+  primary key".
+
+So the last `DEFAULT` of a column counts, and only its value is computed. The engine follows
+this: `create` keeps the last one, and an error of an earlier one is not kept.
+
+The order of the errors of an `INSERT` with a default that is an error (ticket #239). Measured
+on SQLite 3.46.1 with `yt sqlite`, 1 Dec 2026, on
+`t(a INTEGER DEFAULT (abs(-9223372036854775807 - 1)), b INTEGER, c INTEGER)` with no row:
+- `INSERT INTO t(b) SELECT nosuch FROM t` gives "no such column: nosuch".
+- `INSERT INTO t(b) SELECT 1, 2` and `INSERT INTO t(b) VALUES (1, 2)` give "2 values for 1
+  columns".
+- `INSERT INTO t(b, nosuch) VALUES (1, 2)` gives "table t has no column named nosuch".
+- `INSERT INTO t(b) SELECT 1 FROM nosuch` gives "no such table: nosuch".
+- `INSERT INTO t(b) SELECT 1 FROM t`, `INSERT INTO t(b) SELECT 1 WHERE 0` and
+  `INSERT INTO t(b) VALUES (abs(-9223372036854775807 - 1))` give "integer overflow".
+- `INSERT INTO t(b) VALUES (1) garbage` gives "near "garbage": syntax error".
+
+So SQLite finds the errors of the syntax, of the names and of the number of values before the
+statement runs, and then computes the default, also for no row, before a value of a row. Since
+this ticket the engine reads and checks the `SELECT` of an `INSERT` before it computes a
+default (`insert`).
 
 The texts of the clock: `SELECT datetime(0, 'unixepoch')` gives `1970-01-01 00:00:00`,
 `86399` gives `1970-01-01 23:59:59`, `951782400` gives `2000-02-29 00:00:00`, `951868799` gives

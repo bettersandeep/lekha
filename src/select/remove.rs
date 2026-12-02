@@ -65,8 +65,12 @@ pub(super) fn drop(
             Some((table, at)) => {
                 work.charge(drop_index_units(&tables[table], at, transaction))?;
                 let index = tables[table].indexes.remove(at);
+                let descending = &mut tables[table].descending;
+                let direction = (at < descending.len()).then(|| descending.remove(at));
                 tables[table].replace_places();
                 transaction.record(Undo::DropIndex { table, at, index });
+                // The undo of the entry puts the direction back with the index.
+                transaction.keep_direction(direction.flatten());
             }
             None if if_exists => {}
             None => return Err(Error(format!("no such index: {name}"))),

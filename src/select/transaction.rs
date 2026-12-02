@@ -23,6 +23,9 @@ pub struct Transaction {
     /// The undo log of the open transaction: one entry for each change since its `BEGIN`, in
     /// the order of the changes. `None` when no transaction is open.
     log: Option<Vec<Undo>>,
+    /// The direction of the index of each `Undo::DropIndex` of the log, in the same order: the
+    /// field `descending` of its table. The entry itself has the index only.
+    directions: Vec<Option<bool>>,
 }
 
 /// What undoes one change of the stored data.
@@ -92,6 +95,14 @@ impl Transaction {
         }
     }
 
+    /// Keeps the direction of the index of the `Undo::DropIndex` that the caller recorded last,
+    /// for its undo. With no open transaction nothing is kept, as with `record`.
+    pub(super) fn keep_direction(&mut self, direction: Option<bool>) {
+        if self.is_open() {
+            self.directions.push(direction);
+        }
+    }
+
     /// The units of the work limit of one undo entry whose apply reads, moves or writes
     /// `apply` rows and keys: one unit for the entry that the log writes, one for the entry that
     /// a `ROLLBACK` applies, and `apply`. The statement charges them with the rest of its work,
@@ -144,6 +155,7 @@ pub(super) fn run(
             ));
         }
         transaction.log = Some(Vec::new());
+        transaction.directions = Vec::new();
         return Ok(());
     }
     if !transaction.is_open() {
@@ -152,6 +164,7 @@ pub(super) fn run(
     };
     if commit {
         transaction.log = None;
+        transaction.directions = Vec::new();
         return Ok(());
     }
     roll_back(tables, transaction)
@@ -170,8 +183,9 @@ pub(super) fn roll_back(
     };
     fits(tables, log)?;
     let log = transaction.log.take().unwrap_or_default();
+    let mut directions = std::mem::take(&mut transaction.directions);
     for undo in log.into_iter().rev() {
-        apply(tables, undo);
+        apply(tables, undo, &mut directions);
     }
     Ok(())
 }
@@ -308,8 +322,9 @@ fn name(undo: &Undo) -> String {
 }
 
 /// Undoes one change. The tables are those just after the change. `fits` checked each place
-/// that it reads.
-fn apply(tables: &mut Vec<Table>, undo: Undo) {
+/// that it reads. `directions` are those of `Transaction::directions`: the undo of a `DROP
+/// INDEX` takes the last one, and with none left the direction is not known.
+fn apply(tables: &mut Vec<Table>, undo: Undo, directions: &mut Vec<Option<bool>>) {
     match undo {
         Undo::Insert { table, rows } => {
             // Each row of the table has its own primary key value and its own key in each
@@ -335,11 +350,15 @@ fn apply(tables: &mut Vec<Table>, undo: Undo) {
         Undo::CreateIndex { table } => {
             let table = &mut tables[table];
             table.indexes.pop();
+            table.descending.pop();
             table.replace_places();
         }
         Undo::DropIndex { table, at, index } => {
             let table = &mut tables[table];
             table.indexes.insert(at, index);
+            let direction = directions.pop().flatten();
+            let place = at.min(table.descending.len());
+            table.descending.insert(place, direction);
             table.replace_places();
         }
     }

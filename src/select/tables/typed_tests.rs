@@ -287,7 +287,8 @@ fn primary_key_value_of_another_row_is_an_error() {
         ),
         ("INSERT INTO p VALUES('x', 80)", TEXT_IN_NUMBER),
         ("INSERT INTO p VALUES(2, NULL), (-3, 30)", ""),
-        ("SELECT * FROM p", "1,10 | 2,NULL | -3,30"),
+        // Ticket #209: SQLite reads the rows in the order of the key.
+        ("SELECT * FROM p", "-3,30 | 1,10 | 2,NULL"),
         // The names of the error are the names of the `CREATE TABLE`.
         ("CREATE TABLE P2(Pk INTEGER PRIMARY KEY)", ""),
         (

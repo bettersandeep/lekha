@@ -215,6 +215,8 @@ async function run() {
 // Runs the SQL in the engine on the Raspberry Pi. Only the button "Ask the Pi" calls this.
 async function ask() {
   const number = ++newest;
+  // The comparison is of a run in the browser, so it does not stay next to an answer of the Pi.
+  document.getElementById("compare").hidden = true;
   const waiting = document.createElement("p");
   waiting.className = "hint source";
   waiting.textContent = "Asking the Raspberry Pi.";

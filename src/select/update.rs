@@ -11,8 +11,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::changes::Failed;
+use super::compute::fixed_terms;
 use super::conflict::{self, Draft, Place, Rule, entry};
-use super::tables::{Entry, Slot, Table, from_at, store};
+use super::tables::{Entry, Slot, Table, fix, from_at, store};
 use super::target::{decisions, rowid_order};
 use super::tree::Tree;
 use super::value::Cell;
@@ -271,12 +272,33 @@ pub(super) fn update(
             let error = "an ORDER BY or a LIMIT in an UPDATE with FROM is not supported";
             return Err(Error(error.to_string()).into());
         }
-        // A table with no row makes the product 0, as in `Plan::run`. `None` is a product that
-        // does not fit 64 bits: `Limits::count` has the rule.
         let joined: Vec<&Table> = std::iter::once(table)
             .chain(picked.iter().copied())
             .collect();
-        if joined.iter().all(|joined| !joined.rows.is_empty()) {
+        // The join computes the terms of the `WHERE` that SQLite computes before the rows, as
+        // `Plan::run` does for two tables or more: no column, or none left with a constant in
+        // place of a column (`fixed_terms`, with `propagation`). Their error is the error of the
+        // statement, also with a table with no row, and a term that is false there changes no
+        // row. For each combination, the other terms with such a column are checked for an
+        // error. Ticket #251, section `constant_term` of `docs/sqlite-measurements.md`.
+        let mut more = true;
+        let mut checked = Vec::new();
+        let mut others = None;
+        if let Some(filter) = choice.filter {
+            let terms = fixed_terms(tree, filter, true);
+            fix(&mut compute, tree, &joined, &terms.fixed);
+            let decision = compute.before_rows(&terms.before);
+            compute.row.clear();
+            match decision? {
+                Some(false) => more = false,
+                Some(true) if !terms.before.is_empty() => others = Some(terms.each),
+                _ => {}
+            }
+            checked = terms.checked;
+        }
+        // A table with no row makes the product 0, as in `Plan::run`. `None` is a product that
+        // does not fit 64 bits: `Limits::count` has the rule.
+        if more && joined.iter().all(|joined| !joined.rows.is_empty()) {
             let mut combinations = Some(1u64);
             for joined in &joined {
                 let rows = u64::try_from(joined.rows.len()).ok();
@@ -288,7 +310,12 @@ pub(super) fn update(
             limits.count(combinations)?;
         }
         let mut updates = Vec::new();
-        for place in rowid_order(table)? {
+        let places = if more {
+            rowid_order(table)?
+        } else {
+            Vec::new()
+        };
+        for place in places {
             let mut found: Option<Vec<Cell>> = None;
             let mut at_row = vec![0; picked.len()];
             let mut more = picked.iter().all(|from| !from.rows.is_empty());
@@ -298,9 +325,13 @@ pub(super) fn update(
                 for (from, index) in picked.iter().zip(&at_row) {
                     compute.row.extend_from_slice(&from.rows[*index]);
                 }
-                let keep = match choice.filter {
-                    Some(filter) => compute.holds(filter)?,
-                    None => true,
+                if !checked.is_empty() {
+                    compute.check_fixed(&checked)?;
+                }
+                let keep = match (&others, choice.filter) {
+                    (Some(terms), _) => compute.holds_terms(terms)?,
+                    (None, Some(filter)) => compute.holds(filter)?,
+                    (None, None) => true,
                 };
                 if keep {
                     let row = assign(&mut compute, tree, table, &assigned)?;

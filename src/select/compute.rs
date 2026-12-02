@@ -838,9 +838,8 @@ pub(super) fn where_terms(
     Some((ordered, first, fixed))
 }
 
-/// The terms of a `WHERE` of a `SELECT` that `where_terms` does not order (an index, two tables
-/// or more, a subquery). Sections `propagation` and `constant_term` of
-/// `docs/sqlite-measurements.md`.
+/// The terms of a `WHERE` that `where_terms` does not order (an index, two tables or more, a
+/// subquery). Sections `propagation` and `constant_term` of `docs/sqlite-measurements.md`.
 pub(super) struct OtherTerms {
     /// The terms that SQLite computes one time before the rows, in their order: no column, or
     /// none left after `propagation`.
@@ -855,25 +854,27 @@ pub(super) struct OtherTerms {
     pub(super) fixed: Vec<Fixed>,
 }
 
-/// The `OtherTerms` of the `WHERE` `filter` of a `SELECT`. With `one` (one table) a column of the
-/// query around a subquery is a constant in `before`. With `one` false (two tables or more)
-/// `before` has the terms only when one of them has a column of `propagation`: the rule of
-/// before ticket #231, which computes no term with no column before the rows there.
-pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id, one: bool) -> OtherTerms {
+/// The `OtherTerms` of the `WHERE` `filter` of a `SELECT` on one table or more, with `propagate`,
+/// or of an `UPDATE` or a `DELETE`, which put no constant in place of a column. A column of the
+/// query around a subquery is a constant in `before`. Ticket #251: also on two tables or more,
+/// and for an `UPDATE` and a `DELETE` on a table with an index. Section `constant_term` of
+/// `docs/sqlite-measurements.md`.
+pub(super) fn fixed_terms(tree: &Tree<'_>, filter: Id, propagate: bool) -> OtherTerms {
     let split = split(tree, filter);
-    let fixed = propagation(tree, &split);
+    let fixed = if propagate {
+        propagation(tree, &split)
+    } else {
+        Vec::new()
+    };
     let has_fixed = |term: &Id| {
         fixed
             .iter()
             .any(|one| one.source != *term && uses(tree, *term, one.column))
     };
-    let (mut before, each): (Vec<Id>, Vec<Id>) = split
+    let (before, each): (Vec<Id>, Vec<Id>) = split
         .iter()
         .copied()
-        .partition(|term| constant_term(tree, *term, &fixed, one));
-    if !one && !before.iter().any(has_fixed) {
-        before.clear();
-    }
+        .partition(|term| constant_term(tree, *term, &fixed, true));
     let checked = each
         .iter()
         .copied()

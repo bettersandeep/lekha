@@ -1434,6 +1434,229 @@ fn term_with_a_column_of_the_query_around_is_computed_before_the_rows() {
     }
 }
 
+// Ticket #251: each statement of the ticket, on the empty tables `t(a, b)` and `u(c)`, and the
+// `UPDATE` and the `DELETE` on `t` with the index `ib` on `b`. Before the fix the `SELECT` gave no
+// row, and the `UPDATE` and the `DELETE` changed no row with no error.
+#[test]
+fn statements_of_ticket_251() {
+    let mut tables = check(&[
+        ("CREATE TABLE t(a INTEGER, b INTEGER)", ""),
+        ("CREATE TABLE u(c INTEGER)", ""),
+    ]);
+    check_with(&mut tables, &[("SELECT a FROM t, u WHERE {E}", OVERFLOW)]);
+    check_on(&mut tables, &[("CREATE INDEX ib ON t(b)", "")]);
+    check_with(
+        &mut tables,
+        &[
+            ("UPDATE t SET a = 1 WHERE {E}", OVERFLOW),
+            ("DELETE FROM t WHERE {E}", OVERFLOW),
+        ],
+    );
+}
+
+// Ticket #251: on two tables or more, a term of a `WHERE` with no column is computed one time
+// before the rows, in the order of the terms and up to the first that is false, with no row and
+// with rows. The tables of `tables_231`, `u(c)` with no row and `ru(c)` with 1 and 2.
+#[test]
+fn constant_where_term_on_two_tables_is_computed_before_the_rows() {
+    let mut tables = tables_231();
+    check_on(
+        &mut tables,
+        &[
+            ("CREATE TABLE u(c INTEGER)", ""),
+            ("CREATE TABLE ru(c INTEGER)", ""),
+            ("INSERT INTO ru VALUES (1), (2)", ""),
+            ("CREATE TABLE o(x INTEGER)", ""),
+            ("INSERT INTO o VALUES (1)", ""),
+        ],
+    );
+    check_with(
+        &mut tables,
+        &[
+            ("SELECT t.a FROM t, ti WHERE {E}", OVERFLOW),
+            ("SELECT r.a FROM r, u WHERE {E}", OVERFLOW),
+            ("SELECT r.a FROM r, ru WHERE {E}", OVERFLOW),
+            ("SELECT ri.a FROM ri, ru WHERE {E}", OVERFLOW),
+            ("SELECT a FROM t, u, ru WHERE {E}", OVERFLOW),
+            ("SELECT a FROM t CROSS JOIN u WHERE {E}", OVERFLOW),
+            ("SELECT count(*) FROM t, u WHERE {E}", OVERFLOW),
+            ("SELECT a FROM t, u WHERE 1 = 2 AND {E}", ""),
+            ("SELECT a FROM t, u WHERE {E} AND 1 = 2", OVERFLOW),
+            ("SELECT ru.c FROM ru, ru AS v WHERE {E} AND 1 = 2", OVERFLOW),
+            ("SELECT a FROM t, u WHERE t.a = u.c AND {E}", OVERFLOW),
+            ("SELECT a FROM t, u WHERE {E} AND t.a = 1", OVERFLOW),
+            ("SELECT a FROM t, u WHERE NOT {E}", OVERFLOW),
+            ("SELECT a FROM t, u WHERE 0 OR {E}", OVERFLOW),
+            ("SELECT a FROM t, u WHERE {E} LIMIT 0", ""),
+            ("SELECT EXISTS (SELECT 1 FROM t, u WHERE {E})", OVERFLOW),
+            ("SELECT a FROM t, u WHERE (SELECT 0) AND {E}", OVERFLOW),
+            ("SELECT a FROM t, u WHERE changes() = 0 AND {E}", OVERFLOW),
+            // The section `always`, and a term with a column: computed with the rows.
+            ("SELECT a FROM t, u WHERE {E} OR 1", ""),
+            ("SELECT ru.c FROM t, ru WHERE {E} OR 1", ""),
+            ("SELECT a FROM t, u WHERE t.a = 1 OR {E}", ""),
+            ("SELECT a FROM t, u WHERE {E} OR t.a = 1", ""),
+            ("SELECT r.a FROM r, ru WHERE r.a = 1 OR {E}", OVERFLOW),
+            // A term that is true keeps the rows of the other terms.
+            ("SELECT r.a FROM r, ru WHERE r.a = ru.c AND 1 = 1", "1 | 2"),
+            ("SELECT r.a FROM r, ru WHERE r.a = ru.c AND 1 = 2", ""),
+            (
+                "SELECT count(*) FROM ru, ru AS v WHERE 1 = 1 AND ru.c = 1",
+                "2",
+            ),
+            // A constant in place of a column (the section `propagation`).
+            (
+                "SELECT a FROM t, u WHERE t.a = 7 AND abs(-9223372036854775807 - (t.a = 7))",
+                OVERFLOW,
+            ),
+            // A column of the query around a subquery is a constant there.
+            (
+                "SELECT (SELECT 1 FROM t, u WHERE o.x + {E}) FROM o",
+                OVERFLOW,
+            ),
+            (
+                "SELECT (SELECT 1 FROM t, u WHERE abs(-9223372036854775807 - (o.x = 1))) FROM o",
+                OVERFLOW,
+            ),
+            (
+                "SELECT (SELECT 1 FROM t, u WHERE abs(-9223372036854775807 - (o.x = 2))) FROM o",
+                "NULL",
+            ),
+        ],
+    );
+}
+
+// Ticket #251: an `UPDATE` and a `DELETE` compute a term of the `WHERE` with no column one time
+// before the rows, on a table with and with no index, with no row and with rows. They put no
+// constant in place of a column. The tables of `tables_231`.
+#[test]
+fn constant_where_term_of_update_and_delete_is_computed_before_the_rows() {
+    check_with(
+        &mut tables_231(),
+        &[
+            ("UPDATE t SET a = 1 WHERE {E}", OVERFLOW),
+            ("DELETE FROM t WHERE {E}", OVERFLOW),
+            ("UPDATE ti SET a = 1 WHERE {E}", OVERFLOW),
+            ("DELETE FROM ti WHERE {E}", OVERFLOW),
+            ("UPDATE r SET a = 1 WHERE {E}", OVERFLOW),
+            ("DELETE FROM r WHERE {E}", OVERFLOW),
+            ("UPDATE ri SET a = 1 WHERE {E}", OVERFLOW),
+            ("DELETE FROM ri WHERE {E}", OVERFLOW),
+            ("SELECT a, b FROM r", "1,10 | 2,20"),
+            ("SELECT a, b FROM ri", "1,10 | 2,20"),
+            ("UPDATE ti SET a = 1 WHERE b = 1 AND {E}", OVERFLOW),
+            ("DELETE FROM ti WHERE {E} AND b = 1", OVERFLOW),
+            ("DELETE FROM ta WHERE a = 1 AND {E}", OVERFLOW),
+            ("UPDATE ta SET b = 1 WHERE a = 1 AND {E}", OVERFLOW),
+            ("UPDATE ti SET a = 1 WHERE 1 = 2 AND {E}", ""),
+            ("DELETE FROM ti WHERE 1 = 2 AND {E}", ""),
+            ("DELETE FROM ri WHERE 1 = 2 AND {E}", ""),
+            ("DELETE FROM ri WHERE {E} AND 1 = 2", OVERFLOW),
+            ("UPDATE ti SET a = 1 WHERE NOT {E}", OVERFLOW),
+            ("DELETE FROM ti WHERE 0 OR {E}", OVERFLOW),
+            ("UPDATE ti SET a = 1 WHERE {E} LIMIT 1", OVERFLOW),
+            ("DELETE FROM ti WHERE {E} LIMIT 1", OVERFLOW),
+            ("DELETE FROM ta WHERE {E} LIMIT 0", ""),
+            ("UPDATE OR REPLACE ti SET a = 1 WHERE {E}", OVERFLOW),
+            ("UPDATE ti SET a = 1 WHERE changes() = 0 AND {E}", OVERFLOW),
+            ("DELETE FROM ri WHERE changes() = 5 AND {E}", OVERFLOW),
+            // A term with a column is computed with the rows, and the section `always`.
+            ("DELETE FROM ti WHERE b = 1 OR {E}", ""),
+            ("UPDATE ti SET a = 1 WHERE {E} OR b = 1", ""),
+            ("UPDATE ti SET a = 1 WHERE {E} OR 1", ""),
+            ("UPDATE ri SET a = 5 WHERE b = 10 OR {E}", OVERFLOW),
+            ("DELETE FROM ri WHERE {E} OR b = 10", OVERFLOW),
+            // No constant in place of a column.
+            (
+                "DELETE FROM ta WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))",
+                "",
+            ),
+            (
+                "UPDATE ta SET b = 1 WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))",
+                "",
+            ),
+            (
+                "DELETE FROM t WHERE a = 7 AND abs(-9223372036854775807 - (a = 7))",
+                "",
+            ),
+            // A term that is true keeps the rows of the other terms.
+            ("UPDATE ri SET a = 7 WHERE b = 10 AND 1 = 1", ""),
+            ("SELECT a, b FROM ri", "7,10 | 2,20"),
+            ("UPDATE ri SET a = 1 WHERE b = 10 AND 1 = 2", ""),
+            ("DELETE FROM ri WHERE b = 20 AND 1 = 1", ""),
+            ("SELECT a, b FROM ri", "7,10"),
+        ],
+    );
+}
+
+// Ticket #251, review: an `UPDATE` with `FROM` computes a term of the `WHERE` with no column, or
+// none left with a constant in place of a column, one time before the rows, as a `SELECT` on two
+// tables or more does. Before the fix `UPDATE t SET a = 1 FROM u WHERE X` changed no row with no
+// error. The tables of `tables_231`, `u(c)` with no row and `ru(c)` with 1 and 2.
+#[test]
+fn constant_where_term_of_update_with_from_is_computed_before_the_rows() {
+    let mut tables = tables_231();
+    check_on(
+        &mut tables,
+        &[
+            ("CREATE TABLE u(c INTEGER)", ""),
+            ("CREATE TABLE ru(c INTEGER)", ""),
+            ("INSERT INTO ru VALUES (1), (2)", ""),
+        ],
+    );
+    check_with(
+        &mut tables,
+        &[
+            ("UPDATE t SET a = 1 FROM u WHERE {E}", OVERFLOW),
+            ("UPDATE ti SET a = 1 FROM u WHERE {E}", OVERFLOW),
+            ("UPDATE r SET a = 1 FROM u WHERE {E}", OVERFLOW),
+            ("UPDATE t SET a = 1 FROM ru WHERE {E}", OVERFLOW),
+            ("UPDATE r SET a = 1 FROM ru WHERE {E}", OVERFLOW),
+            ("UPDATE ri SET a = 1 FROM ru WHERE {E}", OVERFLOW),
+            (
+                "UPDATE r SET a = 1 FROM ru WHERE r.a = ru.c AND {E}",
+                OVERFLOW,
+            ),
+            ("UPDATE r SET a = 1 FROM ru, u WHERE {E}", OVERFLOW),
+            ("SELECT a, b FROM r", "1,10 | 2,20"),
+            ("UPDATE t SET a = 1 FROM u WHERE 1 = 2 AND {E}", ""),
+            ("UPDATE r SET a = 1 FROM ru WHERE 1 = 2 AND {E}", ""),
+            ("UPDATE t SET a = 1 FROM u WHERE {E} AND 1 = 2", OVERFLOW),
+            ("UPDATE r SET a = 1 FROM ru WHERE {E} AND 1 = 2", OVERFLOW),
+            ("UPDATE t SET a = 1 FROM u WHERE NOT {E}", OVERFLOW),
+            (
+                "UPDATE t SET a = 1 FROM u WHERE changes() = 0 AND {E}",
+                OVERFLOW,
+            ),
+            ("UPDATE t SET a = 1 FROM u WHERE {E} OR 1", ""),
+            ("UPDATE t SET a = 1 FROM u WHERE t.a = 1 OR {E}", ""),
+            // A constant in place of a column of the table or of the `FROM` (`propagation`).
+            (
+                "UPDATE t SET a = 1 FROM u WHERE t.a = 7 AND abs(-9223372036854775807 - (t.a = 7))",
+                OVERFLOW,
+            ),
+            (
+                "UPDATE t SET a = 1 FROM u WHERE u.c = 7 AND abs(-9223372036854775807 - (u.c = 7))",
+                OVERFLOW,
+            ),
+            // A term that is true keeps the rows of the other terms, and one that is false
+            // changes no row.
+            (
+                "UPDATE r SET b = ru.c + 100 FROM ru WHERE r.a = ru.c AND 1 = 1",
+                "",
+            ),
+            ("SELECT a, b FROM r", "1,101 | 2,102"),
+            ("UPDATE r SET b = 5 FROM ru WHERE r.a = ru.c AND 1 = 2", ""),
+            ("SELECT a, b FROM r", "1,101 | 2,102"),
+            ("UPDATE r SET a = 1 FROM ru WHERE {E} OR 1", ""),
+            ("SELECT a, b FROM r", "1,101 | 1,102"),
+            // SQLite changes no row here and gives no error: `Compute::holds` computes each
+            // operand of the `OR`, an error where SQLite gives none (a known difference).
+            ("UPDATE r SET a = 1 FROM ru WHERE r.a = 1 OR {E}", OVERFLOW),
+        ],
+    );
+}
+
 // Ticket #231: SQLite computes a term with `changes()` with the rows, not before them, so a
 // term with no column after it is computed first. After the `INSERT`, `changes()` is 2.
 #[test]

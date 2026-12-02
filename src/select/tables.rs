@@ -1641,20 +1641,24 @@ impl<'a> Plan<'a> {
             }
         } else if let Some(filter) = self.filter {
             // Each other `WHERE` computes the terms that SQLite computes before the rows: no
-            // column, or none left with a constant in place of a column. So a table with an
-            // index and no row gives their error too. Two tables or more do so only with such a
-            // column (`fixed_terms`). For each row, the other terms with such a column are
-            // checked for an error, and then each operand of the terms that are not true before
-            // the rows is computed with no constant. Sections `constant_term` and `propagation`
-            // of `docs/sqlite-measurements.md`.
-            let one = picked.len() == 1;
-            let terms = compute::fixed_terms(tree, filter, one);
+            // column, or none left with a constant in place of a column (`fixed_terms`). So a
+            // table with an index, or two tables or more, with no row give their error too. For
+            // each row, the other terms with such a column are checked for an error, and then
+            // each operand of the terms that are not true before the rows is computed with no
+            // constant. Sections `constant_term` and `propagation` of
+            // `docs/sqlite-measurements.md`.
+            let terms = compute::fixed_terms(tree, filter, true);
             fix(&mut compute, tree, picked, &terms.fixed);
             let decision = compute.before_rows(&terms.before);
             compute.row.clear();
             match decision? {
+                // Two tables or more with no column of `propagation` read each row combination
+                // with `Compute::holds`, which keeps none, as before ticket #251. SQLite reads
+                // none. Kept for `engine_time_counts_the_script` in `server/src/lib.rs`, outside
+                // the scope of ticket #251. Section `constant_term`.
+                Some(false) if picked.len() > 1 && terms.fixed.is_empty() => {}
                 Some(false) => more = false,
-                Some(true) if one && !terms.before.is_empty() => others = Some(terms.each),
+                Some(true) if !terms.before.is_empty() => others = Some(terms.each),
                 _ => {}
             }
             checked = terms.checked;
@@ -1783,7 +1787,12 @@ pub(super) fn no_index(table: &Table) -> bool {
 /// values and NULL in each other column. A constant with an error, or with a column whose
 /// constant has one, keeps that error there: a term that uses its column has it.
 /// Section `propagation` of `docs/sqlite-measurements.md`.
-fn fix(compute: &mut Compute, tree: &Tree<'_>, picked: &[&Table], fixed: &[compute::Fixed]) {
+pub(super) fn fix(
+    compute: &mut Compute,
+    tree: &Tree<'_>,
+    picked: &[&Table],
+    fixed: &[compute::Fixed],
+) {
     let types: Vec<Type> = picked
         .iter()
         .flat_map(|table| table.types.iter().copied())

@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::compute::where_terms;
+use super::compute::{fixed_terms, where_terms};
 use super::limit::{Cut, Limit};
 use super::order::{self, Order};
 use super::tables::{Source, Table, key_order, no_index};
@@ -92,10 +92,11 @@ pub(super) fn rowid_order(table: &Table) -> Result<Vec<usize>, Error> {
 }
 
 /// For each row of `order`, whether the `WHERE` `filter` keeps it, or its error for that row.
-/// It follows the `WHERE` of a `SELECT` on the one table: on a table with no index the terms
-/// with no column are computed one time before the rows, also for a table with no row, and
-/// their error is the error of the statement (`compute::where_terms`).
-/// Measurements: `docs/sqlite-measurements.md`, sections `kept` and `where_terms`.
+/// It follows the `WHERE` of a `SELECT` on the one table: the terms with no column are computed
+/// one time before the rows, also for a table with no row, and their error is the error of the
+/// statement. On a table with no index `compute::where_terms` orders the terms, and on each other
+/// table `compute::fixed_terms` gives them (ticket #251). Measurements:
+/// `docs/sqlite-measurements.md`, sections `kept`, `where_terms` and `constant_term`.
 pub(super) fn decisions(
     compute: &mut Compute<'_, '_>,
     tree: &Tree<'_>,
@@ -111,20 +112,31 @@ pub(super) fn decisions(
         .then(|| where_terms(tree, filter, false))
         .flatten();
     let mut each = ordered.as_ref().map(|(terms, _, _)| &terms[..]);
+    // The terms that `Compute::holds_terms` computes for each row, in place of the `WHERE`.
+    let mut others = None;
+    let none_kept = || Ok(order.iter().map(|_| Ok(false)).collect());
     if let Some((terms, first, _)) = &ordered {
         match compute.before_rows(&terms[..*first])? {
-            Some(false) => return Ok(order.iter().map(|_| Ok(false)).collect()),
+            Some(false) => return none_kept(),
             Some(true) => each = Some(&terms[*first..]),
             None => {}
+        }
+    } else {
+        let terms = fixed_terms(tree, filter, false);
+        match compute.before_rows(&terms.before)? {
+            Some(false) => return none_kept(),
+            Some(true) if !terms.before.is_empty() => others = Some(terms.each),
+            _ => {}
         }
     }
     let mut decisions = Vec::with_capacity(order.len());
     for place in order {
         compute.row.clear();
         compute.row.extend_from_slice(&table.rows[*place]);
-        decisions.push(match each {
-            Some(terms) => compute.keeps(terms),
-            None => compute.holds(filter),
+        decisions.push(match (each, &others) {
+            (Some(terms), _) => compute.keeps(terms),
+            (None, Some(terms)) => compute.holds_terms(terms),
+            (None, None) => compute.holds(filter),
         });
     }
     Ok(decisions)

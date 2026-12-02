@@ -42,6 +42,8 @@ RATE_WINDOW = 10.0
 # Above this number of addresses, each new request first forgets the addresses that are
 # quiet for RATE_WINDOW seconds.
 RATE_ADDRESSES = 10_000
+# The peer addresses of the tunnel.
+LOOPBACK = frozenset({"127.0.0.1", "::1"})
 
 # The limits of SQLite for each database (`sqlite3_limit`). Each one is far below the
 # default of SQLite. SQL_LENGTH is twice the body, so the SQL that SQLite writes itself for
@@ -148,11 +150,13 @@ class ScriptError(Exception):
 
 
 class Request:
-    def __init__(self, method, path, body):
+    def __init__(self, method, path, body, client=None):
         self.method = method
         # The path without the query string.
         self.path = path
         self.body = body
+        # The value of the CF-Connecting-IP header, or None.
+        self.client = client
 
     def __eq__(self, other):
         return (self.method, self.path, self.body) == (other.method, other.path, other.body)
@@ -484,7 +488,8 @@ def timing_headers(took, allow_origin):
 
 
 def parse_head(head):
-    """Returns the method, the path without the query string, and the length of the body."""
+    """Returns the method, the path without the query string, the length of the body, and the
+    value of the CF-Connecting-IP header (None when the head has no such header)."""
     try:
         text = head.decode("utf-8")
     except UnicodeDecodeError:
@@ -501,6 +506,7 @@ def parse_head(head):
         raise HttpError(400)
     path = target.split("?", 1)[0]
     length = None
+    client = None
     for line in lines[1:]:
         name, colon, value = line.partition(":")
         if not colon:
@@ -518,11 +524,13 @@ def parse_head(head):
             if len(value) > 9 or int(value) > MAX_BODY:
                 raise HttpError(413)
             length = int(value)
+        if name == "cf-connecting-ip":
+            client = value.strip()[:64] or None
     if length is None:
         if method == "POST":
             raise HttpError(411)
         length = 0
-    return method, path, length
+    return method, path, length, client
 
 
 def _read_some(read, buf):
@@ -545,11 +553,11 @@ def read_request(read):
         if len(buf) >= MAX_HEAD:
             raise HttpError(431)
         _read_some(read, buf)
-    method, path, length = parse_head(bytes(buf[:at]))
+    method, path, length, client = parse_head(bytes(buf[:at]))
     body = bytearray(buf[at + 4 :])
     while len(body) < length:
         _read_some(read, body)
-    return Request(method, path, bytes(body[:length]))
+    return Request(method, path, bytes(body[:length]), client)
 
 
 def respond(request, allow_origin):
@@ -617,9 +625,20 @@ def finish(connection, config, start, line, response):
             pass
 
 
+def client_of(address, request):
+    """The address that the rate limit counts.
+
+    The Cloudflare tunnel connects from the loopback address and sends the address of the
+    visitor in CF-Connecting-IP. A request from another address cannot set it.
+    """
+    peer = address[0] if isinstance(address, tuple) else address
+    if request.client and peer in LOOPBACK:
+        return request.client
+    return peer
+
+
 def handle(connection, address, config, limit):
     start = time.monotonic()
-    allowed = limit.allow(address[0] if isinstance(address, tuple) else address, start)
     end = start + config.timeout
 
     # One deadline for the whole request: a client that sends one byte every few seconds
@@ -637,7 +656,10 @@ def handle(connection, address, config, limit):
         finish(connection, config, start, ("-", "-", 0), error_response(error.status))
         return
     line = (request.method, request.path, len(request.body))
-    if not allowed:
+    # The limit counts after the request is read, because the address of the visitor is in
+    # the head. The server listens on the loopback address only, and Cloudflare sends each
+    # request in full, so a slow request does not come through the tunnel.
+    if not limit.allow(client_of(address, request), start):
         finish(connection, config, start, line, error_response(429))
         return
     finish(connection, config, start, line, respond(request, config.allow_origin))

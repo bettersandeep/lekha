@@ -59,7 +59,7 @@ Each limit is at least as strict as the limit of `lekha-server`, so a stranger c
 | Time to send the request | 5 seconds for the whole request, and 5 seconds for each write. Then 408. | A slow client cannot hold a worker. |
 | `Content-Length` | Necessary on `POST`. Without it, or with `Transfer-Encoding`, 411. | As `lekha-server`. |
 | Requests at a time | 4 workers and a queue of 16. A full queue gives 503. | At most 4 scripts run at a time. |
-| Requests of one client address | 30 in 10 seconds. More gives 429. A refused request does not count. | One client cannot take each worker. |
+| Requests of one client address | 30 in 10 seconds. More gives 429. A refused request does not count. Behind the tunnel, the address is the one in `CF-Connecting-IP`. | One client cannot take each worker. |
 | Rows | 1,000 for each statement. More is the error `the result has more than 1000 rows`. | The server never holds a larger result. As `lekha-server`. |
 | Size of the result | 1,000,000 bytes for each statement: the UTF-8 bytes of each text, the bytes of each blob, and 8 bytes for each other value. More is the error `the result has more than 1000000 bytes`. | The rows are Python objects, outside the heap limit of SQLite. Without it, 1,000 rows of long texts take more than `MemoryMax=256M` and systemd kills the service. |
 | Time | 50,000,000 steps of SQLite for the script. The statement that goes above is stopped, with the error `the time limit stopped this statement after 50000000 steps of SQLite`. | A script that runs for ever, such as a recursive `WITH` with no end, stops. A step is one instruction of the virtual machine of SQLite. The progress handler (`set_progress_handler`) counts them in groups of 1,000. A count does not change with the load of the Pi, and a wall clock would. |
@@ -90,7 +90,7 @@ Both act before the statement runs.
 Limits of this server that `lekha-server` does not have, and back:
 
 - `lekha-server` has a limit of 100,000 row combinations and a work limit of 1,000,000 units. SQLite has neither. Its limit is the 50,000,000 steps.
-- Behind the tunnel, each request comes from `127.0.0.1`, so the limit of 30 requests in 10 seconds is one limit for all visitors together.
+- Behind the tunnel, each request comes from `127.0.0.1`. For a request from the loopback address, the limit counts the address in the `CF-Connecting-IP` header, which Cloudflare sets to the address of the visitor. A request from another address cannot choose the address that counts.
 - A large sort of SQLite can write a temporary file. With the unit below, that file is in the private `/tmp` of the service.
 
 ## Install on the Pi

@@ -285,22 +285,23 @@ class LimitTests(unittest.TestCase):
         # Without this limit, 1,000 rows of long texts take more than MemoryMax of the unit.
         self.assertEqual(server.MAX_RESULT_BYTES, 1_000_000)
         too_big = '{"ok":false,"error":"the result has more than 1000000 bytes"}'
-        # Each row has 100,000 bytes: 100,000 ASCII characters.
-        ascii_rows = "SELECT hex(zeroblob(50000)) FROM (" + counted(10) + ")"
-        row = '["' + "0" * 100_000 + '"]'
+        # Each row has 50,000 bytes: 50,000 ASCII characters. A text of 100,000 characters
+        # does not fit SQLITE_LIMIT_LENGTH, because SQLite also counts its terminating zero.
+        ascii_rows = "SELECT hex(zeroblob(25000)) FROM (" + counted(20) + ")"
+        row = '["' + "0" * 50_000 + '"]'
         answer = server.query_json(ascii_rows)
-        self.assertEqual(answer, '{"ok":true,"rows":[' + ",".join([row] * 10) + "]}")
-        self.assertEqual(server.query_json(ascii_rows.replace("LIMIT 10", "LIMIT 11")), too_big)
-        # The limit counts UTF-8 bytes, not characters: 50,000 times é is 100,000 bytes.
-        utf8_rows = "SELECT replace(hex(zeroblob(25000)), '0', 'é') FROM (" + counted(10) + ")"
+        self.assertEqual(answer, '{"ok":true,"rows":[' + ",".join([row] * 20) + "]}")
+        self.assertEqual(server.query_json(ascii_rows.replace("LIMIT 20", "LIMIT 21")), too_big)
+        # The limit counts UTF-8 bytes, not characters: 25,000 times é is 50,000 bytes.
+        utf8_rows = "SELECT replace(hex(zeroblob(12500)), '0', 'é') FROM (" + counted(20) + ")"
         self.assertTrue(server.query_json(utf8_rows).startswith('{"ok":true,"rows":[["éé'))
-        self.assertEqual(server.query_json(utf8_rows.replace("LIMIT 10", "LIMIT 11")), too_big)
+        self.assertEqual(server.query_json(utf8_rows.replace("LIMIT 20", "LIMIT 21")), too_big)
         # Blobs count, also when the answer would be an error for the blob later.
-        blob_rows = "SELECT zeroblob(100000) FROM (" + counted(11) + ")"
+        blob_rows = "SELECT zeroblob(50000) FROM (" + counted(21) + ")"
         self.assertEqual(server.query_json(blob_rows), too_big)
         # A statement that is not the last one has the number of the statement.
         self.assertEqual(
-            server.query_json(ascii_rows.replace("LIMIT 10", "LIMIT 11") + "; SELECT 1"),
+            server.query_json(ascii_rows.replace("LIMIT 20", "LIMIT 21") + "; SELECT 1"),
             '{"ok":false,"error":"statement 1: the result has more than 1000000 bytes"}',
         )
         # 1,000 rows of 100 numbers fit.
@@ -557,6 +558,24 @@ class RateLimitTests(unittest.TestCase):
         self.assertTrue(answer.startswith("HTTP/1.1 429 Too Many Requests\r\n"), answer)
         self.assertIn("\r\nAccess-Control-Allow-Origin: https://a.example\r\n", answer)
         self.assertTrue(answer.endswith('\r\n\r\n{"ok":false,"error":"too many requests"}'), answer)
+
+
+    def test_behind_the_tunnel_each_visitor_has_a_limit(self):
+        def request(client):
+            return server.Request("GET", "/health", b"", client)
+
+        self.assertEqual(server.client_of(("127.0.0.1", 5), request("198.51.100.1")), "198.51.100.1")
+        self.assertEqual(server.client_of(("::1", 5, 0, 0), request("198.51.100.1")), "198.51.100.1")
+        self.assertEqual(server.client_of(("127.0.0.1", 5), request(None)), "127.0.0.1")
+        # A request that does not come from the loopback address cannot choose its address.
+        self.assertEqual(server.client_of(("192.0.2.9", 5), request("198.51.100.1")), "192.0.2.9")
+        port = start_server(self, ORIGIN)
+        for n in range(30):
+            head = b"GET /health HTTP/1.1\r\nCF-Connecting-IP: 198.51.100.1\r\n\r\n"
+            self.assertTrue(http(port, head).startswith("HTTP/1.1 200 OK"), n)
+        self.assertTrue(http(port, head).startswith("HTTP/1.1 429 "))
+        other = b"GET /health HTTP/1.1\r\nCF-Connecting-IP: 198.51.100.2\r\n\r\n"
+        self.assertTrue(http(port, other).startswith("HTTP/1.1 200 OK"))
 
 
 class LogTests(unittest.TestCase):

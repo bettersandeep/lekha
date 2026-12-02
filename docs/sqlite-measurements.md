@@ -1059,10 +1059,11 @@ Known differences, each one an error here and never a value that SQLite does not
 
 ## constant_term
 
-In `src/select/compute.rs`, with `fixed_terms`, `OtherTerms`, `Compute::holds_terms` and
-`Plan::run` in `src/select/tables.rs`. Ticket #231. A term of a `WHERE` that reads no column of a
-row is computed one time before the first row, on each plan of one table, also when the table
-has no row.
+In `src/select/compute.rs`, with `fixed_terms`, `OtherTerms`, `Compute::holds_terms`,
+`Plan::run` in `src/select/tables.rs`, `decisions` and `before` in `src/select/target.rs`, and
+`update` in `src/select/update.rs`. Tickets #231 and #251. A term of a `WHERE` that reads no
+column of a row is computed one time before the first row, on each plan of one table or more,
+also when a table has no row, and in an `UPDATE` and a `DELETE` on each plan.
 
 Measured on SQLite 3.46.1 with `yt sqlite` on 2 Dec 2026. `X` is `abs(-9223372036854775807 - 1)`.
 Each table is `(a INTEGER, b INTEGER, c INTEGER)`: `t` with no row and no index, `ti` with no row
@@ -1140,52 +1141,117 @@ of the review of ticket #231. With a table `o(x INTEGER)` with the row 1, and `X
   `o.x = 2` gives `NULL`. `SELECT (SELECT 1 FROM ri WHERE b = 10 OR X1) FROM o` gives `1`.
 - After `DELETE FROM o`, `SELECT (SELECT 1 FROM ti WHERE X1) FROM o` gives no row.
 
-Measured, and not built by ticket #231 (see the known differences below):
+Measured with ticket #231 and built by ticket #251:
 - Two tables: `SELECT t.a FROM t, ti WHERE X` and
   `SELECT ri.a FROM ri, r WHERE ri.b = r.b AND X` give "integer overflow".
 - `DELETE FROM ti WHERE X`, `DELETE FROM ta WHERE a = 1 AND X`, `UPDATE ti SET a = 1 WHERE X` and
   `UPDATE t SET a = 1 WHERE X` give "integer overflow".
+Measured, and not built (see the known differences below):
 - `SELECT a FROM r GROUP BY a HAVING X OR 1` gives `1, 2`.
 
-The engine follows this for a `SELECT` on one table. On a table with no index the order of the
-terms is known (the section `where_terms`). On each other table, `fixed_terms` gives the terms
-with no column, or none left after `propagation`, and `Compute::before_rows` computes them one
-time before the rows, in their order: an error is the error of the statement, and a term that is
-false keeps no row. When they are true, `Compute::holds_terms` computes the other terms for each
-row, so a term such as `X OR 1` is not computed again with each operand. `constant_term` leaves out
-a term with `changes()`, on each plan. Before ticket #231 a table with an index computed these
-terms only for each row, so a table with no row gave no row, and `count(*)` gave 0.
-In a subquery on one table, `fixed_terms` counts a column of the query around it as a constant,
-so its term comes before the rows of the subquery, for each row of the query around it. Before
-finding 2 of the review of ticket #231, `SELECT (SELECT 1 FROM t WHERE o.x + X) FROM o` and the
-same with `ti` gave `NULL`. The unit test
+Ticket #251, measured on SQLite 3.46.1 with `yt sqlite` on 2 Dec 2026, with `X` as above. The
+tables are `t(a INTEGER, b INTEGER)` and `u(c INTEGER)` with no row, `ti(a INTEGER, b INTEGER)`
+with no row and `CREATE INDEX ib ON ti(b)`, `r(a INTEGER, b INTEGER)` with the rows `(1, 10)` and
+`(2, 20)`, `ri` the same with `CREATE INDEX rib ON ri(b)`, and `s(c INTEGER)` with the rows 1
+and 2. Each statement that gives an error changes no row. `UPDATE ri SET a = 1 WHERE
+9223372036854775807 + 1 < 0 AND X` ran after `DELETE FROM ri WHERE 1 AND b = 20`, on `ri` with
+the one row `(1, 10)`.
+Two tables or more, with no row and with rows:
+- `SELECT a FROM t, u WHERE X`, `... WHERE X AND 1 = 2`, `SELECT a FROM t, u, s WHERE X`,
+  `SELECT count(*) FROM t, u WHERE X` and `SELECT a FROM t, u WHERE 0 OR X` give
+  "integer overflow".
+- `SELECT a FROM t, u WHERE 1 = 2 AND X`, `... WHERE NULL AND X`, `... WHERE X OR 1` and
+  `... WHERE a = 1 OR X` give no row: the last term has a column, and the tables have no row.
+- `SELECT a FROM r, s WHERE X`, `... WHERE X AND 1 = 2`, `... WHERE a = c AND X`,
+  `... WHERE X AND a = c`, `... WHERE a = c AND NOT X`, `... WHERE a = c AND X IN (1)`,
+  `... WHERE a = 1 OR X`, `... WHERE changes() = 0 AND X`, `... WHERE c = 1 AND (SELECT 0) AND
+  X`, `SELECT a FROM ri, s WHERE X`, `SELECT a FROM ri, s WHERE b = 10 AND X` and
+  `SELECT a FROM r, s, u WHERE X` give "integer overflow".
+- `SELECT a FROM r, s WHERE 1 = 2 AND X`, `... WHERE 1 = 2 AND X AND a = c`,
+  `... WHERE a = c AND 1 = 2 AND X` and `... WHERE a = c AND 9223372036854775807 + 1 < 0 AND X`
+  give no row.
+- `SELECT a FROM r, s WHERE 1 = 1 AND a = 1 AND c = 1` gives `1`, `... WHERE 1 AND a = c` gives
+  `1, 2`, `... WHERE X OR 1` gives `1, 1, 2, 2`, and `... WHERE c = 1 AND (X OR 1)` gives `1, 2`.
+- In a subquery: `SELECT (SELECT 1 FROM t, u WHERE X)`,
+  `SELECT (SELECT 1 FROM t, u WHERE s.c + X) FROM s` and
+  `SELECT (SELECT 1 FROM t, u WHERE s.c = 2 AND X) FROM s` give "integer overflow".
+`UPDATE` and `DELETE`, with and without an index, with no row and with rows:
+- `UPDATE t SET a = 1 WHERE X`, `UPDATE ti SET a = 1 WHERE X`, `DELETE FROM t WHERE X`,
+  `DELETE FROM ti WHERE X`, and the same four on `r` and `ri`, give "integer overflow".
+- `UPDATE ti SET a = 1 WHERE 1 = 2 AND X`, `DELETE FROM ti WHERE 1 = 2 AND X`, and the same on
+  `ri`, change no row, and with `X AND 1 = 2` they give "integer overflow".
+- `UPDATE ti SET a = 1 WHERE b = 1 AND X`, `... WHERE X AND b = 1`, `... WHERE NOT X`,
+  `DELETE FROM ti WHERE b = 1 AND X`, `DELETE FROM ti WHERE 0 OR X`,
+  `UPDATE ri SET a = 1 WHERE b = 10 AND X`, `DELETE FROM ri WHERE b = 99 AND X`,
+  `DELETE FROM ri WHERE X BETWEEN 1 AND 2` and `UPDATE ri SET a = 1 WHERE b = 10 OR X` give
+  "integer overflow".
+- `UPDATE ti SET a = 1 WHERE b = 1 OR X` and `DELETE FROM ti WHERE X OR 1` change no row.
+- `UPDATE ri SET a = 1 WHERE (X OR 1) AND b = 10` changes no value of `ri`, then
+  `UPDATE ri SET a = 5 WHERE 1 = 1 AND b = 20` gives `(1, 10)`, `(5, 20)`, and
+  `DELETE FROM ri WHERE 1 AND b = 20` leaves `(1, 10)`.
+- `UPDATE ri SET a = 1 WHERE 9223372036854775807 + 1 < 0 AND X` changes no row.
+`UPDATE` with `FROM`:
+- `UPDATE t SET a = 1 FROM u WHERE X`, `UPDATE t SET a = 1 FROM s WHERE X`,
+  `UPDATE r SET a = 1 FROM u WHERE X`, `UPDATE r SET a = 1 FROM s WHERE X`,
+  `UPDATE ri SET a = 1 FROM s WHERE X`, `UPDATE r SET a = 1 FROM s WHERE X AND 1 = 2`,
+  `UPDATE r SET a = 1 FROM s WHERE r.a = s.c AND X` and `UPDATE r SET a = 1 FROM s WHERE NOT X`
+  give "integer overflow", and `r` keeps `(1, 10)`, `(2, 20)`.
+- `UPDATE r SET a = 1 FROM s WHERE 1 = 2 AND X` and `UPDATE t SET a = 1 FROM s WHERE 1 = 2 AND X`
+  change no row, and `UPDATE r SET a = 1 FROM s WHERE X OR 1` gives `(1, 10)`, `(1, 20)`.
+- With a constant in place of a column, as in a `SELECT` (the section `propagation`):
+  `UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 7))`, the same
+  with `r.b` in place of `s.c`, and `SELECT a FROM r, s WHERE c = 7 AND
+  abs(-9223372036854775807 - (c = 7))` give "integer overflow".
+The plain `SELECT 1 FROM d, d WHERE d.a < 0` gives "ambiguous column name: d.a", and
+`SELECT 1 FROM d, d WHERE changes() < 0` gives no row.
+
+The engine follows this for a `SELECT` on one table or more, and for an `UPDATE` and a `DELETE`.
+On one table with no index the order of the terms is known (the section `where_terms`). On each
+other plan, `fixed_terms` gives the terms with no column, or none left after `propagation` in a
+`SELECT`, and `Compute::before_rows` computes them one time before the rows, in their order: an
+error is the error of the statement, and a term that is false keeps no row. When they are true,
+`Compute::holds_terms` computes the other terms for each row, so a term such as `X OR 1` is not
+computed again with each operand. `constant_term` leaves out a term with `changes()`, on each
+plan. Before ticket #231 a table with an index computed these terms only for each row, so a
+table with no row gave no row, and `count(*)` gave 0. Before ticket #251 the same was so for two
+tables or more (but for a term with a column of `propagation`), for an `UPDATE` with `FROM`, and
+for an `UPDATE` and a `DELETE` on a table with an index (but for a `WHERE` that reads nothing of a
+row and is false with no error, since finding 3 of the review of ticket #218).
+The work limit (ticket #218): a `SELECT` and an `UPDATE` with `FROM` count their row
+combinations before these terms (`Limits::count`), also when a term is false. Then a term that
+is false reads no row, and adds no unit for a row. Each row that a statement reads is one unit,
+and the operators of the terms before the rows are counted one time. The unit test
+`constant_where_term_is_computed_one_time_on_each_plan` in `src/lib.rs` has the numbers.
+In a subquery, `fixed_terms` counts a column of the query around it as a constant, on one table
+or more, so its term comes before the rows of the subquery, for each row of the query around it.
+Before finding 2 of the review of ticket #231, `SELECT (SELECT 1 FROM t WHERE o.x + X) FROM o` and
+the same with `ti` gave `NULL`, and before ticket #251 so did
+`SELECT (SELECT 1 FROM t, u WHERE s.c + X) FROM s`. The unit test
 `term_with_a_column_of_the_query_around_is_computed_before_the_rows` has the statements above.
 Known differences, measured here on 2 Dec 2026 with the same statements:
 - An error here where SQLite gives a value, because a term with an overflow that is a real
   number in SQLite has no value here: `SELECT a FROM ti WHERE 9223372036854775807 + 1 < 0 AND X`
   and the same on `t` give "integer overflow" here, and so do
   `SELECT a FROM ri WHERE 9223372036854775807 + 1 > 0 AND b = 10` and
-  `... b = 10 AND 9223372036854775807 + 1 > 0`, where SQLite gives `1`.
+  `... b = 10 AND 9223372036854775807 + 1 > 0`, where SQLite gives `1`. The same on two tables
+  and in an `UPDATE` (ticket #251): `SELECT a FROM r, s WHERE a = c AND 9223372036854775807 + 1 <
+  0 AND X` and `UPDATE ri SET a = 1 WHERE 9223372036854775807 + 1 < 0 AND X` give
+  "integer overflow" here, where SQLite gives no row and changes no row.
 - An error here where SQLite gives no row: `SELECT a FROM ri WHERE (SELECT 0) AND (SELECT X)`.
   A table with an index computes each operand of the `WHERE` for each row (`Compute::holds`).
-- On two tables or more, a term with no column is computed before the rows only with a column of
-  `propagation`, as before ticket #231. So `SELECT t.a FROM t, ti WHERE X` gives no row here,
-  where SQLite gives "integer overflow": a value where SQLite gives an error. With rows each row
-  computes it: `SELECT ri.a FROM ri, r WHERE ri.b = r.b AND X` gives "integer overflow" here
-  too. The unit test `engine_time_counts_the_script` of `server/src/lib.rs` needs the engine to
-  read the 100,000 row combinations of `SELECT 1 FROM d, d, d, d, d WHERE 0`, and SQLite reads
-  none, so that test changes with the rule for two tables.
 - `SELECT x FROM o WHERE x IN (SELECT a FROM ti WHERE X1)` gives "no such column: o.x" here:
   this engine has no column of the query around in an `IN (SELECT ...)`.
 - `SELECT (SELECT 1 FROM ri WHERE b = 10 OR X1) FROM o` gives "integer overflow" here, where
   SQLite gives `1`: a table with an index computes each operand of the `OR` (`Compute::holds`).
-- A `DELETE` and an `UPDATE` on a table with an index compute each term for each row:
-  `DELETE FROM ti WHERE X`, `DELETE FROM ta WHERE a = 1 AND X` and `UPDATE ti SET a = 1 WHERE X`
-  remove and change no row here, a value where SQLite gives "integer overflow".
-  `UPDATE t SET a = 1 WHERE X` gives "integer overflow" here, and a `DELETE` on a table with no
-  index follows the section `where_terms`.
+  So does `DELETE FROM ri WHERE b = 10 OR X` on `ri` with the one row `(1, 10)`, where SQLite
+  gives no error. On the rows `(1, 10)` and `(2, 20)`, SQLite gives "integer overflow" for
+  `UPDATE ri SET a = 1 WHERE b = 10 OR X`, as here.
 - A `HAVING` computes each operand: `SELECT a FROM r GROUP BY a HAVING X OR 1` gives "integer
   overflow" here.
+- An `UPDATE` with `FROM` puts no constant in place of a column here (no `propagation`), and
+  SQLite does: `UPDATE r SET a = 1 FROM s WHERE s.c = 7 AND abs(-9223372036854775807 - (s.c = 7))`
+  and the same with `r.b` change no row here, a value where SQLite gives "integer overflow". That
+  term reads a column, so it is not a term of ticket #251, and it was so before it.
 
 ## always
 
@@ -2393,7 +2459,9 @@ decision of ticket #114. It is not measured, because SQLite gives no such error.
 
 Since ticket #219 the `WHERE` of a `DELETE` on a table with no index and no `INTEGER PRIMARY
 KEY` computes its terms in the order of SQLite: the section `where_terms`. A `DELETE` puts no
-constant in place of a column there, as a `SELECT` does.
+constant in place of a column there, as a `SELECT` does. Since ticket #251 a `DELETE` and an
+`UPDATE` on each other table compute the terms with no column one time before the rows: the
+section `constant_term`.
 
 ## create
 

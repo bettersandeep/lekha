@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::changes::Failed;
 use super::conflict::{self, Draft, Place, Rule, entry};
 use super::tables::{Entry, Slot, Table, from_at, store};
-use super::target::{decisions, rowid_order};
+use super::target::{Before, before, decisions, rowid_order};
 use super::tree::Tree;
 use super::value::Cell;
 use super::{Compute, Limits, Parser, is_keyword};
@@ -294,8 +294,26 @@ pub(super) fn update(
     compute.changes = limits.changes;
     compute.work = Some(work);
     if !picked.is_empty() {
+        // The terms of the `WHERE` with no column are computed one time before the rows, after
+        // the count of the row combinations above: their error is the error of the statement,
+        // and when one is false the statement reads no row. Section `constant_term` of
+        // `docs/sqlite-measurements.md`.
+        let mut others = None;
+        let mut reads = true;
+        if let Some(filter) = choice.filter {
+            match before(&mut compute, tree, filter)? {
+                Before::NoRow => reads = false,
+                Before::Terms(terms) => others = Some(terms),
+                Before::Whole => {}
+            }
+        }
+        let places = if reads {
+            rowid_order(&compute, table)?
+        } else {
+            Vec::new()
+        };
         let mut updates = Vec::new();
-        for place in rowid_order(&compute, table)? {
+        for place in places {
             let mut found: Option<Vec<Cell>> = None;
             let mut at_row = vec![0; picked.len()];
             let mut more = picked.iter().all(|from| !from.rows.is_empty());
@@ -306,9 +324,10 @@ pub(super) fn update(
                 for (from, index) in picked.iter().zip(&at_row) {
                     compute.row.extend_from_slice(&from.rows[*index]);
                 }
-                let keep = match choice.filter {
-                    Some(filter) => compute.holds(filter)?,
-                    None => true,
+                let keep = match (choice.filter, &others) {
+                    (Some(_), Some(terms)) => compute.holds_terms(terms)?,
+                    (Some(filter), None) => compute.holds(filter)?,
+                    (None, _) => true,
                 };
                 if keep {
                     let row = assign(&mut compute, tree, table, &assigned)?;

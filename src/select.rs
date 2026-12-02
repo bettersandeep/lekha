@@ -22,6 +22,7 @@ mod index;
 mod keywords;
 mod limit;
 mod order;
+mod read;
 mod remove;
 mod rules;
 mod subquery;

@@ -512,7 +512,9 @@ const TABLES_205: [(&str, &str); 14] = [
     ("INSERT INTO xx VALUES (3, 1), (1, 2), (2, 3), (1, 4)", ""),
     ("CREATE TABLE m(id INTEGER PRIMARY KEY, b INTEGER)", ""),
     ("INSERT INTO m VALUES (3, 3), (1, 1), (2, 2)", ""),
-    ("SELECT id FROM q", "5 | 2 | 9 | -3 | 7 | 0"),
+    // Ticket #209: with no `LIMIT` too, the order of the key, as in SQLite 3.46.1. Section
+    // `mod read` of `docs/sqlite-measurements.md`, file `.yt/changed.sql`.
+    ("SELECT id FROM q", "-3 | 0 | 2 | 5 | 7 | 9"),
 ];
 
 /// Checks each statement against its result, on the tables of `TABLES_205`.

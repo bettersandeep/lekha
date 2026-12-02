@@ -22,6 +22,7 @@ use super::group::Grouping;
 use super::index::{self, Index, NewKeys};
 use super::limit::{Cut, Limit};
 use super::order::{self, Order, Top};
+use super::read::{self, Reads};
 use super::subquery;
 use super::transaction::{Transaction, Undo};
 use super::tree::Tree;
@@ -58,6 +59,10 @@ pub struct Table {
     pub(super) rows: Vec<Vec<Cell>>,
     /// The indexes of the table, in the order of their `CREATE INDEX`.
     pub(super) indexes: Vec<Index>,
+    /// True after a `CREATE INDEX` on the table with a `DESC` column, also after its `DROP
+    /// INDEX`: no measurement of the module `read` has such an index, so the engine reads the
+    /// table in the order of no index. A `ROLLBACK` gives back the value of the `BEGIN`.
+    pub(super) descending: bool,
 }
 
 /// One table of a `FROM`.
@@ -805,6 +810,7 @@ pub(super) fn create(
         keys: HashSet::new(),
         rows: Vec::new(),
         indexes: Vec::new(),
+        descending: false,
     });
     transaction.record(Undo::CreateTable);
     Ok(())
@@ -1110,10 +1116,16 @@ pub(super) struct Plan<'a> {
     distinct: bool,
     /// The number of result columns.
     width: usize,
+    /// How the engine reads the rows in the order of SQLite, or `None` when it does not know
+    /// that order: `same_order`, and `index_read` in the module `read`.
+    reads: Option<Reads>,
     /// The rows of each table of `picked` in the order of its `INTEGER PRIMARY KEY`, of
-    /// `key_order`. The first run with a `LIMIT` makes it, and each other run of a subquery
+    /// `key_order`. The first run with `Reads::Own` makes it, and each other run of a subquery
     /// reads it: the tables do not change while the statement runs.
     keyed: OnceCell<Vec<Option<Vec<usize>>>>,
+    /// The rows of the one table in the order of its index, for `Reads::Index`, as `keyed`.
+    /// `None` inside when the column has a text value: `index_order` in the module `read`.
+    indexed: OnceCell<Option<Vec<usize>>>,
 }
 
 impl<'a> Plan<'a> {
@@ -1143,7 +1155,9 @@ impl<'a> Plan<'a> {
                 limit,
                 distinct: false,
                 width,
+                reads: None,
                 keyed: OnceCell::new(),
+                indexed: OnceCell::new(),
             });
         };
         let end = parser.tokens.len();
@@ -1205,6 +1219,14 @@ impl<'a> Plan<'a> {
             Some(grouping) => grouping.resolve(tree, &items, &order.hidden)?,
             None => order::no_aggregates(tree, &order.hidden)?,
         }
+        // The order of SQLite, when the engine knows it. A table with an index: only in a
+        // `SELECT` with no groups, no `DISTINCT` and no sort, the forms of the measurements.
+        let plain = grouping.is_none() && !distinct && order.terms.is_empty();
+        let reads = match &picked[..] {
+            _ if same_order(&picked, filter.is_some()) => Some(Reads::Own),
+            [table] if plain => read::index_read(table, tree, filter),
+            _ => None,
+        };
         Ok(Plan {
             parser,
             picked: Some(picked),
@@ -1216,7 +1238,9 @@ impl<'a> Plan<'a> {
             limit,
             distinct,
             width,
+            reads,
             keyed: OnceCell::new(),
+            indexed: OnceCell::new(),
         })
     }
 
@@ -1232,6 +1256,16 @@ impl<'a> Plan<'a> {
             orders.push(key_order(table)?);
         }
         Ok(self.keyed.get_or_init(|| orders))
+    }
+
+    /// The rows of `table` in the order of its index on `column`, as `index_order` in the
+    /// module `read` gives them. The sort is made in the first run only, as in `key_orders`.
+    fn index_order(&self, table: &Table, column: usize) -> Result<Option<&[usize]>, Error> {
+        if let Some(order) = self.indexed.get() {
+            return Ok(order.as_deref());
+        }
+        let order = read::index_order(table, column)?;
+        Ok(self.indexed.get_or_init(|| order).as_deref())
     }
 
     /// The one row of a `SELECT` without `FROM`, when its `HAVING` and its `LIMIT` keep it.
@@ -1323,15 +1357,50 @@ impl<'a> Plan<'a> {
         if cut.is_some_and(Cut::no_row) {
             return Ok(Vec::new());
         }
-        // With a `LIMIT`, the engine reads a table with an `INTEGER PRIMARY KEY` in the order
-        // of the key, as SQLite does: `keyed` has the rows of each such table in that order.
-        let keyed: &[Option<Vec<usize>>] = match cut {
-            Some(_) => self.key_orders(picked)?,
-            None => &[],
+        // A table with no row makes the product 0, also when the product of the other tables
+        // does not fit the type. That SELECT reads no row combination, so no limit stops it.
+        // The check is before the sorts of `key_orders` and `index_order`, so a statement that
+        // the limit stops sorts no row.
+        let mut more = !picked.iter().any(|table| table.rows.is_empty());
+        if more {
+            // `None` is a product that does not fit the type. `Limits::count` has the rule
+            // for it.
+            let combinations = picked.iter().try_fold(1u64, |product, table| {
+                product.checked_mul(u64::try_from(table.rows.len()).ok()?)
+            });
+            compute.count(combinations)?;
+        }
+        // The order in which the engine reads the rows of each table: the order of SQLite when
+        // `reads` knows it, also with no `LIMIT`, and the order of the inserts if not. A table
+        // with an `INTEGER PRIMARY KEY` comes in the order of the key, and a table with an
+        // index in the forms of `index_read`. `known`: the engine and SQLite read the row
+        // combinations in the same order. With no `LIMIT`, a `SELECT` with groups, `DISTINCT`
+        // or a sort keeps the rule of before ticket #209: only a table with no key and no
+        // index is in a known order. Sections `same_order` and `mod read`.
+        let plain = self.grouping.is_none() && !self.distinct && self.order.terms.is_empty();
+        let reads = match self.reads {
+            Some(Reads::Own) if cut.is_none() && !plain => {
+                let inserts = picked.iter().all(|table| table.primary_key.is_none());
+                inserts.then_some(Reads::Own)
+            }
+            reads => reads,
         };
-        // `known`: the engine and SQLite read the row combinations in the same order.
+        let orders: Option<Vec<Option<&[usize]>>> = match reads {
+            Some(Reads::Own) => {
+                let keyed = self.key_orders(picked)?;
+                Some(keyed.iter().map(Option::as_deref).collect())
+            }
+            Some(Reads::Index(column)) => match picked.first() {
+                Some(table) => self
+                    .index_order(table, column)?
+                    .map(|order| vec![Some(order)]),
+                None => None,
+            },
+            None => None,
+        };
+        let known = orders.is_some();
+        let orders = orders.unwrap_or_default();
         // `inserted` is the rule of before ticket #205, for a `SELECT` with no `LIMIT`.
-        let known = same_order(picked, self.filter.is_some(), cut.is_some());
         let inserted = insert_order(picked);
         let by = self.grouping.as_ref().is_some_and(Grouping::by);
         // The order of the groups of SQLite, for a `LIMIT` on them. `keys` are the columns of
@@ -1400,17 +1469,6 @@ impl<'a> Plan<'a> {
             enough,
         };
         compute.aggregates = Some(Vec::new());
-        // A table with no row makes the product 0, also when the product of the other tables
-        // does not fit the type. That SELECT reads no row combination, so no limit stops it.
-        let mut more = !picked.iter().any(|table| table.rows.is_empty());
-        if more {
-            // `None` is a product that does not fit the type. `Limits::count` has the rule
-            // for it.
-            let combinations = picked.iter().try_fold(1u64, |product, table| {
-                product.checked_mul(u64::try_from(table.rows.len()).ok()?)
-            });
-            compute.count(combinations)?;
-        }
         // The terms of the `WHERE` that each row computes, in the order of SQLite, when the
         // engine knows that order: `compute::where_terms`. The terms with no column are computed
         // one time before the rows, also for a table with no row, as SQLite does.
@@ -1457,7 +1515,7 @@ impl<'a> Plan<'a> {
         while more && !rows.full() {
             compute.row.clear();
             for (number, (table, index)) in picked.iter().zip(&at).enumerate() {
-                let index = match keyed.get(number) {
+                let index = match orders.get(number) {
                     Some(Some(order)) => order[*index],
                     _ => *index,
                 };
@@ -1600,14 +1658,13 @@ fn fix(compute: &mut Compute, tree: &Tree<'_>, picked: &[&Table], fixed: &[compu
 }
 
 /// True when the engine and SQLite 3.46.1 read the row combinations of these tables in the
-/// same order. SQL does not promise it: it is measured. No table has an index. One table
-/// comes in the order of its inserts, or of its `INTEGER PRIMARY KEY`: the engine reads it
-/// so only with `key_order`. Two tables or more come with the first one as the outer loop,
-/// when no `WHERE` is there (`filtered`): with one, SQLite picks the order of the loops.
-/// Measurements: `docs/sqlite-measurements.md`, section `same_order`.
-fn same_order(picked: &[&Table], filtered: bool, key_order: bool) -> bool {
-    let read =
-        |table: &&Table| table.indexes.is_empty() && (key_order || table.primary_key.is_none());
+/// same order with `Reads::Own`. SQL does not promise it: it is measured. No table has an index.
+/// A table comes in the order of its inserts, or of its `INTEGER PRIMARY KEY` (`key_order`).
+/// Two tables or more come with the first one as the outer loop, when no `WHERE` is there
+/// (`filtered`): with one, SQLite picks the order of the loops. A table with an index: the
+/// module `read`. Measurements: `docs/sqlite-measurements.md`, section `same_order`.
+fn same_order(picked: &[&Table], filtered: bool) -> bool {
+    let read = |table: &&Table| table.indexes.is_empty();
     picked.iter().all(read) && (picked.len() == 1 || !filtered)
 }
 

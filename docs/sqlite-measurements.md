@@ -4067,7 +4067,9 @@ On `CREATE TABLE q(id INTEGER PRIMARY KEY, v INTEGER)` with the inserts `(5, 1)`
 
 Here: with a `LIMIT`, `Plan::run` reads such a table in the order of `key_order`. With no
 `LIMIT` it reads it in the order of the inserts, as before the ticket, and the rule of the
-section `first` for a subquery with no `LIMIT` did not change.
+section `first` for a subquery with no `LIMIT` did not change. Since ticket #209 a `SELECT`
+with no `GROUP BY`, no `DISTINCT` and no `ORDER BY` reads it in the order of the key with no
+`LIMIT` too, the rows of `k0 full` and `p0 full` of the section `mod read`.
 
 The second review of the pull request found that a correlated subquery runs its plan once for
 each row of the query around it, and that `Plan::run` sorted each table with a key again in
@@ -4083,8 +4085,9 @@ each run. Measured with `yt sqlite` on SQLite 3.46.1, file `.yt/cs.sql`, its fir
 - `SELECT o.id FROM p AS o WHERE EXISTS (SELECT 1 FROM p AS i WHERE i.id < o.id LIMIT 1
   OFFSET 1)` gives `2, 3`.
 
-The outer query has no `LIMIT`, so the engine reads `o` in the order of the inserts, the rule
-above, and gives these rows in another order. File `.yt/cs2.sql`, its first line at
+The outer query has no `LIMIT`, so the engine read `o` in the order of the inserts, the rule
+above, and gave these rows in another order. Since ticket #209 it reads `o` in the order of
+the key, the section `mod read`. File `.yt/cs2.sql`, its first line at
 2026-11-30 18:20:39 UTC, has the four statements with `ORDER BY o.id` at the end of the outer
 query, and SQLite gives the same rows in the same order.
 
@@ -4295,7 +4298,9 @@ table if not: the planner of SQLite picks it. One table shows both: on `CREATE T
 WHERE b > 1 LIMIT 1` gives `(1, 2)`, `SELECT b FROM xx ORDER BY a LIMIT 1` gives `2`, and
 `SELECT a, count(*) FROM xx GROUP BY a LIMIT 1` gives `(1, 2)`.
 The engine does not copy the planner, so a table with an index stays the error of the
-section `mod limit` in each form, also in the forms that follow one order above.
+section `mod limit` in each form, also in the forms that follow one order above. Ticket #209
+found a rule for one shape of table, an `INTEGER PRIMARY KEY` and one index on its other
+column: the section `mod read`. The tables here have no primary key, and they stay the error.
 
 ### The rows that an offset removes
 
@@ -4336,6 +4341,293 @@ only. The tests `result_row_limit_holds_before_the_cut_of_a_limit` and
 `top_holds_the_first_rows_of_the_sort_and_no_other_row` hold it. Outside this bound: one
 entry for each group, the set of a `DISTINCT`, and each row before the cut in the forms
 where the order is not sure, where the limit of row combinations is the bound.
+
+## mod read
+
+In `src/select/read.rs` (`index_read`, `rule`, `index_order`), with `Plan::run` in
+`src/select/tables.rs` and `create_index` in `src/select/index.rs`. Ticket #209. Measured on
+SQLite 3.46.1 with `yt sqlite`, on 2 Dec 2026. No document of SQLite promises
+these orders: each rule is from the measurements and the plans of `EXPLAIN QUERY PLAN`, and is
+true for SQLite 3.46.1 only.
+
+The question: in which order does SQLite give the rows of one table with an
+`INTEGER PRIMARY KEY` and one index on one column, in a `SELECT` with no `ORDER BY`? The
+section `same_order` found no one rule for a table with an index. This section takes one shape
+of table and finds a rule for each form of the `WHERE`.
+
+### The plans
+
+File `.yt/eqp.sql`, its first line `strftime` at 2026-12-02 03:14:19 UTC, on
+`u(id INTEGER PRIMARY KEY, v INTEGER)` with `CREATE INDEX uv ON u(v)`, and
+`w(id INTEGER PRIMARY KEY, v INTEGER, x INTEGER)` with `CREATE INDEX wv ON w(v)`:
+- `SELECT * FROM u`, `SELECT id, v FROM u`, `SELECT id FROM u` and `SELECT v FROM u`, also
+  with a `LIMIT`: `SCAN u`, the table in the order of the key.
+- `WHERE id > 3`, `id = 3`, `id IN (1, 5, 3)`, `id BETWEEN 2 AND 9`:
+  `SEARCH u USING INTEGER PRIMARY KEY (rowid>?)`, `(rowid=?)`, `(rowid>? AND rowid<?)`.
+- `WHERE v > 3`, `v = 3`, `v < 3`, `v IN (1, 5, 3)`, `v BETWEEN 2 AND 9`, `v IS NULL`,
+  `v IS NOT NULL`, `3 < v`: `SEARCH u USING COVERING INDEX uv (v>?)`, `(v=?)`, `(v<?)`,
+  `(v>? AND v<?)`. `IS NULL` is `(v=?)`, and `IS NOT NULL` is `(v>?)`.
+- `WHERE v <> 3`, `v + 0 > 3`, `id + 0 > 3`: `SCAN u`.
+- `WHERE v > 3 AND id > 2`: `SEARCH u USING INTEGER PRIMARY KEY (rowid>?)`.
+  `WHERE v = 3 AND id > 2`: `SEARCH u USING COVERING INDEX uv (v=? AND rowid>?)`.
+  `WHERE v > 3 AND id = 2`: `(rowid=?)`. `WHERE v > 3 OR id = 2`: `MULTI-INDEX OR`.
+- `SELECT * FROM w`: `SCAN w`, but `SELECT id, v FROM w`: `SCAN w USING COVERING INDEX wv`, the
+  order of the index. `SELECT * FROM w WHERE v > 3`: `SEARCH w USING INDEX wv (v>?)`.
+
+File `.yt/eqp2.sql`, 2026-12-02 03:16:49 UTC, the same `u`, `d` with `CREATE INDEX dv ON
+d(v DESC)`, `q` with `CREATE UNIQUE INDEX qv ON q(v)`, and `w`:
+- `v > 3 AND v < 9 AND id > 2` and `v BETWEEN 3 AND 9 AND id > 2`:
+  `SEARCH u USING COVERING INDEX uv (v>? AND v<?)`. `v > 3 AND id > 2 AND id < 9`,
+  `v BETWEEN 3 AND 9 AND id BETWEEN 2 AND 9`: `INTEGER PRIMARY KEY (rowid>? AND rowid<?)`.
+- `v IN (1, 2) AND id > 2`: `(v=? AND rowid>?)`. `v IN (1, 2) AND id IN (3, 4)` and
+  `v > 3 AND id IN (3, 4)`: `(rowid=?)`. `v < 3 AND id < 2`, `v >= 3 AND id <= 2`:
+  `(rowid<?)`.
+- `v > -3`, `v > 2.5`, `(v > 3)`, `v > 3 AND 1`, `v IS 3`, `v = 1 OR v = 2`: the index.
+  `+v > 3`, `NOT v > 3`, `v IS NOT 3`, `v NOT IN (1, 2)`, `v NOT BETWEEN 1 AND 2`, `v > id`:
+  `SCAN u`. `v > '3'`, `v > NULL`, `v > abs(-3)`, `v > (SELECT 3)` use the index too, and the
+  engine has no rule for them.
+- `d`: `SELECT * FROM d WHERE v > 3`: `SEARCH d USING COVERING INDEX dv (v>?)`, an index in the
+  order `v DESC`. `q`: `v = 3 AND id > 2` is `(v=?)` with no `rowid`, unlike `uv`.
+- `SELECT id, v FROM w WHERE v > 3 AND id > 2`: `SEARCH w USING COVERING INDEX wv (v>?)`, but
+  `SELECT * FROM w` with the same `WHERE`: `INTEGER PRIMARY KEY (rowid>?)`. With a third column
+  the plan depends on the result columns.
+- `SELECT DISTINCT v FROM u`, `GROUP BY v`, `ORDER BY v`: `SCAN u USING COVERING INDEX uv`.
+  `SELECT max(v) FROM u`: `SEARCH u USING COVERING INDEX uv`.
+
+File `.yt/eqp3.sql`, 2026-12-02 03:23:06 UTC, gives the plan of each form of the generated
+tables below, with one column and both columns, and of the `IN` lists of 8, 16, 32 and 64
+values. Files `.yt/eqp4.sql` (03:27:39) and `.yt/eqp5.sql` (03:28:06) have two `IN` lists:
+- `v IN (1, 2)` with `id IN` of 2 to 4 values: `(rowid=?)`. With 5, 6, 7, 8, 12 and 16 values:
+  `COVERING INDEX uv (v=? AND rowid=?)`.
+- `v IN` 3 values with `id IN` 8 values: the index. `v IN` 4 values and 8 values with `id IN`
+  8 values: the key. `v IN` 8 values with `id IN` 2 or 3 values: the key. `v IN` 7 and `id IN`
+  7 or 8, `v IN` 8 and `id IN` 7: the key. `v IN (1)` and `v IN (1, 1)` with `id IN` 8 values:
+  the index.
+- The planner counts the elements of the list, not the values: `v IN (1, 1, 1, 1, 1, 1, 1, 2)`
+  with `id IN` 8 values is the key, and `v IN (1, 2)` with `id IN (1, 1, 1, 1, 1, 1, 1, 1)` is
+  the index.
+- `v IN` 16 values with `id IN (1, 2)`: the key. `v IN (1, 2)` with `id IN` 32 values: the
+  index. `v > 2` or `v BETWEEN 1 AND 4` with `id IN` of 8, 16 and 32 values: the key.
+  `v IN` of 8, 16 and 32 values with `id > 3`: the index.
+
+### The generated tables
+
+Two files, each 400 rounds. `yt sqlite` has no loop, so a trigger on `INSERT INTO seed` fills
+the tables for each seed `s` of 1 to 400, and a trigger for each shape writes a row of
+`r(s, shape, got, want, alt)`:
+- `cnt(x)` has the rows 1 to 12, and a table has `1 + (s * 7) % 12` rows, `x` 1 to that.
+- `id = (x * 37 + s * 13) % 41 - 5`, so the keys are not in the order of the inserts.
+- `v` is NULL when `(x + s) % 8 = 0`, the real number `(x + s) % 7 + 0.5` when
+  `(x + 2 * s) % 9 = 0`, and `(x * x + s * x) % 7` if not. Many rows have equal `v`.
+- `u(id INTEGER PRIMARY KEY, v INTEGER)` with `CREATE INDEX uv ON u(v)` gets these rows in the
+  order of `x`. `p` gets the same rows and has no index.
+- Each shape runs two times: "cut", with `LIMIT 1 + s % 5 OFFSET (s / 5) % 4`, and "full", with
+  `LIMIT -1`, which is all the rows. `got` is `group_concat(id || ':' || quote(v), ' ')` of the
+  statement inside a subquery, `want` of the statement with the `ORDER BY` of the rule, and
+  `alt` of the other order. "Key" is `ORDER BY id`, "index" is `ORDER BY v, id`, which puts NULL
+  first.
+
+File `.yt/m1.sql` gives the counts below. It ran after `.yt/eqp2.sql` (03:16:49 UTC) and
+before `.yt/eqp3.sql` (03:23:06 UTC), and `count(*)` of `r` is 25,600, 400 values of `s`.
+The time line of its output is not in the notes of this run. The constants of the shapes: `a = s % 5`,
+`b = (s * 3) % 25 - 5`, `c = s % 3`, `e = s % 7`, `k = s % 11`, and the lists
+`V = (s % 7, (s + 3) % 7, (s * 2) % 7)` (3 values) and
+`K = ((s * 5) % 41 - 5, (s * 3) % 41 - 5, (s * 7 + 1) % 41 - 5, (s + 9) % 41 - 5)` (4 values).
+"rule" is the number of the 400 tables where `got` is `want`, "other" where it is `alt`, and
+"cut" and "full" are the two runs.
+
+| Shape | Statement | Rule | cut: rule / other / no row | full: rule / other / no row |
+|---|---|---|---|---|
+| k0 | `SELECT id, v FROM u` | key | 400 / 86 / 47 | 400 / 50 / 0 |
+| k1 | `... FROM u WHERE id > b` | key | 400 / 142 / 93 | 400 / 94 / 26 |
+| k2 | `... WHERE id < b` | key | 400 / 288 / 231 | 400 / 249 / 121 |
+| k3 | `... WHERE id BETWEEN k - 4 AND k + 14` | key | 400 / 178 / 113 | 400 / 145 / 55 |
+| k4 | `... WHERE id IN K` | key | 400 / 380 / 332 | 400 / 370 / 220 |
+| i1 | `... WHERE v > a` | index | 400 / 243 / 145 | 400 / 196 / 45 |
+| i2 | `... WHERE v < a + 2` | index | 400 / 209 / 139 | 400 / 184 / 34 |
+| i3 | `... WHERE v >= a AND v <= a + 3` | index | 400 / 247 / 154 | 400 / 205 / 40 |
+| i4 | `... WHERE v BETWEEN c AND c + 3` | index | 400 / 232 / 137 | 400 / 194 / 32 |
+| i5 | `... WHERE v IN V` | index | 400 / 317 / 243 | 400 / 302 / 131 |
+| i6 | `... WHERE v = e` (`alt`: `id DESC`) | key | 400 / 363 / 339 | 400 / 336 / 248 |
+| i7 | `... WHERE v IS NULL` (`alt`: `id DESC`) | key | 400 / 376 / 316 | 400 / 350 / 100 |
+| i8 | `... WHERE v IS NOT NULL` | index | 400 / 108 / 61 | 400 / 78 / 0 |
+| m1 | `... WHERE v > a AND id > b` | key | 400 / 288 / 207 | 400 / 245 / 91 |
+| m2 | `... WHERE v BETWEEN c AND c + 3 AND id > b` | index | 400 / 299 / 215 | 400 / 254 / 75 |
+| m3 | `... WHERE v IN V AND id > b` | index | 400 / 353 / 287 | 400 / 337 / 178 |
+| m4 | `... WHERE v > a AND id BETWEEN k - 4 AND k + 14` | key | 400 / 341 / 258 | 400 / 303 / 123 |
+| m5 | `... WHERE v > a AND id IN K` | key | 400 / 397 / 368 | 400 / 394 / 292 |
+| m6 | `... WHERE v IN V AND id IN K` | key | 400 / 397 / 382 | 400 / 397 / 337 |
+| m7 | `... WHERE v BETWEEN c AND c + 3 AND id BETWEEN k - 4 AND k + 14` | key | 400 / 332 / 255 | 400 / 311 / 117 |
+| m8 | `... WHERE v < a + 2 AND id < b` | key | 400 / 356 / 298 | 400 / 338 / 181 |
+| m9 | `... WHERE v = e AND id > b` (`alt`: `id DESC`) | key | 400 / 378 / 359 | 400 / 362 / 282 |
+| m10 | `... WHERE v IN V AND id BETWEEN k - 4 AND k + 14` | index | 400 / 376 / 324 | 400 / 359 / 206 |
+| m11 | `... WHERE v BETWEEN c AND c + 3 AND id < b` | index | 400 / 370 / 315 | 400 / 364 / 184 |
+| c1 | `SELECT v FROM u` | key | 400 / 89 / 47 | 400 / 50 / 0 |
+| c2 | `SELECT id FROM u` | key | 400 / 86 / 47 | 400 / 50 / 0 |
+| c3 | `SELECT v FROM u WHERE v > a` | index | 400 / 250 / 145 | 400 / 196 / 45 |
+| c4 | `SELECT id FROM u WHERE v > a` | index | 400 / 243 / 145 | 400 / 196 / 45 |
+| n1 | `SELECT id, v FROM u WHERE v + 0 > a` | key | 400 / 243 / 145 | 400 / 196 / 45 |
+| p0 | `SELECT id, v FROM p` | key | 400 / 86 / 47 | 400 / 50 / 0 |
+| p1 | `SELECT id, v FROM p WHERE v > a` | key | 400 / 243 / 145 | 400 / 196 / 45 |
+| p2 | `SELECT id, v FROM p WHERE id > b` | key | 400 / 142 / 93 | 400 / 94 / 26 |
+
+File `.yt/m2.sql`, its first line at 2026-12-02 03:26:16 UTC, the same tables and constants,
+`K6`: `K` and two more values `(s * 11) % 41 - 5`, `(s * 2 + 4) % 41 - 5`, and
+`V4`: `V` and `(s * 5 + 1) % 7`. `w(v INTEGER, id INTEGER PRIMARY KEY)` with
+`CREATE INDEX wv ON w(v)` has the key second, and the rows of `u` inserted `ORDER BY v DESC`.
+`count(*)` of `r` is 13,600, 400 values of `s`.
+
+| Shape | Statement | Rule | cut: rule / other / no row | full: rule / other / no row |
+|---|---|---|---|---|
+| x1 | `... FROM u WHERE v BETWEEN c AND c + 3 AND id IN K6` | key | 400 / 395 / 355 | 400 / 392 / 249 |
+| x2 | `... WHERE v IS NOT NULL AND id > b` | key | 400 / 174 / 111 | 400 / 128 / 27 |
+| x3 | `... WHERE v IS NOT NULL AND id BETWEEN k - 4 AND k + 14` | key | 400 / 216 / 139 | 400 / 181 / 59 |
+| x4 | `... WHERE v IS NOT NULL AND id IN K` | key | 400 / 383 / 339 | 400 / 376 / 232 |
+| x5 | `... WHERE v > a AND id > k - 4 AND id < k + 14` | key | 400 / 354 / 270 | 400 / 322 / 138 |
+| x6 | `... WHERE v > c AND v < c + 4 AND id > b` | index | 400 / 331 / 243 | 400 / 300 / 98 |
+| x7 | `... WHERE a < v AND b < id` | key | 400 / 288 / 207 | 400 / 245 / 91 |
+| x8 | `... WHERE v >= a AND id <= b` | key | 400 / 349 / 283 | 400 / 327 / 173 |
+| x9 | `... WHERE v IS NULL AND id > b - 20` (`alt`: `id DESC`) | key | 400 / 377 / 317 | 400 / 351 / 102 |
+| x10 | `... WHERE v = e AND id IN K6` (`alt`: `id DESC`) | key | 400 / 399 / 395 | 400 / 398 / 368 |
+| x11 | `... WHERE v = e AND id BETWEEN k - 4 AND k + 14` (`alt`: `id DESC`) | key | 400 / 392 / 370 | 400 / 384 / 304 |
+| x12 | `... WHERE v IN V4 AND id < b + 10` | index | 400 / 339 / 284 | 400 / 325 / 171 |
+| x13 | `... WHERE a < v` | index | 400 / 243 / 145 | 400 / 196 / 45 |
+| x14 | `... WHERE v <= a + 1` | index | 400 / 213 / 140 | 400 / 189 / 35 |
+| x15 | `SELECT id, v FROM w` | key | 400 / 86 / 47 | 400 / 50 / 0 |
+| x16 | `SELECT id, v FROM w WHERE v > a` | index | 400 / 243 / 145 | 400 / 196 / 45 |
+| x17 | `SELECT id, v FROM w WHERE v > a AND id > b` | key | 400 / 288 / 207 | 400 / 245 / 91 |
+
+The review of the pull request (round 1) found that no row measurement above had an `IN` list
+of more than 6 elements, while the engine follows the rule up to 8. File `.yt/m3.sql`, its
+first line at 2026-12-02 04:08:44 UTC, the same `u` and constants, has lists of 5, 7 and 8
+elements: `V5` is `V4` and `s % 7 + 0.5`, `V7` is `V5` and `(s + 2) % 7 + 0.5`,
+`(s * 3 + 4) % 7`, `V8` is `V7` and `(s + 5) % 7`, `K2` is the first 2 values of `K`, `K5` the
+first 5 of `K6`, `K7` is `K6` and `(s * 13 + 2) % 41 - 5`, `K8` is `K7` and
+`(s * 17 + 3) % 41 - 5`. `count(*)` of `r` is 8,800, 400 values of `s`, and no row has
+`got` other than `want`.
+
+| Shape | Statement | Rule | cut: rule / other / no row | full: rule / other / no row |
+|---|---|---|---|---|
+| y1 | `... FROM u WHERE v IN V8` | index | 400 / 215 / 139 | 400 / 181 / 36 |
+| y2 | `... WHERE v IN V5` | index | 400 / 272 / 208 | 400 / 244 / 96 |
+| y3 | `... WHERE v IN V7 AND id > b` | index | 400 / 295 / 215 | 400 / 261 / 78 |
+| y4 | `... WHERE id IN K8` | key | 400 / 360 / 286 | 400 / 332 / 141 |
+| y5 | `... WHERE v > a AND id IN K8` | key | 400 / 387 / 348 | 400 / 380 / 234 |
+| y6 | `... WHERE v IN V8 AND id IN K8` | key | 400 / 386 / 341 | 400 / 382 / 237 |
+| y7 | `... WHERE v IN V8 AND id IN K5` | key | 400 / 392 / 356 | 400 / 391 / 265 |
+| y8 | `... WHERE v IN V5 AND id IN K5` | key | 400 / 395 / 368 | 400 / 394 / 296 |
+| y9 | `... WHERE v IN V7 AND id IN K7` | key | 400 / 391 / 353 | 400 / 389 / 255 |
+| y10 | `... WHERE v IN V4 AND id IN K2` | key | 400 / 399 / 388 | 400 / 399 / 358 |
+| y11 | `... WHERE v IN V8 AND id BETWEEN k - 4 AND k + 14` | index | 400 / 337 / 265 | 400 / 305 / 119 |
+
+The plans of the same file, with literals: `v IN` 8 and 5 values,
+`SEARCH u USING COVERING INDEX uv (v=?)`. `v IN` 7 values with `id > 3`, `(v=? AND rowid>?)`.
+`v IN` 8 values with `id BETWEEN 1 AND 19`, `(v=? AND rowid>? AND rowid<?)`. `id IN` 8 values,
+alone and with `v > 1`, and the two lists of y6 to y10: `SEARCH u USING INTEGER PRIMARY KEY
+(rowid=?)`.
+
+"no row" counts the tables where the statement gives no row, which is equal to each order, so
+"other" holds them too. Each shape follows its rule on each of the 400 tables, with and without
+the cut, and "other" is below 400 in each line: each shape tells the two orders apart on some
+tables.
+
+### The rule
+
+On the terms of the `WHERE` on each of the two columns: no term, one `=` (`IS NULL` is one),
+one `IN` list with `n` elements, or a range with one end (`>`, `>=`, `<`, `<=`,
+`IS NOT NULL`) or two (`BETWEEN`, or one lower and one upper end):
+- No term on the index column, or one `=` on it, or one `=` on the key: the order of the key.
+- A range or an `IN` list on the index column and no term on the key: the order of the index.
+- An `IN` list on the key with a range on the index: the key. An `IN` list on the index with a
+  range on the key: the index.
+- Two ranges: the key, except a one-end range on the key with a two-end range on the index,
+  which is the index.
+- Two `IN` lists: the key when the key list has as many elements as the index list or fewer.
+
+The engine follows the rule for `IN` lists of up to 8 elements, the longest list of the
+row measurements of a rule (`.yt/m3.sql`). The forms with no rule here: two `IN` lists where the key list is
+longer (`.yt/eqp4.sql` has the key for some and the index for others), an `IN` list above 8
+elements, two lower or two upper ends on one column, an `=` next to a range on one column,
+`IS NULL` or `IS NOT NULL` on the key, `<>`, `OR`, `NOT`, a term with an expression of a
+column, a term with a text, a NULL, a function or a subquery, and a term that names no column
+or two columns.
+
+### The literal tables
+
+File `.yt/lit.sql`, its first line at 2026-12-02 03:30:55 UTC, with no subquery around the
+statement, on `t(id INTEGER PRIMARY KEY, v INTEGER)`, `CREATE INDEX tv ON t(v)`, and the
+inserts `(86, 15)`, `(2, 48)`, `(56, 7)`, `(4, 26)`, `(54, 32)`, `(7, NULL)`, `(31, 26)`,
+`(-5, 2.5)`, `(19, 48)`, `(60, 7)`, the rows of the ticket and five more. `p` has the same
+rows and no index. The tests in `src/select/read/tests.rs` hold each result. Some of them:
+- `SELECT id FROM t LIMIT 3` gives `-5, 2, 4`, the key.
+- `SELECT id, v FROM t WHERE v > 23 LIMIT 3` gives `(4, 26)`, `(31, 26)`, `(54, 32)`, the
+  index: `SEARCH t USING COVERING INDEX tv (v>?)`.
+- `SELECT * FROM t WHERE v = 26` gives `(4, 26)`, `(31, 26)`.
+- `SELECT * FROM t WHERE v > 10 AND id > 3` gives the key, `4, 19, 31, 54, 86`:
+  `SEARCH t USING INTEGER PRIMARY KEY (rowid>?)`.
+- `SELECT * FROM t WHERE v BETWEEN 7 AND 48 AND id > 3` gives the index,
+  `56, 60, 86, 4, 31, 54, 19`: `SEARCH t USING COVERING INDEX tv (v>? AND v<?)`.
+- `SELECT * FROM t WHERE v IN (48, 26, 7) AND id IN (31, 2, 19)` gives `2, 19, 31`:
+  `INTEGER PRIMARY KEY (rowid=?)`.
+- `SELECT id FROM t WHERE v IN (2, 4) AND id IN (1, 2, 3, 4, 5)`:
+  `COVERING INDEX tv (v=? AND rowid=?)`.
+- `SELECT DISTINCT v FROM t LIMIT 3` and `SELECT v, count(*) FROM t GROUP BY v LIMIT 2` read
+  the index: `SCAN t USING COVERING INDEX tv`. The engine has no rule for them.
+- `d` with `CREATE INDEX dv ON d(v DESC)` and the rows of `t`: `SELECT id FROM d WHERE v > 10`
+  gives `2, 19, 54, 4, 31, 86`, the order `v DESC`.
+- `w(id INTEGER PRIMARY KEY, v INTEGER, x INTEGER)` with `CREATE INDEX wv ON w(v)`:
+  `SELECT id, v FROM w` gives the order of the index, `SCAN w USING COVERING INDEX wv`.
+- `q` with `CREATE UNIQUE INDEX qv ON q(v)` and `(5, 30)`, `(3, 10)`, `(9, 20)`, `(1, NULL)`:
+  `SELECT id FROM q WHERE v > 5` gives `3, 9, 5`.
+
+Here: `index_read` gives `Reads::Index` or `Reads::Own` for a table with two columns, an
+`INTEGER PRIMARY KEY`, and one index on its other column, which is `INTEGER`, with no `UNIQUE`
+and no `DESC`, in a `SELECT` with no `GROUP BY`, no aggregate function, no `DISTINCT` and no
+`ORDER BY`. Each term of the `WHERE` is one of `term`: a comparison, `BETWEEN` or `IN` with
+number literals, also negative ones, `IS NULL` or `IS NOT NULL`. In each other form it gives
+`None`, and a cut between two rows stays the error of the
+section `mod limit`. `Table::descending` is true after a `CREATE INDEX` with a `DESC` column,
+and stays true after `DROP INDEX`: the engine has no list of the indexes of a table by name,
+so a later index on the table gives no rule. A `ROLLBACK` gives back the value of each table
+at the `BEGIN` (`Transaction::descending`, from the review of the pull request, round 1).
+File `.yt/rb.sql`, its first line at 2026-12-02 04:08:52 UTC, on `t` of the literal tables
+with no index: `BEGIN`, `CREATE INDEX td ON t(v DESC)`, then `SELECT id FROM t WHERE v > 10`
+gives `2, 19, 54, 4, 31, 86` (`SEARCH t USING COVERING INDEX td (v>?)`). After `ROLLBACK` and
+`CREATE INDEX tv ON t(v)` the same statement gives `86, 4, 31, 54, 2, 19`
+(`COVERING INDEX tv (v>?)`), and `SELECT id, v FROM t WHERE v > 23 LIMIT 3` gives `(4, 26)`,
+`(31, 26)`, `(54, 32)`. The test `rollback_of_an_index_with_desc_clears_its_mark` holds it. With `Reads::Index`, `index_order` sorts the rows
+by the value of the column, NULL first, and by the key for equal values. A column with a text
+value gives no order. With `Reads::Own` and no `LIMIT`, in a `SELECT` with no `GROUP BY`, no
+`DISTINCT` and no `ORDER BY`, `Plan::run` reads such a table, and each table with an
+`INTEGER PRIMARY KEY` and no index, in the order of the key. A `SELECT` with one of the three
+and no `LIMIT` keeps the order of before the ticket: the tests of the groups hold it.
+
+### The rows that change
+
+File `.yt/changed.sql`, its first line at 2026-12-02 03:35:20 UTC: on the table `q` of the
+section `same_order`, `SELECT id FROM q` gives `-3, 0, 2, 5, 7, 9` (`SCAN q`), and on
+`p(pk INTEGER PRIMARY KEY, a INTEGER)` with the inserts `(1, 10)`, then `(2, NULL)`,
+`(-3, 30)`, `SELECT * FROM p` gives `(-3, 30)`, `(1, 10)`, `(2, NULL)`. Before the ticket the
+engine gave both in the order of the inserts, with no `LIMIT`. The tests
+`primary_key_value_of_another_row_is_an_error` and the table `TABLES_205` of
+`src/select/limit/tests.rs` hold the order of SQLite now.
+
+### The probe
+
+File `.yt/probe.sql`, its first line at 2026-12-02 03:36:41 UTC, 400 cases: for `s` of 1 to
+400, `t(id INTEGER PRIMARY KEY, v INTEGER)`, with `CREATE INDEX tv ON t(v)` when `s` is even,
+and `3 + s % 8` rows, `id = (x * 37 + s * 13) % 101`, `v` NULL when `(x + s) % 9 = 0` and
+`(x * x * 7 + s * x) % 50` if not. The statement is `SELECT id, v FROM t <where> LIMIT
+1 + s % 4 OFFSET (s / 3) % 3`, and `(s / 2) % 10` picks the `WHERE` of ten: none, `v > c1`,
+`id > c2`, `v < c1 + 10`, `v > c1 AND id > c2`, `v BETWEEN c1 AND c1 + 20`,
+`id BETWEEN c2 AND c2 + 40`, `v IN (c1, c1 + 3, c1 + 7, c1 + 13)`, `v + 0 > c1` and
+`v <> c1`, with `c1 = s % 40` and `c2 = (s * 7) % 90`. A test that is not in the code ran the
+same 400 statements on the engine, with the constants as literals:
+- With the call of `index_read` switched off, which is the rule of before the ticket for these
+  statements with a `LIMIT`: 279 the rows of SQLite in its order, 116 the error of the cut, 5 the rows of
+  SQLite in another order, and 0 other rows.
+- After the code: 373 the rows of SQLite in its order, 27 the error, 0 in another order, and 0
+  other rows. The 27 errors are on tables with the index, with `v + 0 > c1` or `v <> c1`.
 
 ## Grouping::directions
 

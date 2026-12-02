@@ -6,9 +6,9 @@
 //! A value that is no integer is the error "datatype mismatch", as in SQLite. A text value
 //! is an error here, and SQLite reads a number in it.
 //! The cut is after the sort. SQL does not promise each order of the rows: the engine follows
-//! SQLite 3.46.1 where `same_order` in the module `tables` is true, and if not, a cut between
-//! two rows whose order is not sure is an error.
-//! Measurements: `docs/sqlite-measurements.md`, sections `mod limit` and `same_order`.
+//! SQLite 3.46.1 where `same_order` in the module `tables` or the module `read` gives its order,
+//! and if not, a cut between two rows whose order is not sure is an error.
+//! Measurements: `docs/sqlite-measurements.md`, sections `mod limit`, `same_order`, `mod read`.
 
 use super::order::{Term, sure};
 use super::tree::Id;

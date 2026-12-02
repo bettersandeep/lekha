@@ -23,6 +23,10 @@ pub struct Transaction {
     /// The undo log of the open transaction: one entry for each change since its `BEGIN`, in
     /// the order of the changes. `None` when no transaction is open.
     log: Option<Vec<Undo>>,
+    /// `Table::descending` of each table at the `BEGIN`, in the order of the tables. The log has
+    /// no entry for it, so `roll_back` puts these values back after the log. Ticket #209,
+    /// section `mod read` of `docs/sqlite-measurements.md`.
+    descending: Vec<bool>,
 }
 
 /// What undoes one change of the stored data.
@@ -129,6 +133,7 @@ pub(super) fn run(
             ));
         }
         transaction.log = Some(Vec::new());
+        transaction.descending = tables.iter().map(|table| table.descending).collect();
         return Ok(());
     }
     if !transaction.is_open() {
@@ -137,6 +142,7 @@ pub(super) fn run(
     };
     if commit {
         transaction.log = None;
+        transaction.descending = Vec::new();
         return Ok(());
     }
     roll_back(tables, transaction)
@@ -157,6 +163,15 @@ pub(super) fn roll_back(
     let log = transaction.log.take().unwrap_or_default();
     for undo in log.into_iter().rev() {
         apply(tables, undo);
+    }
+    // The log gave back the tables of the `BEGIN`, in their order, so each one gets its
+    // `descending` of then. A `CREATE INDEX` with `DESC` inside the transaction sets it, and the
+    // undo of that index does not clear it.
+    let descending = std::mem::take(&mut transaction.descending);
+    if descending.len() == tables.len() {
+        for (table, was) in tables.iter_mut().zip(descending) {
+            table.descending = was;
+        }
     }
     Ok(())
 }

@@ -2,7 +2,8 @@
 //!
 //! The syntax is from https://www.sqlite.org/lang_createindex.html.
 //! The engine keeps the name, the table and the columns of an index. It does not use an index
-//! to find rows, so an index changes the result of no `SELECT`.
+//! to find rows, so an index changes the rows of no `SELECT`. It changes their order: the module
+//! `read` reads a table in the order of its index where SQLite does.
 //! A unique index also keeps the key of each row of its table, so the check of a new row is
 //! one lookup and does not read the rows.
 //! Measurements: `docs/sqlite-measurements.md`, sections `mod index`, `Index`, `NewKeys::check`
@@ -178,12 +179,11 @@ pub(super) fn create_index(
     }
     parser.pos += 1;
     let mut names = Vec::new();
+    let mut descending = false;
     loop {
         names.push(parser.name()?);
-        // The order of an index column changes no result, so it is not kept.
-        if !parser.keyword("ASC") {
-            parser.keyword("DESC");
-        }
+        // A `DESC` marks the table: the module `read` reads it in the order of no index.
+        descending |= !parser.keyword("ASC") && parser.keyword("DESC");
         match parser.peek() {
             Some(Token::Comma) => parser.pos += 1,
             Some(Token::RightParen) => break,
@@ -246,6 +246,7 @@ pub(super) fn create_index(
         }
         index.unique = Some(keys);
     }
+    table.descending |= descending;
     table.indexes.push(index);
     transaction.record(Undo::CreateIndex { table: at });
     Ok(())

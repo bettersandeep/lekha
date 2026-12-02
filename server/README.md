@@ -62,7 +62,7 @@ Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval
 ```
 
 The page compiles two WebAssembly modules, lekha and SQLite, so the policy has `'wasm-unsafe-eval'`.
-On the host `lekha.bettersandeep.com`, the page sends "Run on the Raspberry Pi" to `/query` of the same server.
+On the host `lekha.bettersandeep.com`, the page sends "Ask the Pi" to `/query` of the same server.
 `/health` and `/query` do not change.
 
 ## Routes

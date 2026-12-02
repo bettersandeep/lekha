@@ -233,15 +233,6 @@ async function ask() {
   show(reply.answer, timeNote("the Raspberry Pi", reply.engine, "request", reply.ms));
 }
 
-// On the Pi, each button says where it runs the script.
-if (ON_PI) {
-  document.getElementById("run").textContent = "Run in your browser";
-  document.getElementById("pi").textContent = "Run on the Raspberry Pi";
-  document.querySelector(".buttons + .hint").textContent =
-    "This page comes from the Raspberry Pi. \"Run on the Raspberry Pi\" sends the script to it. \"Run in your browser\" runs it on your device, and then in real SQLite too, to compare.";
-  const lead = document.querySelector(".lead");
-  lead.textContent = lead.textContent.replace('for "Run"', 'for "Run in your browser"').replace('"Ask the Pi"', '"Run on the Raspberry Pi"');
-}
 document.getElementById("run").addEventListener("click", run);
 document.getElementById("pi").addEventListener("click", ask);
 sql.addEventListener("keydown", (event) => {

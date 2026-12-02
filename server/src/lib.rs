@@ -1515,7 +1515,7 @@ mod tests {
         assert_eq!(
             between(PAGE_HTML, "<p class=\"lead\">", "</p>")[0],
             "Type SQL and get an answer, with no install. A Raspberry Pi&nbsp;5 with 8&nbsp;GB in \
-             the project owner's home serves this page and runs each script, and each answer \
+             my home serves this page and runs each script, and each answer \
              shows how long the engine took. lekha gives the same answer as SQLite, and when it \
              cannot answer, it says so and never&nbsp;guesses."
         );
@@ -1523,8 +1523,8 @@ mod tests {
         assert_eq!(
             between(site, "<p class=\"lead\">", "</p>")[0],
             "Type SQL and get an answer, with no install. The engine runs in two places: in your \
-             browser for \"Run\", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB in the project \
-             owner's home, which serves each \"Ask the Pi\". Each answer shows how long the \
+             browser for \"Run\", and on a Raspberry Pi&nbsp;5 with 8&nbsp;GB in my \
+             home, which serves each \"Ask the Pi\". Each answer shows how long the \
              engine took. lekha gives the same answer as SQLite, and when it cannot answer, it \
              says so and never&nbsp;guesses."
         );

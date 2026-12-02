@@ -4,7 +4,7 @@ The demo site of lekha.
 It has three parts: the playground page, the score map and the history of the score.
 That is their order in `index.html`, after the header: the section "Try it", the score map, and "How the score grew".
 The order in the file is the order for a screen reader and for the keyboard.
-The lead of the header says that a person can type SQL and get an answer with no install, and names the two places where the engine runs: in the browser for "Run", and on a Raspberry Pi 5 with 8 GB in the project owner's home, which serves each "Ask the Pi".
+The lead of the header says that a person can type SQL and get an answer with no install, and names the two places where the engine runs: in the browser for "Run", and on a Raspberry Pi 5 with 8 GB in my home, which serves each "Ask the Pi".
 It says that each answer shows how long the engine took, and that the engine gives the same answer as SQLite or says that it cannot answer, and never guesses.
 A line after the lead says that AI coding agents wrote the code, and links to the picture of the factory named yantra.
 Then the score line. It leads with SQLite's whole test suite: the records that pass, of all records, and the percent with 2 decimals, in 618 of its 622 files, from `fullsuite.json`.
@@ -184,7 +184,7 @@ The title of a day is a link only when `post` starts with `https://github.com/qo
 
 The page runs a SQL script in the real engine, in the browser, with "Run".
 The engine is `lekha.wasm`.
-"Ask the Pi" runs the same script on the server of `server/`, on a Raspberry Pi 5 with 8 GB in the project owner's home.
+"Ask the Pi" runs the same script on the server of `server/`, on a Raspberry Pi 5 with 8 GB in my home.
 The page uses no other server, no script of a different site, no font from the network and no tracking.
 
 A script is one statement, or more statements with a `;` between them. One `;` after the last statement is allowed.

@@ -34,7 +34,7 @@ lekha gives the same answer as SQLite, and when it cannot answer, it says so. It
 | 🧪 **SQLite's own test suite** | **5,799,930 of 5,899,831** records give SQLite's answer (**98.31%**) |
 | 🎲 **Random SQL, run on lekha and on SQLite** | **4,736 of 16,000** statements give the same result, including all 2,000 write statements. **0 wrong answers.** lekha refuses the rest with a clear error |
 | 🙈 **Test files that no agent ever saw** | **20,024 of 20,024** records, 0 wrong values |
-| 🍓 **Where it runs** | in your browser (WebAssembly), and on a Raspberry Pi 5 in the owner's home |
+| 🍓 **Where it runs** | in your browser (WebAssembly), and on a Raspberry Pi 5 in my home |
 | ⚡ **Speed** | slower than SQLite today: 1.5 to 23 times on the same scripts (see below) |
 | 🦀 **Code** | Rust, no dependencies, MIT licence |
 
@@ -1080,7 +1080,7 @@ The box holds a script: one statement, or more with a `;` between them. On load,
 The list "Examples that work" has 10 examples, each with a short name: tables, `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`, `CROSS JOIN`, a subquery, `CASE`, the rules of NULL and of division, and `ROLLBACK`.
 The list "Not built yet" has three scripts that give an error today. A result says how many rows it has.
 The button "Run" runs the script in the engine in the browser, on a new database.
-The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi 5 with 8 GB in the project owner's home.
+The button "Ask the Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi 5 with 8 GB in my home.
 The two have the same limits, `lekha::PUBLIC_LIMITS`: 100,000 row combinations, 1,000 rows and 1,000,000 work units for one run, and nothing is kept after a run.
 The result then says that the answer came from the Raspberry Pi, the time of the engine from the header `Server-Timing`, and how many milliseconds the whole request took. Without the header, it says only the time of the whole request.
 After "Run", the result has the time of the engine in the browser in the same form.

@@ -31,3 +31,8 @@ if [ -f journey.json ]; then
   cp journey.json dist/
 fi
 cp wasm/target/wasm32-unknown-unknown/release/lekha_wasm.wasm dist/lekha.wasm
+# Real SQLite for the comparison on the page: vendor/sql.js/README.md has the version and the sums.
+if [ -d vendor/sql.js ]; then
+  mkdir -p dist/vendor/sql.js
+  cp vendor/sql.js/sql-wasm.js vendor/sql.js/sql-wasm.wasm dist/vendor/sql.js/
+fi

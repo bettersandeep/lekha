@@ -205,6 +205,7 @@ async function run() {
   if (number !== newest) return false;
   const engine = typeof answer.engineMs === "number" ? answer.engineMs.toFixed(1) : null;
   show(answer, timeNote("your browser", engine, "run", ms));
+  compare(sql.value, answer, number);
   return true;
 }
 
@@ -672,3 +673,263 @@ Promise.all(
     if (!(await run())) break;
   }
 })();
+
+
+// ---- The comparison with real SQLite, in the browser ----
+// sql.js is SQLite 3.45.2 compiled to WebAssembly, in vendor/sql.js/ (pinned, with its sums in its README).
+// After each "Run", the page runs the same script in a new SQLite database, shows its answer, says whether
+// it is the same as lekha's, compares the two engine times, and shows how each engine ran the last statement.
+// One decimal for a time or a ratio of the comparison, the step of the clock of the browser.
+const oneDecimal = (x) => (Math.round(x * 10) / 10).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+let sqliteReady = null;
+function loadSqlite() {
+  if (sqliteReady === null) {
+    sqliteReady = new Promise((resolve, reject) => {
+      const tag = document.createElement("script");
+      tag.src = "vendor/sql.js/sql-wasm.js";
+      tag.onload = () => window.initSqlJs({ locateFile: (file) => `vendor/sql.js/${file}` }).then(resolve, reject);
+      tag.onerror = () => reject(new Error("sql.js did not load"));
+      document.head.append(tag);
+    });
+  }
+  return sqliteReady;
+}
+
+// Splits a script at each ; that is not inside a quoted text. Empty statements are dropped.
+function statements(text) {
+  const out = [];
+  let current = "";
+  let quote = null;
+  for (const char of text) {
+    if (quote !== null) {
+      if (char === quote) quote = null;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+    } else if (char === ";") {
+      if (current.trim() !== "") out.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (current.trim() !== "") out.push(current.trim());
+  return out;
+}
+
+// Runs the script in a new SQLite database, one statement at a time, as lekha does.
+// Returns { ok, rows } or { ok: false, error, at } with the rows of the last statement, and the time of the statements.
+function runSqlite(SQL, text) {
+  const parts = statements(text);
+  const db = new SQL.Database();
+  let rows = [];
+  let ms = 0;
+  try {
+    for (let i = 0; i < parts.length; i++) {
+      const start = performance.now();
+      let result;
+      try {
+        result = db.exec(parts[i]);
+      } catch (error) {
+        return { ok: false, error: `statement ${i + 1}: ${error.message}`, ms };
+      }
+      ms += performance.now() - start;
+      rows = result.length === 0 ? [] : result[result.length - 1].values;
+    }
+    return { ok: true, rows: rows.map((row) => row.map((value) => (value === null ? null : String(value)))), ms };
+  } finally {
+    db.close();
+  }
+}
+
+// SQLite's plan of the last statement, after the statements before it ran in a new database.
+// Each line of EXPLAIN QUERY PLAN is put in plain words; the raw line stays next to it.
+function sqlitePlan(SQL, text) {
+  const parts = statements(text);
+  if (parts.length === 0) return [];
+  const last = parts[parts.length - 1];
+  if (!/^\s*(SELECT|WITH|UPDATE|DELETE|INSERT|REPLACE)\b/i.test(last)) return [];
+  const db = new SQL.Database();
+  try {
+    for (const part of parts.slice(0, -1)) {
+      try {
+        db.exec(part);
+      } catch {
+        return [];
+      }
+    }
+    const result = db.exec(`EXPLAIN QUERY PLAN ${last}`);
+    return result.length === 0 ? [] : result[0].values.map((row) => String(row[3]));
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+function plainStep(detail) {
+  let m;
+  if ((m = /^SEARCH (\S+)(?: AS \S+)? USING INTEGER PRIMARY KEY/.exec(detail))) return `finds the rows of ${m[1]} by its key, without reading the others`;
+  if ((m = /^SEARCH (\S+)(?: AS \S+)? USING (?:COVERING )?INDEX (\S+)/.exec(detail))) return `finds the rows of ${m[1]} with the index ${m[2]}, without reading the others`;
+  if ((m = /^SCAN (\S+)(?: AS \S+)? USING (?:COVERING )?INDEX (\S+)/.exec(detail))) return `reads all rows of ${m[1]} in the order of the index ${m[2]}`;
+  if ((m = /^SCAN (CONSTANT ROW)/.exec(detail))) return "computes the values, with no table";
+  if ((m = /^SCAN (\S+)/.exec(detail))) return `reads every row of ${m[1]}`;
+  if (/TEMP B-TREE FOR ORDER BY/.test(detail)) return "sorts the result";
+  if (/TEMP B-TREE FOR GROUP BY/.test(detail)) return "sorts the rows to make the groups";
+  if (/TEMP B-TREE FOR DISTINCT/.test(detail)) return "removes the rows that are the same";
+  if (/SUBQUERY/.test(detail)) return "runs a subquery";
+  if (/COMPOUND/.test(detail)) return "joins the results of the parts";
+  return detail.toLowerCase();
+}
+
+// The same value in both engines: numbers are compared as numbers, so 2 and 2.0 are the same.
+function sameValue(a, b) {
+  if (a === null || b === null) return a === b;
+  const x = Number(a);
+  const y = Number(b);
+  if (a.trim() !== "" && b.trim() !== "" && !Number.isNaN(x) && !Number.isNaN(y)) return Math.abs(x - y) <= 1e-9 * Math.max(1, Math.abs(x), Math.abs(y));
+  return a === b;
+}
+function sameRows(a, b) {
+  return a.length === b.length && a.every((row, i) => row.length === b[i].length && row.every((v, j) => sameValue(v, b[i][j])));
+}
+function key(row) {
+  return JSON.stringify(row.map((v) => (v === null ? null : Number.isNaN(Number(v)) ? v : Number(v))));
+}
+
+function verdictOf(lekha, sqlite, ordered) {
+  if (!lekha.ok && !sqlite.ok) return ["same", "Same as SQLite: both engines give an error."];
+  if (!lekha.ok) return ["unsupported", "lekha does not support this yet, and says so. SQLite answers it."];
+  if (!sqlite.ok) return ["different", "Different: SQLite gives an error, and lekha gives an answer."];
+  if (sameRows(lekha.rows, sqlite.rows)) return ["same", "Same answer as SQLite."];
+  if (!ordered && lekha.rows.length === sqlite.rows.length) {
+    const a = lekha.rows.map(key).sort();
+    const b = sqlite.rows.map(key).sort();
+    if (a.every((k, i) => k === b[i])) return ["same", "Same rows as SQLite, in another order. With no ORDER BY, SQL allows any order."];
+  }
+  return ["different", "Different from SQLite."];
+}
+
+function table(rows) {
+  const t = document.createElement("table");
+  for (const row of rows) {
+    const tr = t.insertRow();
+    for (const value of row) {
+      const td = tr.insertCell();
+      td.textContent = value ?? "NULL";
+      if (value === null) td.className = "null";
+    }
+  }
+  return t;
+}
+
+function bar(name, ms, max, label) {
+  const line = document.createElement("div");
+  line.className = "bar";
+  const who = document.createElement("span");
+  who.className = "who";
+  who.textContent = name;
+  const track = document.createElement("span");
+  track.className = "track";
+  const fill = document.createElement("span");
+  fill.className = `fill ${name === "lekha" ? "lekha" : "sqlite"}`;
+  fill.style.width = `${max > 0 ? Math.max(2, (100 * ms) / max) : 2}%`;
+  track.append(fill);
+  const time = document.createElement("span");
+  time.className = "time";
+  time.textContent = label;
+  line.append(who, track, time);
+  return line;
+}
+
+async function compare(text, lekha, number) {
+  const panel = document.getElementById("compare");
+  let SQL;
+  try {
+    SQL = await loadSqlite();
+  } catch {
+    panel.hidden = true;
+    return;
+  }
+  if (number !== newest) return;
+  runSqlite(SQL, text); // The first run of a new module is slow, as for lekha: a warm-up with no time.
+  const sqlite = runSqlite(SQL, text);
+  const plan = sqlitePlan(SQL, text);
+  const parts = statements(text);
+  const last = parts.length > 0 ? parts[parts.length - 1] : "";
+  const ordered = /\bORDER\s+BY\b/i.test(last);
+
+  const [kind, words] = verdictOf(lekha, sqlite, ordered);
+  const verdict = document.getElementById("verdict");
+  verdict.className = `verdict ${kind}`;
+  verdict.textContent = (kind === "same" ? "✓ " : kind === "different" ? "✗ " : "• ") + words;
+
+  const side = [];
+  if (sqlite.ok) {
+    const count = document.createElement("p");
+    count.className = "count";
+    count.textContent = `SQLite: ${rowCount(sqlite.rows.length)}`;
+    side.push(count);
+    if (sqlite.rows.length > 0 && kind !== "same") side.push(table(sqlite.rows));
+  } else {
+    const error = document.createElement("p");
+    error.className = "error";
+    error.textContent = `SQLite: ${sqlite.error}`;
+    side.push(error);
+  }
+  document.getElementById("sqlite-result").replaceChildren(...side);
+
+  const bars = [];
+  if (typeof lekha.engineMs === "number" && sqlite.ok) {
+    const a = lekha.engineMs;
+    const b = sqlite.ms;
+    const max = Math.max(a, b);
+    const show1 = (ms) => (ms < 0.1 ? "under 0.1 ms" : `${oneDecimal(ms)} ms`);
+    bars.push(bar("lekha", a, max, show1(a)), bar("SQLite", b, max, show1(b)));
+    const line = document.createElement("p");
+    line.className = "hint";
+    if (a < 0.1 && b < 0.1) line.textContent = "Both took under 0.1 ms, too short for the clock of the browser. Try a bigger script.";
+    else if (a > b * 1.1) line.textContent = `SQLite was ${oneDecimal(a / Math.max(b, 0.05))} times faster on this script.`;
+    else if (b > a * 1.1) line.textContent = `lekha was ${oneDecimal(b / Math.max(a, 0.05))} times faster on this script.`;
+    else line.textContent = "About the same time.";
+    bars.push(line);
+  }
+  document.getElementById("bars").replaceChildren(...bars);
+
+  const plans = [];
+  const sqliteBox = document.createElement("div");
+  sqliteBox.className = "plan";
+  const h1 = document.createElement("p");
+  h1.className = "who";
+  h1.textContent = "SQLite";
+  sqliteBox.append(h1);
+  if (plan.length === 0) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = "No plan for this statement.";
+    sqliteBox.append(p);
+  } else {
+    const list = document.createElement("ol");
+    for (const detail of plan) {
+      const li = document.createElement("li");
+      li.textContent = plainStep(detail);
+      const raw = document.createElement("code");
+      raw.textContent = detail;
+      li.append(" ", raw);
+      list.append(li);
+    }
+    sqliteBox.append(list);
+  }
+  const lekhaBox = document.createElement("div");
+  lekhaBox.className = "plan";
+  const h2 = document.createElement("p");
+  h2.className = "who";
+  h2.textContent = "lekha";
+  const p2 = document.createElement("p");
+  p2.textContent = /\bFROM\b/i.test(last)
+    ? "reads the rows of each table of the statement one by one, and keeps the rows that the WHERE keeps. It does not use a key or an index to find rows yet, so where SQLite finds a few rows by its key, lekha reads them all."
+    : "computes the values, with no table.";
+  lekhaBox.append(h2, p2);
+  plans.push(lekhaBox, sqliteBox);
+  document.getElementById("plans").replaceChildren(...plans);
+  panel.hidden = false;
+}

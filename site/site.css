@@ -344,3 +344,97 @@ details > .scroll {
     margin-top: 12px;
   }
 }
+
+/* The comparison with real SQLite, below the result of "Run". */
+.note {
+  margin: 0.25rem 0 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-left: 4px solid var(--link);
+  background: var(--box);
+}
+.compare {
+  margin-top: 1rem;
+  padding: 0.75rem 1rem 0.25rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.compare h3 {
+  margin-top: 0.25rem;
+}
+.verdict {
+  font-weight: 600;
+  margin: 0.25rem 0 0.5rem;
+}
+.verdict.same {
+  color: #1a7f37;
+}
+.verdict.different {
+  color: var(--error);
+}
+.verdict.unsupported {
+  color: var(--dim);
+}
+.bars {
+  margin: 0.5rem 0;
+}
+.bar {
+  display: grid;
+  grid-template-columns: 4.5rem 1fr 6.5rem;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.25rem 0;
+}
+.bar .who {
+  font-weight: 600;
+}
+.bar .track {
+  height: 0.9rem;
+  background: var(--box);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.bar .fill {
+  display: block;
+  height: 100%;
+}
+.bar .fill.lekha {
+  background: var(--link);
+}
+.bar .fill.sqlite {
+  background: #8250df;
+}
+.bar .time {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.plans {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.5rem;
+}
+.plan {
+  padding: 0.5rem 0.75rem;
+  background: var(--box);
+  border-radius: 6px;
+}
+.plan .who {
+  font-weight: 600;
+  margin: 0 0 0.25rem;
+}
+.plan p,
+.plan ol {
+  margin: 0.25rem 0;
+}
+.plan code {
+  color: var(--dim);
+  font-size: 0.85em;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .verdict.same {
+    color: #3fb950;
+  }
+  :root:not([data-theme="light"]) .bar .fill.sqlite {
+    background: #a371f7;
+  }
+}

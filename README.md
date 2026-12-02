@@ -1,4 +1,11 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
+  <img src="docs/images/logo-light.png" width="240" alt="लेख, the logo of lekha: the Hindi word with a machine cursor">
+</picture>
+
 # lekha
+
+Say "laykh": लेख is Hindi for a piece of writing.
 
 **A SQL database written entirely by AI coding agents, and checked against real SQLite at every step.**
 

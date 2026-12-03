@@ -21,7 +21,7 @@ lekha gives the same answer as SQLite, and when it cannot answer, it says so. It
 <a href="#the-factory">How the agents built it</a>
 </p>
 
-<a href="https://bettersandeep.github.io/lekha/"><img src="docs/images/page.png" width="520" alt="The page: a key lookup gives the same answer as SQLite; lekha took 1.5 ms and SQLite 0.7 ms; SQLite found the row by its key, lekha read every row"></a>
+<a href="https://bettersandeep.github.io/lekha/"><img src="docs/images/page.png" width="520" alt="The page: a key lookup gives the same answer as SQLite; lekha took 1.0 ms and SQLite 0.7 ms; SQLite found the row by its key, and the text of lekha says when lekha uses a key or an index"></a>
 
 > [!NOTE]
 > lekha keeps all data in memory. Each run starts with an empty database, and nothing is saved.
@@ -1087,11 +1087,11 @@ The section "How the score grew" shows the score after each merged pull request,
 The box holds a script: one statement, or more with a `;` between them. On load, it holds a script with a table, `GROUP BY`, `ORDER BY` and `LIMIT`, and the page runs it.
 The list "Examples that work" has 10 examples, each with a short name: tables, `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`, `CROSS JOIN`, a subquery, `CASE`, the rules of NULL and of division, and `ROLLBACK`.
 The list "Not built yet" has three scripts that give an error today. A result says how many rows it has.
-The button "Run" runs the script in the engine in the browser, on a new database.
+The button "Run in your browser" runs the script in the engine in the browser, on a new database.
 The button "Run on the Raspberry Pi" sends the script with `POST` to `https://lekha.bettersandeep.com/query`, where `lekha-server` runs on a Raspberry Pi 5 with 8 GB in my home.
 The two have the same limits, `lekha::PUBLIC_LIMITS`: 100,000 row combinations, 1,000 rows and 1,000,000 work units for one run, and nothing is kept after a run.
 The result then says that the answer came from the Raspberry Pi, the time of the engine from the header `Server-Timing`, and how many milliseconds the whole request took. Without the header, it says only the time of the whole request.
-After "Run", the result has the time of the engine in the browser in the same form.
+After "Run in your browser", the result has the time of the engine in the browser in the same form.
 The score line leads with SQLite's whole test suite, from `tests/slt/fullsuite.txt`, and then gives the test files of this repo. It calls them records, and says what a record is. The whole suite links to the history of `tests/slt/fullsuite.txt`, which the runner measured, and the test files of this repo link to the commit of the build of the page.
 When the Pi gives no answer in 5 seconds, a status that is not 200, or text that is not the JSON of `server/README.md`, the page says that the Pi did not answer.
 A link with `?q=<sql>` runs in the browser only.

@@ -33,7 +33,7 @@ A new person needs these things one time. The order is the order of the work.
 2. Your own repository. `REPO` at the top of `yantra/runner.py` is `bettersandeep/lekha`.
    In a fork, change that line to your repository first. If you do not, the runner reads the tickets of the original and cannot push.
 3. The GitHub command line `gh`, from https://cli.github.com, and `gh auth login` with an account that can push branches, open pull requests and edit issues in the repository.
-   `runner.py run` stops when `gh auth status` fails. `runner.py check-ticket` needs a working `gh` too: it fails when `gh issue view` fails.
+   `runner.py check-ticket` and `runner.py run` stop when `gh auth status` fails.
 4. Claude Code, the command line `claude`, from https://claude.com/claude-code, with a login.
    The runner starts it headless, one time for each round of a ticket.
 5. A Qodo account, from https://www.qodo.ai, with these three parts:
@@ -308,7 +308,7 @@ It runs `tests/slt.rs` of the clone on 618 of the 622 files of SQLite's whole sq
 Four files of the suite are not in the list: `random/expr/slt_good_1.test`, `random/expr/slt_good_2.test`, `random/select/slt_good_1.test` and `random/select/slt_good_2.test`.
 They are the files that no agent sees: the check of `.claude/skills/unseen-check/` and the main session keep them for that.
 A container that runs the code of an agent never gets them, so the runner refuses a suite folder that has them.
-`yt check` does not run it. `yt fullsuite` runs it. `yt` is in `bin/` of the run directory (section "Logs"). Outside a run, use the Docker command below.
+`yt check` does not run it. `yt fullsuite` runs it.
 
 - The files are in the folder `slt-suite/` of the state directory, outside each clone, with their paths below `test/` of the source, for example `slt-suite/index/view/10/slt_good_0.test`.
   A person puts them there one time, from https://github.com/gregrahn/sqllogictest at commit `c93ac416f05635ff5cc490009add936d9753d01d`:
@@ -317,8 +317,8 @@ A container that runs the code of an agent never gets them, so the runner refuse
   git clone https://github.com/gregrahn/sqllogictest /tmp/sqllogictest
   git -C /tmp/sqllogictest checkout c93ac416f05635ff5cc490009add936d9753d01d
   awk '{print $2}' tests/slt/FULLSUITE.SHA256 | while read -r file; do
-    mkdir -p "${YANTRA_STATE:-$HOME/.local/state/yantra}"/slt-suite/"$(dirname "$file")"
-    cp /tmp/sqllogictest/test/"$file" "${YANTRA_STATE:-$HOME/.local/state/yantra}"/slt-suite/"$file"
+    mkdir -p ~/.local/state/yantra/slt-suite/"$(dirname "$file")"
+    cp /tmp/sqllogictest/test/"$file" ~/.local/state/yantra/slt-suite/"$file"
   done
   ```
 

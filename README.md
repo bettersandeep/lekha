@@ -102,7 +102,7 @@ From a terminal, with no install:
 curl --data-binary 'CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1),(2),(3); SELECT a FROM t WHERE a > 1' https://lekha.bettersandeep.com/query
 ```
 
-From the source, with Rust 1.96.1 (prints the score of each test file):
+From the source, with Rust 1.96.1 from rustup (prints the score of each test file). The first `cargo` command needs a network: rustup gets the toolchain, rustfmt and clippy of `rust-toolchain.toml`.
 
 ```
 git clone https://github.com/bettersandeep/lekha && cd lekha
@@ -833,6 +833,7 @@ Each page shows the time of the engine and the time of the whole request or run,
 ### The command line
 
 The binary `lekha` is the command line of the engine. It uses only the public items `Database`, `Value` and `VERSION` of the crate.
+Build and run it from the repo: `cargo run --release --locked -- run < input.sql`, or `cargo build --release --locked` and then `target/release/lekha run < input.sql`.
 
 - `lekha` and `lekha --version` print `lekha <version>`.
 - `lekha run` reads SQL from its standard input and writes each result to its standard output, in the protocol below.
@@ -1095,4 +1096,4 @@ After "Run", the result has the time of the engine in the browser in the same fo
 The score line leads with SQLite's whole test suite, from `tests/slt/fullsuite.txt`, and then gives the test files of this repo. It calls them records, and says what a record is. The whole suite links to the history of `tests/slt/fullsuite.txt`, which the runner measured, and the test files of this repo link to the commit of the build of the page.
 When the Pi gives no answer in 5 seconds, a status that is not 200, or text that is not the JSON of `server/README.md`, the page says that the Pi did not answer.
 A link with `?q=<sql>` runs in the browser only.
-The address is the constant `PI_URL` in `site/site.js`.
+The host is the constant `PI_HOST` in `site/site.js`, and `PI_URL` and `PI_SQLITE_URL` are made from it.

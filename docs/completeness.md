@@ -1,6 +1,7 @@
 # How complete is lekha, against SQLite's whole test suite
 
 Measured on 30 Nov 2026, on the engine at commit `9a79383`.
+The current total is in `tests/slt/fullsuite.txt`, which the runner checks on each ticket: 5,799,930 of 5,899,831 (98.31%) on 3 Dec 2026, at commit `dc696ca`.
 
 SQLite's sqllogictest suite has 622 test files in 14 parts, 1.1 GB in total.
 This file is the measure for 618 of them, with the harness that makes the score.
@@ -93,12 +94,12 @@ A record with a different result and no failed statement before it would be a wr
 ## How to repeat it
 
 1. Put the 618 files of `tests/slt/FULLSUITE.SHA256` in a folder, with their paths below `test/` of the source, for example `<folder>/select1.test`.
-   Check them with `sha256sum -c tests/slt/FULLSUITE.SHA256` in that folder.
+   Check them in that folder with `sha256sum -c <repo>/tests/slt/FULLSUITE.SHA256`, where `<repo>` is the path of this repo.
 2. In the repo, run `SLT_DIR=<folder> SLT_BASELINE=tests/slt/fullsuite.txt cargo test --release --locked --test slt -- --exact slt --nocapture`.
    It prints the line `slt: <file> <passed>/<applicable>` for each file and `slt total: <passed>/<applicable>`, and fails when a count is not equal to `tests/slt/fullsuite.txt`.
 3. Add `SLT_FAILURES=100000000` to print each record that fails, with the error of the engine.
 
-In the yantra runner, `yt fullsuite` runs step 2 on the files in the state directory of the runner.
+In the yantra runner, `yt fullsuite` runs step 2 on the files in the state directory of the runner. `yt` is in `bin/` of each run directory (yantra/README.md, section "Logs"), not on `PATH`.
 
 ## Limits of this measure
 

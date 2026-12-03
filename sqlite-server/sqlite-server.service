@@ -16,7 +16,7 @@ RestartSec=2
 RestartPreventExitStatus=2
 
 # The sandbox: the lines of server/lekha-server.service, with MemoryMax=256M for Python and
-# SQLite, CPUQuota=100% and TasksMax=16. lekha-server does not have the last two yet.
+# SQLite, CPUQuota=100% and TasksMax=16.
 DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict

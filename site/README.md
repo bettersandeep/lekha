@@ -255,6 +255,7 @@ Each run has a number, and the page shows an answer only when it is the answer o
 ## Build
 
 Make the image one time, with a network.
+`site/Dockerfile` starts from `yantra-rust:1.96.1`, which is not on Docker Hub, so build that image first (README, "Try it"): `docker build -t yantra-rust:1.96.1 -f yantra/rust.Dockerfile yantra`.
 It downloads the Rust standard library for the target `wasm32-unknown-unknown`, and the Debian packages `git` and `python3`.
 
 ```
@@ -278,7 +279,7 @@ Each other error of `make_journey.py` stops the build.
 Then build `site/dist` with no network:
 
 ```
-docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/site/dist":/out lekha-wasm:1.96.1 sh -c 'cp -r /src /tmp/w && cd /tmp/w && sh site/build.sh && cp site/dist/* /out/'
+docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/site/dist":/out lekha-wasm:1.96.1 sh -c 'cp -r /src /tmp/w && cd /tmp/w && sh site/build.sh && cp -r site/dist/. /out/'
 ```
 
 Look at the result:
